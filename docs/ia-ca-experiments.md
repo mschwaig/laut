@@ -830,6 +830,137 @@ The mixed-addressing restriction, signature admission, and trust semantics are
 unchanged. The larger tests therefore answer the original question negatively:
 not all synthetic IA/native CA differences are accounted for yet.
 
+## GCC Host Builds Without Debug Data
+
+The bounded medium follow-up adds `nix/experiment-disable-gcc-debug.patch` to
+the common experimental nixpkgs source. It appends `CFLAGS=-O2 -g0` and
+`CXXFLAGS=-O2 -g0` to `configureFlagsArray` in GCC's `common/pre-configure.nix`.
+Both modes use these flags for the non-bootstrap host compiler and its support
+libraries, before the original checksum generator runs. Optimization, checksum
+generation, PCH validation, and laut's hashes are unchanged. This is not a general
+solution for GCC configurations using internal bootstrap stages and `BOOT_CFLAGS`.
+The common patch also reaches other equivalence workloads; large was not rebuilt.
+
+Two failed attempts preceded the successful runs:
+
+- The initial 6 GiB medium builders both panicked from OOM in Bison's parallel
+  install checks, before GCC. Medium-equivalence builders now get 12 GiB each;
+  four cores, build parallelism, and package recipes are unchanged. Other tests
+  retain their existing memory allocation.
+- Putting assignments containing spaces in `configureFlags` split off `-g0`
+  as a standalone configure option. The final patch uses the argument-preserving
+  shell array instead. All four successful GCC configure logs carry both flags.
+
+### Medium Results
+
+```sh
+nix build .#checks.x86_64-linux.medium-equivalence-ia-sign \
+  .#checks.x86_64-linux.medium-equivalence-ca-sign \
+  --no-link --keep-failed --max-jobs 1 --cores 4 --print-out-paths -L
+nix build .#checks.x86_64-linux.medium-equivalence-outputs \
+  --no-link --keep-failed --max-jobs 1 --cores 4 --print-out-paths -L
+```
+
+| Configuration | Immutable Test Output |
+| --- | --- |
+| IA, no host debug data | `/nix/store/m7wqmpsgbpjwpi9swrzzi9nxzfxcdmf9-vm-test-run-laut-medium-equivalence-ia-sign` |
+| CA, no host debug data | `/nix/store/ya62k6w1mnfs0n9ii6v0hac9dkffd03b-vm-test-run-laut-medium-equivalence-ca-sign` |
+
+The common source is
+`/nix/store/cs9r67h7ixlgwj46i7qlwvs48j4w5bl1-nixpkgs-laut-experiment`;
+the no-debug patch SHA-256 is
+`e5397d10d7f8648e4a854db9ccaf2cd9c42bd2f8c04f9437b674b0765d3fe35f`.
+The existing build-ID and checksum-capture patches are unchanged.
+
+Both signs complete. All four comparisons have 153 paired nodes / 76 ordinary
+recipes, complete correspondence, and no evidence errors. Within-mode repeats
+agree at all 153 nodes and 99 requested output records. Both cross-mode
+comparisons still have **eight output-divergent nodes / ten output records**:
+xgcc, its stage2 wrapper and stdenv, libtool, autoreconf-hook, glibc (three
+outputs), and the two binutils-patchelfed-ld nodes. The earliest output frontier
+remains xgcc. The strict medium gate fails at its signed-output assertion; no
+expectations were relaxed. The broader comparator's `1 divergent / 75 blocked /
+77 evidence-agrees` counts include recipe differences and are not output counts.
+
+### Captured Inputs
+
+The original argv lists agree across modes: 46 arguments for `cc1`, 77 for
+`cc1plus`, with 84 unique input paths across both. **83 of 84 inputs now agree
+byte-for-byte without transformations.** The sole difference is
+`libcommon-target.a(prefix.o)`.
+
+- All 226 captured ELF objects per mode (75 direct objects and 151 regular
+  archive members) have no debug sections, independently checked with `readelf`.
+- Thin `libbackend.a` is byte-identical, including every decimal member-size
+  field. Its 1,928,256 bytes hash to SHA-256
+  `d71644832b1e002ed8e4201638e47442bf7af648390ea13588f44ecd5e14c620`.
+  The current archive has 502 member references, rather than the earlier
+  documented 538; no one-to-one old/new member inventory claim is made.
+- Only 31 bytes differ in the entire `libcommon-target.a`, all in the live
+  prefix string in `prefix.o`'s `.rodata.str1.8`. Code, relocations, and all other
+  object/archive bytes agree. References from `std_prefix` and `.text` confirm
+  this is live data, not debug metadata.
+
+The remaining strings are the build-time prefixes:
+
+```text
+IA: /nix/store/4dqwqa6k9ln3x796g11pafspx1h78p66-xgcc-14.2.1.20250322
+CA: /nix/store/6z62rj71r5bgc6ym3bd3nqc8m665wpw9-xgcc-14.2.1.20250322
+```
+
+The latter is not the final CA output
+`/nix/store/8fn591ydy25vd70v3y6by0c3bg48ylk3-xgcc-14.2.1.20250322`.
+The 3,856-byte `prefix.o` differs at zero-based offsets 923 through 954 except
+952, where both contain `p`. No live prefix substitution was applied in the build.
+
+Using the real generator from `experiment-gcc-checksum`, all four original
+captures replay exactly, preserving argument order, duplicates, and
+`checksum-options`. The emitted sources match the captured and final sources,
+and their 16-byte values match the installed `executable_checksum` symbols:
+
+| Compiler | IA Checksum | CA Checksum |
+| --- | --- | --- |
+| `cc1` | `9aabdb45e967178ee760ce2e2152446b` | `c49f18ac2bf611a198486a35bda44c71` |
+| `cc1plus` | `a3b4b9a4d72953c9793b1aa7d4c77b9f` | `3179d1af44c9e3907a65389c34e93805` |
+
+As a separate diagnostic, replacing only the IA replay's archive operand with
+the unmodified CA `libcommon-target.a` reproduces each CA checksum source.
+Thus the live prefix alone accounts for the remaining checksum differences.
+Thin archives do not contain their backend member bodies: identical size fields
+do not prove those bodies byte-identical or independently establish that their
+debug sections are absent. The generator reads the archive itself.
+
+### Validation And Artifacts
+
+Fresh small output equality and repeats pass at
+`/nix/store/ycwr5ampqpq1npbbd0dj01vxfghvn7pm-laut-small-equivalence-outputs`.
+The original-generator capture check, build-ID regression, and all 142 offline
+experiment tests pass with the final patch. No Rust or production hashing code
+changed.
+
+The auxiliary checksum outputs are available through the signing runs' caches:
+`/nix/store/m5ldvbvbm2nz7ansck2i2zpbl6f86x5k-xgcc-14.2.1.20250322-checksum`
+(IA) and
+`/nix/store/l0g1g2aqj8w65a4n4ghz24gqj8xbcyhm-xgcc-14.2.1.20250322-checksum`
+(CA). Both builders' recorded NAR hashes match their mode's exported capture.
+The detailed analysis, scripts, replay inputs, and independent `readelf` checks
+are under `/tmp/opencode/laut-gcc-no-debug-inputs/`; see `summary.md` there.
+NARs were restored locally without importing into the host store; tar members
+were read in order, not extracted using their parent-relative names.
+
+The failed gate's reports were retained under
+`/nix/store/r66hy5h2rqhjlnl4h21lzdxhlvd0ikdb-laut-medium-equivalence-outputs`
+(`builderA`, `builderB`, `ia-repeat`, `ca-repeat`). This is **not a valid realized
+Nix output**, because the gate failed. Successful sign logs are at
+`/tmp/opencode/laut-gcc-no-debug-medium-array.log`, and the gate log is at
+`/tmp/opencode/laut-gcc-no-debug-medium-gate-array.log`.
+
+The next bounded experiment is treatment of the live prefix while preserving
+compiler behavior and genuine PCH validation. Disabling debug generation has
+isolated this cause, not fixed output equality. These remain unauthenticated
+diagnostic claims and targeted byte checks, not full IA/CA equivalence or proof
+of cross-compiler PCH safety.
+
 ## Original GCC Checksum Capture
 
 The medium follow-up adds `nix/experiment-capture-gcc-checksums.patch` to the

@@ -314,9 +314,20 @@ report green.
   explicit path substitution on copies, only 406 thin-archive member-size fields
   remain; their referenced backend bodies were not captured. The focused capture
   check uses the actual generator and preserves PCH validation. No large rerun.
-- Next: test GCC host builds without debug generation to isolate thin-member
-  size differences, then address the remaining live prefix explicitly; do not
-  assume either a stable seed or `-g0` alone fixes the checksum. Control recipe
+- GCC no-debug experiment: a shared patch passes host `CFLAGS` and `CXXFLAGS`
+  as `-O2 -g0` through `configureFlagsArray`. Medium builders needed 12 GiB
+  instead of 6 GiB to pass Bison's parallel install checks; recipes and four-core
+  parallelism are unchanged. Both medium signs and repeats complete. Of 84
+  captured checksum inputs, 83 now agree byte-for-byte, including the thin
+  backend archive and all member sizes. All 226 captured ELF objects per mode
+  lack debug sections. Only 31 bytes of the live prefix in `prefix.o` differ;
+  this sole input difference accounts for both installed frontend checksums,
+  verified by real-generator replay. Backend member bodies were not captured.
+  Eight nodes / ten outputs still diverge, with xgcc the sole earliest frontier;
+  the strict gate remains red. Fresh small equality/repeats and focused checks
+  pass. No large rerun, production normalization, or PCH-safety claim.
+- Next: address the remaining live prefix explicitly while preserving compiler
+  behavior and PCH validation. `-g0` alone did not fix the checksum. Control recipe
   environment differences via a common-source patch. Do not erase content or
   environment fields in laut to force agreement. Source/FOD seed
   normalization, cross-subtree opaque source/output contexts, and authentication

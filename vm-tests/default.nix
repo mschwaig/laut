@@ -71,6 +71,7 @@ let
   experimentPatches = [
     ../nix/experiment-disable-build-ids.patch
     ../nix/experiment-capture-gcc-checksums.patch
+    ../nix/experiment-disable-gcc-debug.patch
   ];
   experimentNixpkgs = pkgs.applyPatches {
     name = "nixpkgs-laut-experiment";
@@ -93,6 +94,8 @@ let
       inherit addressing nixPackage packageToBuild;
       fodScanPackage = if size == "medium" then largePackageToBuild else packageToBuild;
       needsExtraTime = size != "small";
+      # Bison's parallel install checks can exhaust 6 GiB before GCC is built.
+      builderMemorySize = 1024 * (if size == "medium" then 12 else 6);
       # This manifest is also passed verbatim to builders as `experiment`.
       experiment = {
         inherit id addressing seed system;
