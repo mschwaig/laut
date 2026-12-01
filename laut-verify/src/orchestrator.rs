@@ -14,12 +14,12 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use laut_sign::cache::CacheTransport;
+use laut_sign::trace_db::{self, TraceDb};
 use laut_sign::drv_json::{self, DrvJson};
 use laut_sign::store_path;
 
 use crate::backend::{self, Backend};
 use crate::debug::DebugProbe;
-use crate::signature_verify;
 use crate::string_interner::{StringInterner, UDrv};
 use crate::trust_model::{self, TrustModelSpec, TrustedKey};
 use crate::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation};
@@ -37,6 +37,8 @@ pub use resolutions::cartesian_product;
 pub enum Error {
     #[error("backend: {0}")]
     Backend(#[from] backend::Error),
+    #[error("{0}")]
+    TraceDb(#[from] trace_db::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("derivation {0:?} not found in recursive listing")]
@@ -61,8 +63,6 @@ pub enum Error {
     ConstructiveTrace(String),
     #[error("store path: {0}")]
     StorePath(#[from] store_path::Error),
-    #[error("signature verify: {0}")]
-    SignatureVerify(#[from] signature_verify::Error),
     #[error("trust model: {0}")]
     TrustModel(#[from] trust_model::Error),
 }
@@ -81,7 +81,13 @@ pub enum Regime {
 /// Configuration knobs from the verify CLI surface.
 pub struct Config {
     pub root_drv_path: String,
+    /// Remote caches, queried after the trace DBs.
     pub caches: Vec<CacheTransport>,
+    /// Read-only trace DBs, e.g. this host's own signatures (written by
+    /// `laut sign-and-upload`).
+    pub read_dbs: Vec<TraceDb>,
+    /// Also read. Signatures fetched from `caches` go here once they verify.
+    pub user_db: TraceDb,
     /// Declarative trust model spec, from the verify config file.
     pub trust_model: TrustModelSpec,
     /// The verify CLI passes a `DifftProbe` when `--debug-preimage-corpus` is
@@ -92,6 +98,8 @@ pub struct Config {
 pub struct Orchestrator<B: Backend> {
     backend: B,
     caches: Vec<CacheTransport>,
+    read_dbs: Vec<TraceDb>,
+    user_db: TraceDb,
     /// Keys of the trust model's leaves, for signature verification.
     trusted_keys: Vec<TrustedKey>,
     pub(crate) regime: Regime,
@@ -170,6 +178,8 @@ impl<B: Backend> Orchestrator<B> {
         Ok(Self {
             backend,
             caches: cfg.caches,
+            read_dbs: cfg.read_dbs,
+            user_db: cfg.user_db,
             trusted_keys,
             regime,
             debug_probe: cfg.debug_probe,

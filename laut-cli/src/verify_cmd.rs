@@ -1,16 +1,17 @@
 //! Verify command handler. Behind `--features verify`.
 //!
 //! Resolves flake-ref targets via `nix eval --raw <ref>.drvPath`, loads the
-//! config file (caches + trust model), then hands everything to
-//! [`laut_verify::orchestrator`]. Exit code `118` matches the Python CLI's
-//! "verification failed" code so post-build hooks can distinguish failure
-//! from a hard error.
+//! config file (caches + trust model) and opens the trace DBs, then hands
+//! everything to [`laut_verify::orchestrator`]. Exit code `118` matches the
+//! Python CLI's "verification failed" code so post-build hooks can
+//! distinguish failure from a hard error.
 //!
 //! `--check-config` stops after loading and statically validating the config.
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+use laut_sign::trace_db::{self, TraceDb};
 use laut_verify::backend::RealBackend;
 use laut_verify::config;
 use laut_verify::debug::{build_corpus_from_cache, DebugProbe, DifftProbe, NullProbe};
@@ -29,6 +30,8 @@ pub enum Error {
     Config(#[from] config::Error),
     #[error("config: {0}")]
     TrustModel(#[from] trust_model::Error),
+    #[error("{0}")]
+    TraceDb(#[from] trace_db::Error),
     #[error("temp dir: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid target {target:?}: must be a /nix/store/*.drv path or a flake reference (pkg#attr)")]
@@ -76,6 +79,8 @@ pub fn run(args: VerifyArgs) -> Result<ExitCode, Error> {
     let cfg = Config {
         root_drv_path: drv_path.clone(),
         caches,
+        read_dbs: open_host_db(&args.db),
+        user_db: open_user_db()?,
         trust_model: file_cfg.trust_model,
         debug_probe: probe,
     };
@@ -88,6 +93,30 @@ pub fn run(args: VerifyArgs) -> Result<ExitCode, Error> {
     } else {
         eprintln!("failed to resolve {}", target);
         Ok(ExitCode::from(118))
+    }
+}
+
+/// The host DB, or none if it's missing or unreadable: verification can still
+/// succeed from the caches.
+fn open_host_db(path: &Path) -> Vec<TraceDb> {
+    match TraceDb::open_read_only(path) {
+        Ok(db) => db.into_iter().collect(),
+        Err(e) => {
+            eprintln!("warning: skipping trace db {}: {e}", path.display());
+            Vec::new()
+        }
+    }
+}
+
+/// The per-user DB, or an in-memory one if it can't be opened (e.g. no
+/// writable home). It only caches remote signatures.
+fn open_user_db() -> Result<TraceDb, Error> {
+    match trace_db::user_db_path().and_then(|path| TraceDb::open(&path)) {
+        Ok(db) => Ok(db),
+        Err(e) => {
+            eprintln!("warning: not caching fetched signatures: {e}");
+            Ok(TraceDb::in_memory()?)
+        }
     }
 }
 

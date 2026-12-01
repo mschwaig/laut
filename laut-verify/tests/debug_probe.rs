@@ -4,36 +4,16 @@
 //! orchestrator tests use. The corpus is loaded via `file://` so the
 //! production code path (cache URL → corpus) gets exercised end-to-end.
 
+mod common;
+
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
+use common::{fixture_cache_root, signatures_dir};
 use laut_verify::debug::{
     build_corpus_from_cache, extract_debug_from_jws, DebugProbe, DifftProbe, Identity,
     InMemoryCorpusIndex, LocalWitness, NullProbe, PreimageCandidate,
 };
-
-fn data_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("tests")
-        .join("data")
-}
-
-fn signatures_dir() -> PathBuf {
-    data_dir().join("traces").join("signatures")
-}
-
-/// The fixture corpus is laid out as `<data>/traces/signatures/<hash>`, but
-/// the orchestrator (and the corpus builder) expect `<root>/traces/<hash>`.
-/// Build a tiny tree that satisfies that layout by symlinking — we never
-/// mutate the fixtures.
-fn fixture_cache_root() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let traces = dir.path().join("traces");
-    std::os::unix::fs::symlink(signatures_dir(), &traces).expect("symlink fixtures");
-    dir
-}
 
 fn fixture_cache_url(root: &tempfile::TempDir) -> String {
     format!("file://{}", root.path().display())

@@ -5,7 +5,7 @@
 //!
 //! ```json
 //! {
-//!   "caches": ["https://cache.example.org", "file:///var/lib/laut"],
+//!   "caches": ["https://cache.example.org"],
 //!   "trust_model": { "threshold": 1, "of": [
 //!     { "key": "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI=" },
 //!     { "generated": "/var/lib/laut/local.key" }
@@ -66,11 +66,11 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             f.path(),
-            br#"{"caches":["file:///var/lib/laut"],"trust_model":{"key":"a:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="}}"#,
+            br#"{"caches":["file:///srv/cache"],"trust_model":{"key":"a:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="}}"#,
         )
         .unwrap();
         let cfg = load(f.path()).unwrap();
-        assert_eq!(cfg.caches, vec![CacheTransport::File("/var/lib/laut".into())]);
+        assert_eq!(cfg.caches, vec![CacheTransport::File("/srv/cache".into())]);
         assert!(matches!(cfg.trust_model, TrustModelSpec::Key { .. }));
     }
 

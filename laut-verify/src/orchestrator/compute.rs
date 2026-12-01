@@ -1,7 +1,7 @@
 //! Resolved-input-hash computation and the signature-fetch/verify plumbing
 //! that feeds [`super::resolutions::collect_resolutions`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nix_compat::store_path::StorePath;
 use serde_json::Value;
@@ -185,6 +185,9 @@ impl<B: Backend> Orchestrator<B> {
         Ok((substitutions, input_sources))
     }
 
+    /// The accepted `(payload, kid)` of every signature for `input_hash` in
+    /// the trace DBs and remote caches. Verified remote ones go into the user
+    /// DB.
     pub(super) fn fetch_and_verify_signatures(
         &mut self,
         input_hash: &str,
@@ -192,45 +195,35 @@ impl<B: Backend> Orchestrator<B> {
         if let Some(cached) = self.sig_memo.get(input_hash) {
             return Ok(cached.clone());
         }
-        let raw = self.fetch_raw_signatures(input_hash)?;
-        let valid = self.verify_signatures(input_hash, &raw)?;
-        self.sig_memo.insert(input_hash.to_owned(), valid.clone());
-        Ok(valid)
-    }
 
-    fn fetch_raw_signatures(&self, input_hash: &str) -> Result<Vec<String>, Error> {
-        let mut all = Vec::new();
-        for cache in &self.caches {
-            let body = match self.backend.fetch_signatures(cache, input_hash) {
-                Ok(Some(b)) => b,
-                Ok(None) => continue,
-                Err(_) => continue,
-            };
-            let parsed: Value = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if let Some(sigs) = parsed.get("signatures").and_then(|v| v.as_array()) {
-                for s in sigs {
-                    if let Some(s) = s.as_str() {
-                        all.push(s.to_owned());
-                    }
-                }
+        let mut local = BTreeSet::new();
+        for db in self.read_dbs.iter().chain([&self.user_db]) {
+            local.extend(db.signatures(input_hash)?);
+        }
+        let remote: BTreeSet<String> = self
+            .caches
+            .iter()
+            .flat_map(|cache| signature_verify::fetch_remote_signatures(cache, input_hash))
+            .filter(|s| !local.contains(s))
+            .collect();
+
+        let trusted = &self.trusted_keys;
+        let accept =
+            |s: &str| signature_verify::verify_resolved_trace_signature(input_hash, s, trusted);
+        let mut valid: Vec<_> = local.iter().filter_map(|s| accept(s)).collect();
+        let mut kept = Vec::new();
+        for signature in &remote {
+            if let Some(accepted) = accept(signature) {
+                valid.push(accepted);
+                kept.push(signature.as_str());
             }
         }
-        Ok(all)
-    }
-
-    fn verify_signatures(
-        &self,
-        input_hash: &str,
-        signatures: &[String],
-    ) -> Result<Vec<(Value, String)>, Error> {
-        Ok(signature_verify::verify_resolved_trace_signatures(
-            input_hash,
-            signatures,
-            &self.trusted_keys,
-        ))
+        // The user DB only caches, so a failed write doesn't fail verification.
+        if let Err(e) = self.user_db.insert(input_hash, kept) {
+            eprintln!("warning: not caching signatures for {input_hash}: {e}");
+        }
+        self.sig_memo.insert(input_hash.to_owned(), valid.clone());
+        Ok(valid)
     }
 }
 

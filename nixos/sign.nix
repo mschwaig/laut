@@ -10,6 +10,7 @@ let
   nix = "${config.nix.package}/bin/nix --extra-experimental-features nix-command";
   stateDir = "/var/lib/laut";
   keyFile = lib.defaultTo cfg.generatedKeyFile cfg.secretKeyFile;
+  uploadFlag = lib.optionalString (cfg.cacheUrl != null) ''--to "${cfg.cacheUrl}"'';
 in {
   options.services.laut.sign = {
     enable = lib.mkEnableOption "laut build-trace signing via a Nix post-build hook";
@@ -22,25 +23,23 @@ in {
     };
 
     cacheUrl = lib.mkOption {
-      type = lib.types.str;
-      default = "file://${stateDir}";
+      type = lib.types.nullOr lib.types.str;
+      default = null;
       example = "http://cache.example.org:9000";
       description = ''
-        Where to put signed traces: an `http(s)://` cache, or a `file://`
-        directory. The default keeps this host's traces locally, where
-        `services.laut.verify` on the same host picks them up. This is the
-        `--to` argument of `laut sign-and-upload`.
+        HTTP cache to also upload signed traces to (the `--to` argument of
+        `laut sign-and-upload`). The hook records traces in this
+        host's trace DB, `${stateDir}/traces.sqlite`, which `laut verify`
+        on the same host reads.
       '';
     };
 
     copyStorePaths = lib.mkOption {
       type = lib.types.bool;
-      default = !lib.hasPrefix "file://" cfg.cacheUrl;
-      defaultText = lib.literalExpression ''!lib.hasPrefix "file://" cacheUrl'';
+      default = cfg.cacheUrl != null;
+      defaultText = lib.literalExpression "cacheUrl != null";
       description = ''
         Also `nix copy` the built outputs and derivations to `cacheUrl`.
-        Off for a local trace directory: the outputs are already in the
-        local store.
       '';
     };
 
@@ -88,7 +87,22 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.copyStorePaths -> cfg.cacheUrl != null;
+        message = "services.laut.sign.copyStorePaths needs a cacheUrl to copy to.";
+      }
+      {
+        assertion =
+          cfg.cacheUrl == null || lib.hasPrefix "http://" cfg.cacheUrl || lib.hasPrefix "https://" cfg.cacheUrl;
+        message = "services.laut.sign.cacheUrl must be an http(s):// cache. Local traces always go to ${stateDir}/traces.sqlite, so drop a file:// cacheUrl.";
+      }
+    ];
+
     environment.systemPackages = [ cfg.package ];
+
+    # World-readable, so unprivileged `laut verify` can read the trace DB.
+    systemd.tmpfiles.rules = [ "d ${stateDir} 0755 root root -" ];
 
     # The post-build hook runs inside the nix-daemon, so the key must exist
     # before it starts.
@@ -117,8 +131,7 @@ in {
       ''}
 
       ${cfg.package}/bin/laut sign-and-upload ${lib.optionalString cfg.includePreimage "--include-preimage "}"$DRV_PATH" \
-        --secret-key-file "${keyFile}" \
-        --to "${cfg.cacheUrl}"
+        --secret-key-file "${keyFile}" ${uploadFlag}
     '');
   };
 }

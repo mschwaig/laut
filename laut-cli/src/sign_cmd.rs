@@ -42,7 +42,7 @@ pub fn run_sign_and_upload(args: SignAndUploadArgs) -> Result<ExitCode, Error> {
         secret_key_file: args.secret_key_file,
         include_preimage: args.include_preimage,
     };
-    sign::sign_and_upload(&cfg, &args.to)?;
+    sign::sign_and_upload(&cfg, &args.db, args.to.as_deref())?;
     Ok(ExitCode::SUCCESS)
 }
 

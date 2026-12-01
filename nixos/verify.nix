@@ -26,11 +26,12 @@ let
 
   hasGenerated = m: m.generated or false || (m ? threshold && lib.any hasGenerated m.of);
 
-  # Traces this host signs itself are verifiable too.
   # `or false`: the sign module may not be imported (`nixosModules.laut-verify`).
   signEnabled = config.services.laut.sign.enable or false;
   signCfg = config.services.laut.sign;
-  caches = lib.unique (cfg.caches ++ lib.optional signEnabled signCfg.cacheUrl);
+  # This host's own traces come from its trace DB. Also query the cache it
+  # uploads to.
+  caches = lib.unique (cfg.caches ++ lib.optional (signEnabled && signCfg.cacheUrl != null) signCfg.cacheUrl);
 
   toSpec =
     m:
@@ -75,8 +76,9 @@ in
       example = [ "https://cache.example.org" ];
       description = ''
         Signature caches (`http(s)://` or `file://`) to query during
-        verification. If `services.laut.sign` is enabled on this host, its
-        `cacheUrl` is queried as well.
+        verification, in addition to this host's trace DB. If
+        `services.laut.sign` uploads to a `cacheUrl`, laut queries that
+        too.
       '';
     };
 
@@ -113,7 +115,7 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = caches != [ ];
+        assertion = caches != [ ] || signEnabled;
         message = "services.laut.verify: set `caches` or enable `services.laut.sign` on this host.";
       }
       {

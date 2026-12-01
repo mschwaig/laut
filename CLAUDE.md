@@ -15,7 +15,7 @@ Cargo workspace at the repo root, three members:
 - `laut-sign/` — sign-side orchestration + everything both sides need:
   derivation-path computation, content hashing, the constructive-trace
   resolved-input-hash routine, cache URLs and the `traces/` layout (HTTP
-  upload, `file://` writes), JWS assembly, keyfile parsing, `nix`
+  upload), the local trace DB, JWS assembly, keyfile parsing, `nix`
   subprocess wrappers.
 - `laut-verify/` — verify-side only: the orchestrator pipeline (under
   `src/orchestrator/`), the trust-model evaluator, signature verification,
@@ -99,8 +99,12 @@ touch laut-verify/src/lib.rs
 
 ### Signing (called from a post-build hook)
 ```bash
-laut sign-and-upload --to [HTTP_CACHE_URL or file://DIR] --secret-key-file [KEY] [DRV_PATH]
+laut sign-and-upload [--to HTTP_CACHE_URL] [--db PATH] --secret-key-file [KEY] [DRV_PATH]
 ```
+
+`--to` uploads the trace to an HTTP cache. It is then recorded in the local
+trace DB (`--db`, default `/var/lib/laut/traces.sqlite`); a failure there
+only warns, so a blocked DB can't stop nix builds.
 
 `$OUT_PATHS` (set by `nix` in the post-build hook) supplies the output paths.
 Exit codes: `0` = signed or no-op (the hook fired on the unresolved drv or
@@ -111,7 +115,7 @@ exists; a `generated` trust-model leaf refers to it by that PATH.
 
 ### Verification
 ```bash
-laut verify [--config verify.json] [--cache URL] [DRV_PATH_OR_FLAKE_REF]
+laut verify [--config verify.json] [--cache URL] [--db PATH] [DRV_PATH_OR_FLAKE_REF]
 ```
 
 A target is detected as either `/nix/store/*.drv` or a flake reference
@@ -119,7 +123,9 @@ A target is detected as either `/nix/store/*.drv` or a flake reference
 The config (`--config` / `LAUT_CONFIG`, default `/etc/laut/verify.json`, see
 `laut-verify/src/config.rs`) holds `caches` and `trust_model`; the NixOS
 module writes it from `services.laut.verify`. Repeatable `--cache` flags
-replace the config's caches.
+replace the config's caches. Signatures come from the host trace DB
+(`--db`), the per-user DB (`$XDG_CACHE_HOME/laut/traces.sqlite`) and the
+caches.
 
 Exit codes: `0` = verified, `118` = verification failed, `1` = error.
 
@@ -154,10 +160,14 @@ corpus URL accepts `http(s)://` (requires the cache to expose
   validation) into the `TrustModel` type in `verifier.rs`. The `Verifier`
   there checks for witness families of signer-disjoint grounded paths (see
   `docs/semantics.md` for the formal definition).
-- **Storage**: caches use a `traces/<input-hash>` path layout, either over
-  HTTP (`ureq`) or in a `file://` directory (`laut-sign/src/cache.rs`). The
-  `Backend` trait in `laut-verify/src/backend.rs` abstracts cache I/O so
-  tests can use an in-memory backend.
+- **Storage**: verify reads local sqlite trace DBs
+  (`laut-sign/src/trace_db.rs`) before remote caches. The post-build hook
+  writes the host DB. `laut verify` keeps verified signatures fetched from
+  remote caches in a per-user DB. Remote caches use a `traces/<input-hash>`
+  path layout, over HTTP (`ureq`) or in a read-only `file://` directory
+  (`laut-sign/src/cache.rs`). Tests seed an in-memory trace DB. The
+  `Backend` trait in `laut-verify/src/backend.rs` only abstracts `nix`
+  derivation data.
 - **NixOS modules**: `nixos/sign.nix` (`services.laut.sign`, post-build hook
   + key generation) and `nixos/verify.nix` (`services.laut.verify`, writes
   `/etc/laut/verify.json`), exported as `nixosModules.laut`.

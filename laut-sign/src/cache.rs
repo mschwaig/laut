@@ -1,14 +1,14 @@
-//! Signature caches, shared by signer and verifier: cache URL parsing, the
-//! `traces/<input_hash>` layout and its `{ "signatures": [...] }` document.
+//! Remote signature caches, shared by signer and verifier: cache URL
+//! parsing, the `traces/<input_hash>` layout and its
+//! `{ "signatures": [...] }` document.
 //!
 //! `http(s)://` caches are uploaded to by [`crate::http_cache`]. `file://`
-//! directories (a host's own local signing key) are written here by the
-//! post-build hook, which the nix-daemon may run concurrently: writers
-//! serialize read-merge-write on `traces/.lock`, and write-then-rename keeps
-//! (lock-free) readers from seeing a partial file.
+//! directories in the same layout (e.g. a copied cache) are read-only
+//! sources for verification. A host's own signatures go to
+//! [`crate::trace_db`] instead.
 
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -19,8 +19,6 @@ pub enum Error {
     UnsupportedUrl(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("json: {0}")]
-    Json(#[from] serde_json::Error),
     #[error(transparent)]
     Http(#[from] crate::http_cache::Error),
 }
@@ -65,6 +63,18 @@ pub fn read_file_traces(cache_dir: &Path, input_hash: &str) -> Result<Option<Vec
     }
 }
 
+/// The signatures in a traces document; none if it is malformed.
+pub fn parse_signatures(body: &[u8]) -> Vec<String> {
+    let doc: Option<Value> = serde_json::from_slice(body).ok();
+    doc.as_ref()
+        .and_then(|d| d.get("signatures"))
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Add `signature` to an existing traces document (or start a new one).
 /// Returns the new document body, or `None` if the signature is already there.
 pub(crate) fn merge_signature(existing: Option<Value>, signature: &str) -> Option<String> {
@@ -82,29 +92,6 @@ pub(crate) fn merge_signature(existing: Option<Value>, signature: &str) -> Optio
     Some(json!({ "signatures": signatures }).to_string())
 }
 
-/// Append `signature` to `<cache_dir>/traces/<input_hash>`.
-pub fn write_file_signature(cache_dir: &Path, input_hash: &str, signature: &str) -> Result<(), Error> {
-    let traces = traces_dir(cache_dir);
-    fs::create_dir_all(&traces)?;
-    // Released when dropped.
-    let lock = File::create(traces.join(".lock"))?;
-    lock.lock()?;
-
-    let existing = read_file_traces(cache_dir, input_hash)?
-        .map(|bytes| serde_json::from_slice(&bytes))
-        .transpose()?;
-    let Some(body) = merge_signature(existing, signature) else {
-        return Ok(());
-    };
-
-    let tmp = traces.join(format!(".{input_hash}.tmp"));
-    let mut f = File::create(&tmp)?;
-    f.write_all(body.as_bytes())?;
-    f.sync_all()?;
-    fs::rename(&tmp, traces.join(input_hash))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,17 +103,6 @@ mod tests {
         let parsed: Value = serde_json::from_str(&doc).unwrap();
         assert_eq!(parsed, json!({ "signatures": ["a", "b"] }));
         assert!(merge_signature(Some(parsed), "a").is_none());
-    }
-
-    #[test]
-    fn file_writes_merge_and_dedup() {
-        let dir = tempfile::tempdir().unwrap();
-        write_file_signature(dir.path(), "h", "a").unwrap();
-        write_file_signature(dir.path(), "h", "b").unwrap();
-        write_file_signature(dir.path(), "h", "a").unwrap();
-        let doc: Value =
-            serde_json::from_slice(&read_file_traces(dir.path(), "h").unwrap().unwrap()).unwrap();
-        assert_eq!(doc, json!({ "signatures": ["a", "b"] }));
     }
 
     #[test]
