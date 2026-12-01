@@ -80,10 +80,11 @@ services.laut.verify.enable = true;
 ```
 
 **Signing** (`services.laut.sign`): installs `laut` and wires the Nix
-`post-build-hook` to sign each build. By default traces stay local in
-`file:///var/lib/laut` and are signed with the generated key. To sign for a
-shared cache, point `cacheUrl` at it (store paths are then copied there too,
-see `copyStorePaths`) and bring your own key, e.g. a sops-nix or agenix
+`post-build-hook` to sign each build. The hook records traces in
+the host's trace DB, `/var/lib/laut/traces.sqlite`, and by default signs
+them with the generated key. To also publish them to a shared cache, point
+`cacheUrl` at it (store paths are then copied there too, see
+`copyStorePaths`) and bring your own key, e.g. a sops-nix or agenix
 secret. `secretKeyFile` is a runtime path, so the key never lands in the Nix
 store. Its public key goes into the trust model as a plain `key` leaf:
 
@@ -99,10 +100,10 @@ services.laut.sign = {
 **Verification** (`services.laut.verify`): installs `laut` and writes your
 caches and trust model to `/etc/laut/verify.json`, which `laut verify` reads
 by default, so `laut verify nixpkgs#hello` needs no flags. If
-`services.laut.sign` is enabled on the same host, its `cacheUrl` is queried
-too, and a `{ generated = true; }` leaf stands for the key it generated
-(the default trust model is just that leaf). laut validates the generated config when the
-system is built, so a malformed trust model fails `nixos-rebuild`:
+`services.laut.sign` is enabled on the same host, `laut verify` also reads
+its trace DB and its `cacheUrl`, if set, and a `{ generated = true; }` leaf
+stands for the key it generated (the default trust model is just that leaf).
+laut validates the generated config when the system is built, so a malformed trust model fails `nixos-rebuild`:
 
 ```nix
 services.laut.verify = {
@@ -199,18 +200,24 @@ The CLI is the low-level interface; the NixOS module wraps it.
 
 Signing (from a post-build hook):
 ```
-laut sign-and-upload --to [http(s):// or file:// URL] --secret-key-file [KEY] [DRV_PATH]
+laut sign-and-upload [--to http(s)://CACHE] [--db PATH] --secret-key-file [KEY] [DRV_PATH]
 ```
-Exit codes: `0` = signed and uploaded, or nothing to sign (hook fired on
-unresolved drv or FOD), `1` = error. `$OUT_PATHS` supplies output paths.
+With `--to`, it uploads the trace to an HTTP cache. It then records the trace
+in the local trace DB (`--db`, default `/var/lib/laut/traces.sqlite`). If
+that fails it only warns, so the post-build hook never stops a build.
+Exit codes: `0` = signed, or nothing to sign (hook fired on unresolved drv
+or FOD), `1` = error. `$OUT_PATHS` supplies output paths.
 
 Verification:
 ```
-laut verify [--config PATH] [--cache URL ...] [DRV_PATH or flake ref]
+laut verify [--config PATH] [--cache URL ...] [--db PATH] [DRV_PATH or flake ref]
 ```
 `--config` (or `LAUT_CONFIG`, default `/etc/laut/verify.json`) points at a
 JSON file `{ "caches": [...], "trust_model": {...} }` with the trust model
 shown above. `--cache` flags, if given, replace the config's caches.
+`laut verify` looks up signatures in the host's trace DB (`--db`), a
+per-user DB (`$XDG_CACHE_HOME/laut/traces.sqlite`), and the caches. It
+keeps verified signatures fetched from caches in the per-user DB.
 
 ### How does it work
 

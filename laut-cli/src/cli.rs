@@ -19,7 +19,8 @@ pub struct Cli {
 pub enum Command {
     /// Sign a derivation and write the JWS to stdout.
     Sign(SignArgs),
-    /// Sign a derivation and POST the JWS to an HTTP cache.
+    /// Sign a derivation, record the JWS in the local trace DB, and
+    /// optionally upload it to an HTTP cache.
     #[command(name = "sign-and-upload")]
     SignAndUpload(SignAndUploadArgs),
     /// Generate a signing key named `local` at PATH (and its public half at
@@ -61,10 +62,14 @@ pub struct SignAndUploadArgs {
     #[arg(long)]
     pub secret_key_file: PathBuf,
 
-    /// Where to store the signed trace: an HTTP cache (e.g. http://cache:9000)
-    /// or a local directory (file:///var/lib/laut).
-    #[arg(long = "to")]
-    pub to: String,
+    /// Local trace DB to record the signed trace in. A failure to record
+    /// only warns.
+    #[arg(long, default_value = laut_sign::trace_db::SYSTEM_DB)]
+    pub db: PathBuf,
+
+    /// HTTP cache to also upload the signed trace to (e.g. http://cache:9000).
+    #[arg(long = "to", value_parser = laut_sign::http_cache::parse_http_cache_url)]
+    pub to: Option<String>,
 
     /// Space-separated list of output paths. Falls back to `$OUT_PATHS`.
     #[arg(long, env = "OUT_PATHS")]
@@ -91,8 +96,15 @@ pub struct VerifyArgs {
 
     /// Only validate the config file and exit (0 if valid). Needs no network
     /// and doesn't read `generated` keys, so it works in a Nix build sandbox.
-    #[arg(long, conflicts_with_all = ["target", "cache", "debug_preimage_corpus", "debug_out_dir"])]
+    #[arg(long, conflicts_with_all = ["target", "cache", "db", "debug_preimage_corpus", "debug_out_dir"])]
     pub check_config: bool,
+
+    /// This host's trace DB (what `laut sign-and-upload` writes), read in
+    /// addition to the caches. Skipped if missing, and with a warning if
+    /// unreadable. Signatures fetched from caches are kept in
+    /// `$XDG_CACHE_HOME/laut/traces.sqlite` when it is writable.
+    #[arg(long, default_value = laut_sign::trace_db::SYSTEM_DB)]
+    pub db: PathBuf,
 
     /// Signature cache to query (`http(s)://` or `file://`). Repeatable.
     /// When given, replaces the config file's `caches`.

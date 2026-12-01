@@ -1,6 +1,6 @@
 # Tests local signing with default settings. The host enables only
 # services.laut.sign and services.laut.verify, signs its own CA builds into
-# /var/lib/laut, and verifies them against its own key.
+# its trace DB, and verifies them against its own key.
 {
   system,
   pkgs,
@@ -29,6 +29,9 @@ testLib.runTest {
     # laut verify must work for unprivileged users.
     users.users.alice.isNormalUser = true;
 
+    # To inspect and tamper with the trace DB.
+    environment.systemPackages = [ pkgs.sqlite ];
+
     nix = {
       package = nixPackage;
       settings.experimental-features = [ "nix-command" "ca-derivations" ];
@@ -56,19 +59,20 @@ testLib.runTest {
   };
 
   testScript = ''
-    import json
-
-    traces = "/var/lib/laut/traces"
+    db = "/var/lib/laut/traces.sqlite"
     chain = "/etc/laut-chain.nix"
+
+    def sql(query):
+        return machine.succeed(f"sqlite3 {db} \"{query}\"").strip()
 
     machine.wait_for_file("/var/lib/laut/local.key.public")
     assert machine.succeed("stat -c %a /var/lib/laut/local.key").strip() == "600"
 
-    # a has no input derivations, so building it writes exactly one trace.
+    # a has no input derivations, so building it records exactly one trace.
     machine.succeed(f"nix-build {chain} -A a --no-out-link")
-    a_names = machine.succeed(f"ls {traces}").split()
-    assert len(a_names) == 1, a_names
-    a_trace = f"{traces}/{a_names[0]}"
+    rows = sql("SELECT input_hash, signature FROM traces").splitlines()
+    assert len(rows) == 1, rows
+    a_hash, a_signature = rows[0].split("|")
 
     machine.succeed(f"nix-build {chain} -A b --no-out-link")
     b_drv = machine.succeed(f"nix-instantiate {chain} -A b").strip()
@@ -78,9 +82,7 @@ testLib.runTest {
         signing_input, sig = jws.rsplit(".", 1)
         return f"{signing_input}.{'B' if sig[0] == 'A' else 'A'}{sig[1:]}"
 
-    body = json.loads(machine.succeed(f"cat {a_trace}"))
-    body["signatures"] = [flip_signature(s) for s in body["signatures"]]
-    machine.succeed(f"echo '{json.dumps(body)}' > {a_trace}")
+    sql(f"UPDATE traces SET signature = '{flip_signature(a_signature)}' WHERE input_hash = '{a_hash}'")
 
     # With a's signatures broken, b no longer resolves. laut must report that
     # as a failed verification (exit 118), not as an error (exit 1).

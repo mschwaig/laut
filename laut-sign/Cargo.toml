@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 ed25519-dalek = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
+rusqlite = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

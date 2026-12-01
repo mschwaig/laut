@@ -19,12 +19,12 @@ use crate::constructive_trace;
 use crate::content_hash;
 use crate::derivation;
 use crate::drv_json::{self, DrvJson};
-use crate::cache::{self, CacheTransport};
 use crate::http_cache;
 use crate::ia_closure;
 use crate::keyfiles;
 use crate::nix_cmd;
 use crate::store_path;
+use crate::trace_db::TraceDb;
 
 pub mod jws;
 pub mod nix_version;
@@ -47,8 +47,6 @@ pub enum Error {
     Derivation(#[from] derivation::Error),
     #[error("upload: {0}")]
     Upload(#[from] http_cache::Error),
-    #[error("cache: {0}")]
-    Cache(#[from] cache::Error),
     #[error("derivation {0:?} not found in `nix derivation show` output")]
     DrvNotFound(String),
     #[error("derivation JSON missing field {0:?}")]
@@ -357,14 +355,20 @@ fn sign_ia_outputs(
     Ok((input_hash, Value::Object(castore_outputs), debug_data))
 }
 
-/// Sign and store the trace in the given cache (`http(s)://` or `file://`).
+/// Sign, upload the trace to the HTTP cache `to` (a canonical base URL, see
+/// [`http_cache::parse_http_cache_url`]) if given, and record it in the local
+/// trace `db`. Recording is best effort: any user can block the DB by holding
+/// a read open, and a failing post-build hook stops the nix build loop.
 /// Silently no-ops on the same "out of scope" cases as [`sign`].
-pub fn sign_and_upload(cfg: &SignConfig, to: &str) -> Result<(), Error> {
-    if let Some((input_hash, jws_token)) = sign(cfg)? {
-        match cache::parse_cache_url(to)? {
-            CacheTransport::Http(url) => http_cache::upload_signature(&url, &input_hash, &jws_token)?,
-            CacheTransport::File(dir) => cache::write_file_signature(&dir, &input_hash, &jws_token)?,
-        }
+pub fn sign_and_upload(cfg: &SignConfig, db: &Path, to: Option<&str>) -> Result<(), Error> {
+    let Some((input_hash, jws_token)) = sign(cfg)? else {
+        return Ok(());
+    };
+    if let Some(url) = to {
+        http_cache::upload_signature(url, &input_hash, &jws_token)?;
+    }
+    if let Err(e) = TraceDb::open(db).and_then(|db| db.insert(&input_hash, [jws_token.as_str()])) {
+        eprintln!("warning: trace for {input_hash} not recorded in {}: {e}", db.display());
     }
     Ok(())
 }
