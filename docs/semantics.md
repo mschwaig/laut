@@ -48,13 +48,16 @@ A *trust model* `M` is a threshold tree, matching the implementation in
 `laut-verify/src/verifier.rs`:
 
 - `Key(k)` — a leaf naming a single trusted signing key.
+- `KeyLegacy(k)` — a leaf naming a legacy signing key. See
+  [Legacy signers](#legacy-signers).
 - `Threshold(t, [M₁, …, Mₙ])` — an internal node, `1 ≤ t ≤ n`, satisfied by a
   key set when at least `t` of its children are.
 
-**Well-formedness.** Each key appears in at most one leaf of the tree. Without
-this, one key could satisfy several leaves at once and a threshold would count
-the same signature more than once; with it, a set of keys determines exactly
-which leaves it lights.
+**Well-formedness.** Each key appears in at most one `Key` leaf and at most
+one `KeyLegacy` leaf of the tree. Without this, one key could satisfy several
+leaves of the same kind and a threshold would count the same signature more
+than once. A key in both kinds of leaf lights only one of them per position.
+See [Legacy signers](#legacy-signers).
 
 A threshold tree denotes a **monotone access structure**: the family of key
 sets that satisfy it, called **qualified sets**. The family is upward closed
@@ -103,19 +106,21 @@ set `W` of grounded paths along `P` such that at every position of `P`:
 
 1. **No overcounting.** No two paths of `W` use entries with the same signer
    at that position. A signer may carry different paths at different
-   positions, but never two paths at one position. (Formally: unit vertex
-   capacity after identifying, per position, all entries with the same
+   positions, but never two paths at one position. This holds per key, even
+   for a key that fills both a legacy and a regular leaf. (Formally: unit
+   vertex capacity after identifying, per position, all entries with the same
    signer.)
-2. **Qualification.** The set of signers used by `W` at that position is a
-   qualified set of `M`.
+2. **Qualification.** The leaves lit by `W` at that position satisfy `M`. A
+   path that terminates at an entry lights its signer's `KeyLegacy` leaf. A
+   path that continues through an entry lights its signer's `Key` leaf.
 
 **Verification of `(D, S)` succeeds iff every dependency path of the target
 has a witness family.**
 
 Spelled out:
 
-- Since keys are unique in the model and paths are signer-disjoint per
-  position, condition 2 says: at every position the family presents `|W|`
+- Paths are signer-disjoint per position, and each signature lights one leaf.
+  So condition 2 means that at every position the family presents `|W|`
   distinct signatures lighting a satisfying set of leaves. Evidence is counted
   per signature per position — never per key across positions, never per
   reachable claim.
@@ -250,6 +255,14 @@ permitted only as direct children of an outermost `Threshold(1, [...])` in the
 trust model — a flat OR at the very top. The trust model is then read as
 "trust this legacy signer's word for the whole chain, OR satisfy the stricter
 sub-model below."
+
+The same key may be both a legacy signer and a regular key in the stricter
+sub-model, so a signer can migrate without switching keys. An entry by that
+key can terminate a path via the legacy leaf or continue it via the regular
+leaf. Each path picks one of the two. Condition 1 still holds per key, so one
+signature by that key counts for at most one path per position. It cannot
+carry one path via the legacy leaf and a second path via the regular leaf at
+the same position.
 
 ## Implementation
 

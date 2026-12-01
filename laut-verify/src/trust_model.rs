@@ -39,7 +39,7 @@ pub enum Error {
         #[source]
         source: VerifyingKeyError,
     },
-    #[error("the same public key appears more than once in the trust model (as {first:?} and {second:?})")]
+    #[error("the same public key appears under two names in the trust model ({first:?} and {second:?})")]
     DuplicateKey { first: String, second: String },
     #[error("trust model validation: {0}")]
     Validation(String),
@@ -89,7 +89,7 @@ pub struct TrustedKey {
 }
 
 /// Resolve a [`TrustModelSpec`] into a validated [`TrustModel`], interning
-/// each leaf's kid. Also returns the [`TrustedKey`] of every leaf for
+/// each leaf's kid. Also returns one [`TrustedKey`] per distinct key for
 /// signature verification.
 pub fn resolve_spec(
     spec: &TrustModelSpec,
@@ -147,9 +147,10 @@ impl Resolver<'_> {
         })
     }
 
-    /// Parse `name:base64-public-key`, reject key material already used by
-    /// another leaf (under any name), and intern its kid. `validate()` only
-    /// sees kids, so it can't catch the same key under two names.
+    /// Parse `name:base64-public-key` and intern its kid. Rejects key
+    /// material already used under another name, which `validate()` can't
+    /// see because it only compares kids. `validate()` rejects a kid repeated
+    /// in leaves of the same kind.
     fn resolve_key(&mut self, spec: &str) -> Result<KeyId, Error> {
         let parsed = VerifyingKey::parse(spec).map_err(|source| Error::InvalidKey {
             spec: spec.to_owned(),
@@ -157,12 +158,14 @@ impl Resolver<'_> {
         })?;
         let key = *parsed.verifying_key();
         let kid = thumbprint::kid(parsed.name(), key.as_bytes());
-        if let Some(prev) = self.keys.iter().find(|k| k.key == key) {
-            return Err(Error::DuplicateKey { first: prev.kid.clone(), second: kid });
+        match self.keys.iter().find(|k| k.key == key) {
+            Some(prev) if prev.kid != kid => {
+                return Err(Error::DuplicateKey { first: prev.kid.clone(), second: kid });
+            }
+            Some(_) => {}
+            None => self.keys.push(TrustedKey { kid: kid.clone(), key }),
         }
-        let id = self.interner.key(&kid);
-        self.keys.push(TrustedKey { kid, key });
-        Ok(id)
+        Ok(self.interner.key(&kid))
     }
 }
 
@@ -241,9 +244,9 @@ mod tests {
         assert!(matches!(err, Error::Validation(_)));
     }
 
-    /// A key may appear in at most one leaf (otherwise one signature could
-    /// light several leaves at once), whatever name it is given and whether
-    /// it comes inline, as legacy, or generated.
+    /// A key may not appear in two leaves of the same kind (otherwise one
+    /// signature could light several leaves at once), nor under two names,
+    /// whether it comes inline, as legacy, or generated.
     #[test]
     fn same_key_in_two_leaves_rejected() {
         let nested = TrustModelSpec::Threshold {
@@ -274,10 +277,34 @@ mod tests {
                 TrustModelSpec::Generated { generated },
             ],
         };
-        for spec in [nested, renamed_legacy, renamed_generated] {
+        let err = resolve_spec(&nested, &mut StringInterner::new()).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{err}");
+        for spec in [renamed_legacy, renamed_generated] {
             let err = resolve_spec(&spec, &mut StringInterner::new()).unwrap_err();
             assert!(matches!(err, Error::DuplicateKey { .. }), "{err}");
         }
+    }
+
+    /// A signer migrating from legacy to laut trust keeps its key: one
+    /// `key_legacy` and one `key` leaf with the same name resolve to one
+    /// trusted key.
+    #[test]
+    fn same_key_as_legacy_and_key_resolves() {
+        let spec = TrustModelSpec::Threshold {
+            threshold: 1,
+            of: vec![
+                TrustModelSpec::KeyLegacy { key_legacy: key_spec("cache", &[1u8; 32]) },
+                TrustModelSpec::Threshold {
+                    threshold: 2,
+                    of: vec![
+                        TrustModelSpec::Key { key: key_spec("cache", &[1u8; 32]) },
+                        TrustModelSpec::Key { key: key_spec("b", &[2u8; 32]) },
+                    ],
+                },
+            ],
+        };
+        let (_, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
+        assert_eq!(keys.len(), 2);
     }
 
     /// Signer sets are u64 bitmasks in the verifier.

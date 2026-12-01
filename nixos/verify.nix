@@ -98,7 +98,7 @@ in
         top-level `threshold = 1`), a `{ generated = true; }` leaf (the key
         `services.laut.sign` generated on this host), or
         `{ threshold = n; of = [ ... ]; }`. Each key may appear in at most
-        one leaf.
+        one `key` and one `key_legacy` leaf, under the same name.
 
         The default trusts only this host's own builds, so enabling both
         `services.laut.sign` and `services.laut.verify` works without
