@@ -186,7 +186,9 @@ Some canonical shapes:
 `key_legacy` marks a key that short-circuits upstream verification at the
 point where it signs — useful for trusting an existing cache "as-is". It is
 only permitted as a direct child of a top-level `threshold = 1` (an OR at the
-root of the model).
+root of the model). A key may appear once as `key_legacy` and once as `key`
+(under the same name), so a signer can move from legacy to laut trust without
+switching keys.
 
 The verification semantics are defined in
 [docs/semantics.md](docs/semantics.md).

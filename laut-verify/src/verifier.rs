@@ -33,11 +33,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::string_interner::{ContentHash, KeyId, OutputName, RDrv, UDrv};
 
-/// Signer sets are `u64` bitmasks over the model's keys.
-pub const MAX_KEYS: usize = u64::BITS as usize;
+/// Signer sets are `u64` bitmasks over the model's leaves.
+pub const MAX_LEAVES: usize = u64::BITS as usize;
 
 /// A recursive threshold-based trust model. `KeyLegacy` marks a key that
 /// short-circuits the linking-up check at the point where it signs.
+///
+/// Leaves (`Key` and `KeyLegacy`), in tree order, are numbered `0..`; that
+/// index is the leaf's bit in signer bitmasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustModel {
     Key(KeyId),
@@ -46,25 +49,35 @@ pub enum TrustModel {
 }
 
 impl TrustModel {
-    /// Pure monotone predicate over a key set: is `keys` a qualified set of
-    /// the access structure this model denotes?
-    pub fn satisfied_by(&self, keys: &HashSet<KeyId>) -> bool {
+    /// Is the set of leaves in `mask` a qualified set of the access
+    /// structure this model denotes?
+    fn satisfied_by(&self, mask: u64) -> bool {
+        self.satisfied_from(mask, &mut 0)
+    }
+
+    /// `next` is the bit of the first leaf in `self`; advanced past its leaves.
+    fn satisfied_from(&self, mask: u64, next: &mut usize) -> bool {
         match self {
-            TrustModel::Key(k) | TrustModel::KeyLegacy(k) => keys.contains(k),
+            TrustModel::Key(_) | TrustModel::KeyLegacy(_) => {
+                let hit = mask & (1 << *next) != 0;
+                *next += 1;
+                hit
+            }
+            // `count` visits every child, so each advances `next`.
             TrustModel::Threshold(t, children) => {
-                let count = children.iter().filter(|c| c.satisfied_by(keys)).count();
-                count >= *t
+                children.iter().filter(|c| c.satisfied_from(mask, next)).count() >= *t
             }
         }
     }
 
-    /// Leaf keys in tree order (both `Key` and `KeyLegacy`).
-    fn collect_leaf_keys(&self, out: &mut Vec<KeyId>) {
+    /// Leaves in tree order as `(key, is_legacy)`.
+    fn collect_leaves(&self, out: &mut Vec<(KeyId, bool)>) {
         match self {
-            TrustModel::Key(k) | TrustModel::KeyLegacy(k) => out.push(*k),
+            TrustModel::Key(k) => out.push((*k, false)),
+            TrustModel::KeyLegacy(k) => out.push((*k, true)),
             TrustModel::Threshold(_, children) => {
                 for c in children {
-                    c.collect_leaf_keys(out);
+                    c.collect_leaves(out);
                 }
             }
         }
@@ -86,29 +99,32 @@ impl TrustModel {
 
     /// Structural well-formedness:
     ///
-    /// - At most [`MAX_KEYS`] leaves.
-    /// - Each key appears in at most one leaf. Otherwise a single key could
-    ///   satisfy several leaves at once and a threshold would count the same
-    ///   signature more than once.
+    /// - At most [`MAX_LEAVES`] leaves.
+    /// - Each key appears in at most one `Key` and at most one `KeyLegacy`
+    ///   leaf. Otherwise a threshold could count the same signature more than
+    ///   once. A key may be in both kinds of leaf, so a signer can move from
+    ///   legacy to laut trust without a new key. The search still gives each
+    ///   key unit capacity per position, so one signature serves one path.
     /// - Every `Threshold(t, children)` has `1 <= t <= children.len()`.
     /// - `KeyLegacy` may only appear as a direct child of a top-level
     ///   `Threshold(1, ...)`. This is what makes the legacy short-circuit
     ///   unambiguous: the user opts in to "trust this signer as-is" via an OR
     ///   at the very root of the model.
     pub fn validate(&self) -> Result<(), String> {
-        let mut leaf_keys = Vec::new();
-        self.collect_leaf_keys(&mut leaf_keys);
-        if leaf_keys.len() > MAX_KEYS {
+        let mut leaves = Vec::new();
+        self.collect_leaves(&mut leaves);
+        if leaves.len() > MAX_LEAVES {
             return Err(format!(
-                "trust model has {} keys; at most {MAX_KEYS} are supported",
-                leaf_keys.len()
+                "trust model has {} leaves; at most {MAX_LEAVES} are supported",
+                leaves.len()
             ));
         }
         let mut seen = HashSet::new();
-        for k in &leaf_keys {
-            if !seen.insert(*k) {
+        for leaf in &leaves {
+            if !seen.insert(*leaf) {
                 return Err(
-                    "a key may appear in at most one leaf of the trust model".into(),
+                    "a key may appear in at most one key and one key_legacy leaf of the trust model"
+                        .into(),
                 );
             }
         }
@@ -137,21 +153,6 @@ impl TrustModel {
                 Ok(())
             }
         }
-    }
-
-    /// Keys of the `KeyLegacy` leaves, which [`Self::validate`] confines to
-    /// direct children of the root.
-    fn legacy_keys(&self) -> HashSet<KeyId> {
-        let TrustModel::Threshold(_, children) = self else {
-            return HashSet::new();
-        };
-        children
-            .iter()
-            .filter_map(|c| match c {
-                TrustModel::KeyLegacy(k) => Some(*k),
-                _ => None,
-            })
-            .collect()
     }
 
     fn validate_thresholds(&self) -> Result<(), String> {
@@ -301,10 +302,10 @@ type Demands = Vec<Subset>;
 #[derive(Clone, Debug)]
 enum RouteOption {
     /// The path continues upstream through claims on this rdrv; `signers` is
-    /// the bitmask of (non-legacy) model keys signing a matching claim on it.
+    /// the bitmask of `Key` leaves whose key signed a matching claim on it.
     Continue { rdrv: RDrv, signers: u64 },
     /// The path terminates at a legacy-signed claim; `signers` is the bitmask
-    /// of legacy keys with a matching claim at this position.
+    /// of `KeyLegacy` leaves whose key signed a matching claim at this position.
     Terminate { signers: u64 },
 }
 
@@ -333,13 +334,17 @@ pub struct VerifyResult {
 pub struct Verifier<'a> {
     facts: &'a Facts,
     trust_model: &'a TrustModel,
-    legacy_keys: HashSet<KeyId>,
 
-    /// Model keys in a stable order; the index is the key's bit position in
-    /// signer bitmasks. Claims by keys outside the model can never contribute
-    /// to a qualified set and are ignored entirely.
-    model_keys: Vec<KeyId>,
-    key_bit: HashMap<KeyId, usize>,
+    /// The key of each leaf, in tree order; the index is the leaf's bit in
+    /// signer bitmasks.
+    leaves: Vec<KeyId>,
+    /// The bits of the leaves each key appears in. Claims by keys outside the
+    /// model can never contribute to a qualified set and are ignored entirely.
+    key_masks: HashMap<KeyId, u64>,
+    /// The bits of the `KeyLegacy` leaves.
+    legacy_mask: u64,
+    /// Per leaf bit, the `key_masks` entry of that leaf's key.
+    key_mask_of_bit: Vec<u64>,
     /// Smallest possible family width (size of the smallest qualified set).
     min_width: usize,
 
@@ -356,20 +361,26 @@ impl<'a> Verifier<'a> {
     /// `trust_model` must have passed [`TrustModel::validate`].
     pub fn new(facts: &'a Facts, trust_model: &'a TrustModel) -> Self {
         debug_assert_eq!(trust_model.validate(), Ok(()));
-        let mut model_keys = Vec::new();
-        trust_model.collect_leaf_keys(&mut model_keys);
-        let key_bit = model_keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (*k, i))
-            .collect();
+        let mut tagged = Vec::new();
+        trust_model.collect_leaves(&mut tagged);
+        let mut key_masks: HashMap<KeyId, u64> = HashMap::new();
+        let mut legacy_mask = 0;
+        for (bit, (key, legacy)) in tagged.iter().enumerate() {
+            *key_masks.entry(*key).or_default() |= 1 << bit;
+            if *legacy {
+                legacy_mask |= 1 << bit;
+            }
+        }
+        let key_mask_of_bit = tagged.iter().map(|(key, _)| key_masks[key]).collect();
+        let leaves = tagged.into_iter().map(|(key, _)| key).collect();
         let min_width = trust_model.min_qualified_size();
         Verifier {
             facts,
             trust_model,
-            legacy_keys: trust_model.legacy_keys(),
-            model_keys,
-            key_bit,
+            leaves,
+            key_masks,
+            legacy_mask,
+            key_mask_of_bit,
             min_width,
             covered_memo: HashMap::new(),
             qualified_memo: HashMap::new(),
@@ -391,7 +402,8 @@ impl<'a> Verifier<'a> {
         } else {
             // Family width is chosen per dependency path; feed every viable
             // width as an alternative demand multiset for the target position.
-            let alternatives: Vec<Demands> = (self.min_width..=self.model_keys.len())
+            // Unit capacity per key caps the width at the number of keys.
+            let alternatives: Vec<Demands> = (self.min_width..=self.key_masks.len())
                 .map(|m| vec![target_subset.clone(); m])
                 .collect();
             self.covered(target_udrv, alternatives)
@@ -532,14 +544,11 @@ impl<'a> Verifier<'a> {
                     }
                     // Signers outside the model can never contribute to a
                     // qualified set; ignore their claims.
-                    let Some(&bit) = self.key_bit.get(&claim.signer) else {
+                    let Some(&mask) = self.key_masks.get(&claim.signer) else {
                         continue;
                     };
-                    if self.legacy_keys.contains(&claim.signer) {
-                        legacy_signers |= 1 << bit;
-                    } else {
-                        signers |= 1 << bit;
-                    }
+                    signers |= mask & !self.legacy_mask;
+                    legacy_signers |= mask & self.legacy_mask;
                 }
                 if signers != 0 {
                     opts.push(RouteOption::Continue { rdrv, signers });
@@ -584,14 +593,15 @@ impl<'a> Verifier<'a> {
 
             // Injective signer assignment: track the set of achievable signer
             // bitmasks across demands (condition 1), then check any of them is
-            // qualified (condition 2).
+            // qualified (condition 2). A key has unit capacity, so once one of
+            // its leaves is used, its other leaf is no longer free.
             let mut masks: HashSet<u64> = HashSet::new();
             masks.insert(0);
             for opt in &route {
                 let signers = opt.signers();
                 let mut next = HashSet::new();
                 for &mask in &masks {
-                    let mut free = signers & !mask;
+                    let mut free = signers & !self.keys_closure(mask);
                     while free != 0 {
                         let bit = free & free.wrapping_neg();
                         next.insert(mask | bit);
@@ -650,16 +660,26 @@ impl<'a> Verifier<'a> {
         if let Some(&q) = self.qualified_memo.get(&mask) {
             return q;
         }
-        let keys: HashSet<KeyId> = self.keys_in_mask(mask).collect();
-        let q = self.trust_model.satisfied_by(&keys);
+        let q = self.trust_model.satisfied_by(mask);
         self.qualified_memo.insert(mask, q);
         q
     }
 
+    /// All leaf bits of every key that has a leaf in `mask`.
+    fn keys_closure(&self, mask: u64) -> u64 {
+        let mut closure = 0;
+        let mut rest = mask;
+        while rest != 0 {
+            closure |= self.key_mask_of_bit[rest.trailing_zeros() as usize];
+            rest &= rest - 1;
+        }
+        closure
+    }
+
     fn keys_in_mask(&self, mask: u64) -> impl Iterator<Item = KeyId> + '_ {
-        (0..self.model_keys.len())
+        (0..self.leaves.len())
             .filter(move |bit| mask & (1 << bit) != 0)
-            .map(|bit| self.model_keys[bit])
+            .map(|bit| self.leaves[bit])
     }
 }
 
@@ -1123,6 +1143,58 @@ mod tests {
         assert!(!result.evidence.contains_key(&A));
     }
 
+    /// A migrating signer's key is both a legacy leaf and a `Key` leaf. Its
+    /// claim still terminates via the legacy leaf, and it never counts twice
+    /// toward the stricter sub-model.
+    #[test]
+    fn key_both_legacy_and_regular() {
+        let tm = TrustModel::Threshold(
+            1,
+            vec![
+                TrustModel::KeyLegacy(K_CACHE),
+                threshold(2, &[K_CACHE, K1]),
+            ],
+        );
+        assert_eq!(tm.validate(), Ok(()));
+
+        let mut facts = Facts::new();
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
+        facts.add_claim(R_B_1, K_CACHE, make_output_map(&[(OUT, HB)]));
+        let mut v = Verifier::new(&facts, &tm);
+        assert!(v.verify(B, make_subset(&[(OUT, HB)])).verified);
+
+        // Without the legacy leaf, K_CACHE alone can't meet threshold 2.
+        let strict = TrustModel::Threshold(1, vec![threshold(2, &[K_CACHE, K1])]);
+        let mut v = Verifier::new(&facts, &strict);
+        assert!(!v.verify(B, make_subset(&[(OUT, HB)])).verified);
+    }
+
+    /// One signature by a key in both a legacy and a regular leaf serves at
+    /// most one path per position. Here K_CACHE alone signs A, so it cannot
+    /// carry the width-2 family that K1 and K2 start at B.
+    #[test]
+    fn key_both_legacy_and_regular_no_double_use() {
+        let mut facts = Facts::new();
+        facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
+        facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
+        facts.add_claim(R_A_1, K_CACHE, make_output_map(&[(OUT, HA)]));
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
+        facts.add_claim(R_B_1, K1, make_output_map(&[(OUT, HB)]));
+        facts.add_claim(R_B_1, K2, make_output_map(&[(OUT, HB)]));
+
+        let tm = TrustModel::Threshold(
+            1,
+            vec![
+                TrustModel::KeyLegacy(K_CACHE),
+                threshold(2, &[K_CACHE, K1, K2]),
+            ],
+        );
+        let mut v = Verifier::new(&facts, &tm);
+        let result = v.verify(B, make_subset(&[(OUT, HB)]));
+        assert!(!result.verified);
+        assert!(unservable_at(&result, A));
+    }
+
     /// `KeyLegacy` is rejected if it appears outside a top-level Threshold(1, ...).
     #[test]
     fn legacy_rejected_inside_nested_model() {
@@ -1142,7 +1214,7 @@ mod tests {
         assert!(tm.validate().is_err());
     }
 
-    /// A key may appear in at most one leaf of the trust model. Duplicates would let
+    /// A key may appear in at most one leaf of each kind. Duplicates would let
     /// a single signature light several leaves at once (self-corroboration).
     #[test]
     fn duplicate_key_in_model_rejected() {
@@ -1156,6 +1228,12 @@ mod tests {
                 TrustModel::Key(K1),
                 TrustModel::Threshold(1, vec![TrustModel::Key(K1), TrustModel::Key(K2)]),
             ],
+        );
+        assert!(tm.validate().is_err());
+
+        let tm = TrustModel::Threshold(
+            1,
+            vec![TrustModel::KeyLegacy(K1), TrustModel::KeyLegacy(K1)],
         );
         assert!(tm.validate().is_err());
     }
