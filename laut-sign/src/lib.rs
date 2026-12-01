@@ -8,6 +8,7 @@
 //!
 //! Verification-specific logic lives in `laut-verify`.
 
+pub mod cache;
 pub mod constructive_trace;
 pub mod content_hash;
 pub mod derivation;
@@ -19,3 +20,4 @@ pub mod nix_cmd;
 pub mod sign;
 pub mod store_path;
 pub mod thumbprint;
+pub mod trace_db;

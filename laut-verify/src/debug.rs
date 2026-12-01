@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use laut_sign::cache::{self, CacheTransport};
 use serde_json::Value;
 
 use base64::Engine as _;
@@ -112,7 +113,7 @@ pub enum CorpusError {
         source: std::io::Error,
     },
     #[error("{0}")]
-    Backend(#[from] crate::backend::Error),
+    Cache(#[from] cache::Error),
     #[error("failed to read directory {path:?}: {source}")]
     DirRead {
         path: String,
@@ -133,15 +134,13 @@ pub enum CorpusError {
 /// not indexed. The flag-gated invariant is "preimages are only ever
 /// generated when the signer opts in", so absence is expected.
 ///
-/// Dispatches on the same URL schemes as `Backend::fetch_signatures`:
+/// Dispatches on the same URL schemes as remote signature fetches:
 /// `http(s)://` requires a JSON listing endpoint at `/traces/`; `file://`
 /// reads `<path>/traces/` from disk.
 pub fn build_corpus_from_cache(cache_url: &str) -> Result<InMemoryCorpusIndex, CorpusError> {
-    match crate::backend::parse_cache_url(cache_url)? {
-        crate::backend::CacheTransport::Http(url) => build_from_http(&url),
-        crate::backend::CacheTransport::File(dir) => {
-            build_from_dir(&dir.join("traces"))
-        }
+    match cache::parse_cache_url(cache_url)? {
+        CacheTransport::Http(url) => build_from_http(&url),
+        CacheTransport::File(dir) => build_from_dir(&cache::traces_dir(&dir)),
     }
 }
 
@@ -185,15 +184,8 @@ fn build_from_dir(traces_dir: &std::path::Path) -> Result<InMemoryCorpusIndex, C
 }
 
 fn extract_into(index: &mut InMemoryCorpusIndex, body: &[u8]) {
-    let Ok(parsed): serde_json::Result<Value> = serde_json::from_slice(body) else {
-        return;
-    };
-    let Some(sigs) = parsed.get("signatures").and_then(|v| v.as_array()) else {
-        return;
-    };
-    for sig in sigs {
-        let Some(jws) = sig.as_str() else { continue };
-        let Some((drv_name, drv_path, aterm)) = extract_debug_from_jws(jws) else {
+    for jws in cache::parse_signatures(body) {
+        let Some((drv_name, drv_path, aterm)) = extract_debug_from_jws(&jws) else {
             continue;
         };
         index.add(

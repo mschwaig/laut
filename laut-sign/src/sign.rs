@@ -24,6 +24,7 @@ use crate::ia_closure;
 use crate::keyfiles;
 use crate::nix_cmd;
 use crate::store_path;
+use crate::trace_db::TraceDb;
 
 pub mod jws;
 pub mod nix_version;
@@ -354,11 +355,20 @@ fn sign_ia_outputs(
     Ok((input_hash, Value::Object(castore_outputs), debug_data))
 }
 
-/// Sign and POST to the given HTTP cache. Silently no-ops on the same
-/// "out of scope" cases as [`sign`].
-pub fn sign_and_upload(cfg: &SignConfig, to: &str) -> Result<(), Error> {
-    if let Some((input_hash, jws_token)) = sign(cfg)? {
-        http_cache::upload_signature(to, &input_hash, &jws_token)?;
+/// Sign, upload the trace to the HTTP cache `to` (a canonical base URL, see
+/// [`http_cache::parse_http_cache_url`]) if given, and record it in the local
+/// trace `db`. Recording is best effort: any user can block the DB by holding
+/// a read open, and a failing post-build hook stops the nix build loop.
+/// Silently no-ops on the same "out of scope" cases as [`sign`].
+pub fn sign_and_upload(cfg: &SignConfig, db: &Path, to: Option<&str>) -> Result<(), Error> {
+    let Some((input_hash, jws_token)) = sign(cfg)? else {
+        return Ok(());
+    };
+    if let Some(url) = to {
+        http_cache::upload_signature(url, &input_hash, &jws_token)?;
+    }
+    if let Err(e) = TraceDb::open(db).and_then(|db| db.insert(&input_hash, [jws_token.as_str()])) {
+        eprintln!("warning: trace for {input_hash} not recorded in {}: {e}", db.display());
     }
     Ok(())
 }

@@ -1,30 +1,26 @@
 //! Integration tests for the verification orchestrator.
 //!
 //! Fixtures live in the repo's `tests/data/` (the same files the old Python
-//! tests used). Tests load them, pre-populate an `InMemoryBackend`, and walk
-//! the orchestrator without touching the system `nix` or the network.
+//! tests used). Tests load them into an `InMemoryBackend` and an in-memory
+//! trace DB, and walk the orchestrator without touching the system `nix` or
+//! the network.
+
+mod common;
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use ed25519_dalek::SigningKey;
+use common::{data_dir, fixture_cache_root, signatures_dir};
+use laut_sign::cache::{self, CacheTransport};
+use laut_sign::trace_db::TraceDb;
 use laut_verify::backend::InMemoryBackend;
-use laut_verify::keyfiles;
 use laut_verify::orchestrator::{cartesian_product, Config, Error, Orchestrator};
+use laut_verify::trust_model::TrustModelSpec;
 use laut_verify::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// `<repo-root>/tests/data`. We resolve relative to `CARGO_MANIFEST_DIR`
-/// (this crate's dir is `laut-verify` at the repo root).
-fn data_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("tests")
-        .join("data")
-}
 
 fn read_recursive(name: &str) -> String {
     fs::read_to_string(data_dir().join("drv_lookup").join(name))
@@ -37,36 +33,33 @@ fn read_aterms(name: &str) -> HashMap<String, String> {
     serde_json::from_str(&raw).expect("aterm fixture is not a JSON map")
 }
 
-fn read_all_signatures() -> HashMap<String, Vec<u8>> {
-    let dir = data_dir().join("traces").join("signatures");
-    let mut out = HashMap::new();
-    for entry in fs::read_dir(&dir).expect("signatures dir missing") {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let bytes = fs::read(&path).expect("signature file unreadable");
-        out.insert(fname.to_owned(), bytes);
+/// The fixture signatures as a trace DB.
+fn fixture_trace_db() -> TraceDb {
+    let db = TraceDb::in_memory().unwrap();
+    for entry in fs::read_dir(signatures_dir()).expect("signatures dir missing") {
+        let path = entry.unwrap().path();
+        let input_hash = path.file_name().unwrap().to_str().unwrap();
+        let signatures = cache::parse_signatures(&fs::read(&path).unwrap());
+        db.insert(input_hash, signatures.iter().map(String::as_str)).unwrap();
     }
-    out
+    db
 }
 
-fn read_public_key(name: &str) -> (String, Vec<u8>) {
+fn read_key_spec(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("testkeys")
         .join(name);
-    keyfiles::parse_public_key_file(&path)
-        .map(|(name, key)| (name, key.to_vec()))
-        .expect("public key fixture invalid")
+    fs::read_to_string(&path)
+        .expect("key file missing")
+        .trim()
+        .to_owned()
 }
 
 fn ca_backend() -> InMemoryBackend {
     InMemoryBackend {
         recursive_json: read_recursive("hello-ca-recursive-unresolved.drv"),
         aterms: read_aterms("hello-ca-recursive-unresolved-aterm.json"),
-        signatures: read_all_signatures(),
     }
 }
 
@@ -74,18 +67,17 @@ fn ia_backend() -> InMemoryBackend {
     InMemoryBackend {
         recursive_json: read_recursive("hello-ia-recursive-unresolved.drv"),
         aterms: HashMap::new(),
-        signatures: HashMap::new(),
     }
 }
 
-/// `read_public_key` returns the bare `(name, key_bytes)`. For trust-model use
-/// we need them in `(name, key_bytes)` form too — the kid format is computed
-/// inside `Orchestrator::new`.
-fn trusted_keys() -> Vec<(String, Vec<u8>)> {
-    vec![
-        read_public_key("builderA_key.public"),
-        read_public_key("builderB_key.public"),
-    ]
+fn trust_model_spec() -> TrustModelSpec {
+    TrustModelSpec::Threshold {
+        threshold: 2,
+        of: vec![
+            TrustModelSpec::Key { key: read_key_spec("builderA_key.public") },
+            TrustModelSpec::Key { key: read_key_spec("builderB_key.public") },
+        ],
+    }
 }
 
 fn make_orchestrator(
@@ -96,9 +88,11 @@ fn make_orchestrator(
         backend,
         Config {
             root_drv_path: root.to_owned(),
-            cache_urls: vec!["http://mock".to_owned()],
-            trusted_keys: trusted_keys(),
-            ..Default::default()
+            caches: vec![],
+            read_dbs: vec![fixture_trace_db()],
+            user_db: TraceDb::in_memory().unwrap(),
+            trust_model: trust_model_spec(),
+            debug_probe: Box::new(laut_verify::debug::NullProbe),
         },
     )
 }
@@ -165,6 +159,42 @@ fn verify_ca_drv_large_returns_one_resolution() {
     assert_eq!(verified.len(), 1);
 }
 
+/// Signatures only a remote cache has still verify, and end up in the user
+/// trace DB.
+#[test]
+fn remote_signatures_are_kept_in_user_db() {
+    let cache_root = fixture_cache_root();
+    let user_db = cache_root.path().join("user.sqlite");
+
+    let mut orch = Orchestrator::new(
+        ca_backend(),
+        Config {
+            root_drv_path:
+                "/nix/store/cjpxbf5h30808h53lckfyvzacsvfs08q-bootstrap-stage1-stdenv-linux.drv"
+                    .to_owned(),
+            caches: vec![CacheTransport::File(cache_root.path().to_owned())],
+            read_dbs: vec![],
+            user_db: TraceDb::open(&user_db).unwrap(),
+            trust_model: trust_model_spec(),
+            debug_probe: Box::new(laut_verify::debug::NullProbe),
+        },
+    )
+    .expect("orchestrator construction");
+    assert_eq!(orch.verify().expect("verify").len(), 1);
+
+    let fixture = fixture_trace_db();
+    let kept = TraceDb::open_read_only(&user_db).unwrap().unwrap();
+    let hash = fs::read_dir(signatures_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|h| !kept.signatures(h).unwrap().is_empty())
+        .expect("no fetched signature was kept");
+    assert_eq!(
+        kept.signatures(&hash).unwrap().len(),
+        fixture.signatures(&hash).unwrap().len()
+    );
+}
+
 // ---------------- cartesian_product (test_generate_combinations) equivalents ----------------
 
 fn mk_dep(path: &str) -> Arc<UnresolvedDerivation> {
@@ -227,13 +257,4 @@ fn cartesian_three_keys_three_values_each() {
     };
     let combos = cartesian_product(&[mk_set("k0"), mk_set("k1"), mk_set("k2")]);
     assert_eq!(combos.len(), 27);
-}
-
-#[test]
-fn parse_public_key_smoke() {
-    let (name, key_bytes) = read_public_key("builderA_key.public");
-    assert!(!name.is_empty());
-    assert_eq!(key_bytes.len(), 32);
-    // Sanity-check that the key is a valid ed25519 point by reconstructing it.
-    let _ = SigningKey::from_bytes(&[0u8; 32]);
 }
