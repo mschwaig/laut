@@ -48,7 +48,10 @@ jobs:
           - test: medium-ia-verify
           - test: large-ca-verify
           - test: large-ia-verify
-    name: VM Test ${{ matrix.test }}
+          - test: local-ca
+          - test: debug-probe
+          - test: rust-tests
+    name: Check ${{ matrix.test }}
     steps:
     - uses: actions/checkout@v4
     - name: Install Nix
