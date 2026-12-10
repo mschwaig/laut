@@ -56,37 +56,13 @@ impl<B: Backend> Orchestrator<B> {
             .collect();
         signer_names.sort();
         eprintln!(
-            "  trust model satisfied at {} build-step position(s)",
+            "  trust model satisfied across {} build-step position(s)",
             position_count
         );
         eprintln!(
-            "  signers in witness families: {{{}}}",
+            "  signers in grounded builds: {{{}}}",
             signer_names.join(", ")
         );
-    }
-
-    /// Render a demand multiset as `out=hash (×n); ...`, grouping repeated
-    /// subsets with a multiplicity marker.
-    fn format_demands(&self, demands: &[Subset]) -> String {
-        let mut groups: Vec<(&Subset, usize)> = Vec::new();
-        for subset in demands {
-            match groups.last_mut() {
-                Some((prev, count)) if *prev == subset => *count += 1,
-                _ => groups.push((subset, 1)),
-            }
-        }
-        groups
-            .iter()
-            .map(|(subset, count)| {
-                let entries = self.format_entries(subset);
-                if *count > 1 {
-                    format!("{entries} (×{count})")
-                } else {
-                    entries
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
     }
 
     pub(super) fn format_verification_failure(
@@ -98,20 +74,33 @@ impl<B: Backend> Orchestrator<B> {
         let mut out = String::new();
         let _ = writeln!(out, "  candidate: {}", self.format_subset(subset));
 
-        if result.unservable.is_empty() {
+        let Some(failure) = &result.failure else {
+            let _ = writeln!(out, "    no grounded build reaches this candidate");
+            return out;
+        };
+
+        if failure.removed_keys.is_empty() {
+            let _ = writeln!(out, "    no grounded build reaches this candidate");
+        } else {
+            let mut removed: Vec<&str> = failure
+                .removed_keys
+                .iter()
+                .map(|k| self.interner.key_str(*k).unwrap_or("?"))
+                .collect();
+            removed.sort();
             let _ = writeln!(
                 out,
-                "    no grounded, linked claims support this candidate"
+                "    removing untrusted signer(s) {{{}}} leaves no grounded build",
+                removed.join(", ")
             );
-            return out;
         }
 
-        for (udrv, demands) in &result.unservable {
+        for (udrv, missing_subset) in &failure.missing {
             let _ = writeln!(
                 out,
-                "    position {}: no distinct, qualified signers for demanded outputs [{}]",
+                "      missing at {}: {}",
                 self.interner.udrv_str(*udrv).unwrap_or("?"),
-                self.format_demands(demands)
+                self.format_entries(missing_subset)
             );
         }
         out

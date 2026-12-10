@@ -161,8 +161,8 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 - **Trust models**: `laut-verify/src/config.rs` loads `verify.json`;
   `trust_model.rs` resolves its trust-model spec (keys, `generated` leaves,
   validation) into the `TrustModel` type in `verifier.rs`. The `Verifier`
-  there checks for witness families of signer-disjoint grounded paths (see
-  `docs/semantics.md` for the formal definition).
+  there checks that removing any untrusted set of signers still leaves a
+  grounded build (see `docs/semantics.md`).
 - **Storage**: verify reads local sqlite trace DBs
   (`laut-sign/src/trace_db.rs`) before remote caches. The post-build hook
   writes the host DB. `laut verify` keeps verified signatures fetched from
