@@ -40,10 +40,12 @@ pub enum Error {
 }
 
 /// `$XDG_CACHE_HOME/laut/traces.sqlite`, falling back to `~/.cache`.
+/// Empty variables count as unset, so we never resolve relative to the cwd.
 pub fn user_db_path() -> Result<PathBuf, Error> {
-    let base = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let base = match var("XDG_CACHE_HOME") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or(Error::NoCacheDir)?).join(".cache"),
+        None => PathBuf::from(var("HOME").ok_or(Error::NoCacheDir)?).join(".cache"),
     };
     Ok(base.join("laut").join("traces.sqlite"))
 }
