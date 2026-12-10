@@ -40,11 +40,12 @@ let
     else m;
 
   # Validated by laut itself at build time, so a bad trust model fails
-  # `nixos-rebuild` rather than `laut verify`.
+  # `nixos-rebuild` rather than `laut verify`. Cross builds skip the check,
+  # since cfg.package can't run on the build platform.
+  canCheck = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
   configFile =
     pkgs.runCommand "laut-verify.json"
       {
-        nativeBuildInputs = [ cfg.package ];
         json = builtins.toJSON {
           inherit caches;
           trust_model = toSpec cfg.trustModel;
@@ -52,7 +53,7 @@ let
         passAsFile = [ "json" ];
       }
       ''
-        laut verify --check-config --config "$jsonPath"
+        ${lib.optionalString canCheck ''${lib.getExe' cfg.package "laut"} verify --check-config --config "$jsonPath"''}
         cp "$jsonPath" "$out"
       '';
 in

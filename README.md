@@ -103,7 +103,8 @@ by default, so `laut verify nixpkgs#hello` needs no flags. If
 `services.laut.sign` is enabled on the same host, `laut verify` also reads
 its trace DB and its `cacheUrl`, if set, and a `{ generated = true; }` leaf
 stands for the key it generated (the default trust model is just that leaf).
-laut validates the generated config when the system is built, so a malformed trust model fails `nixos-rebuild`:
+laut validates the generated config when the system is built, so a malformed
+trust model fails `nixos-rebuild`. Cross-compiled systems skip this check.
 
 ```nix
 services.laut.verify = {
