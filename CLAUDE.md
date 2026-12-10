@@ -53,6 +53,9 @@ the whole workspace since cargo doesn't drop workspace members):
 cargo test --workspace --no-default-features
 ```
 
+CI runs the same tests with `nix build .#checks.x86_64-linux.rust-tests`,
+which builds `laut` with `with-tests = true`.
+
 The verification orchestrator's integration tests live in
 `laut-verify/tests/orchestrator_fixtures.rs` and `…/debug_probe.rs`; they
 read fixtures from `<repo>/tests/data/` and keys from `<repo>/testkeys/`.

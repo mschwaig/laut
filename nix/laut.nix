@@ -6,6 +6,8 @@
   makeWrapper,
   difftastic,
   sign-only ? false,
+  # Add the test fixtures to the source and run `cargo test`.
+  with-tests ? false,
 }:
 let
   snix-hash = "sha256-JQtnslAFO3dpqzROmCBjpKY+w9CoKDHqJeZSaWR5zgw=";
@@ -21,13 +23,16 @@ let
   # the derivation hash. The accompanying postPatch drops `laut-verify` from
   # the workspace + from `laut-cli/Cargo.toml` so the remaining crates resolve.
   fs = lib.fileset;
-  rustWorkspace = fs.unions [
+  rustWorkspace = fs.unions ([
     ../Cargo.toml
     ../Cargo.lock
     ../laut-cli
     ../laut-sign
     ../laut-verify
-  ];
+  ] ++ lib.optionals with-tests [
+    ../tests/data
+    ../testkeys
+  ]);
   rustSrc =
     fs.toSource {
       root = ../.;
@@ -76,11 +81,9 @@ in
 
     cargoBuildFlags = lib.optionals sign-only [ "--no-default-features" ];
 
-    # Integration tests reference fixtures under the repo's `tests/data/`,
-    # which isn't part of the Rust source root. Skip the check phase here;
-    # `cargo test --workspace` covers it, and the VM tests exercise the
-    # binary end-to-end.
-    doCheck = false;
+    # Off by default so fixture changes don't rebuild the package.
+    doCheck = with-tests;
+    nativeCheckInputs = [ difftastic ];
 
     postInstall = lib.optionalString (!sign-only) ''
       wrapProgram $out/bin/laut \

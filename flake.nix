@@ -52,7 +52,9 @@
       checks.${system} = (import ./vm-tests {
           inherit pkgs nixpkgs-under-test;
           inherit (scope) laut;
-        });
+        }) // {
+          rust-tests = scope.laut.override { with-tests = true; };
+        };
 
       nixosModules.laut = import ./nixos;
       nixosModules.laut-sign = import ./nixos/sign.nix;
