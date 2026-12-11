@@ -5,7 +5,9 @@ start. The format should enable Nix implementations to evolve, rather than hold
 them back. Choices of envelope, payload schema, and implementation must support
 these principles. The [provenance profile](slsa-provenance-v1.md) specifies the
 current wire format; the [verification semantics](semantics.md) define reasoning
-over admitted claims.
+over admitted claims; [hardware-attested builds](hardware-attestation.md)
+describes incorporating TEE attestation (such as AWS Nitro Sandboxes) without
+breaking openness or gradual verification.
 
 ## Independent Evolution
 

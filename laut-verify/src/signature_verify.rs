@@ -7,7 +7,8 @@ use laut_sign::attestation::{self, parse_bundle};
 use laut_sign::cache::{self, CacheTransport};
 use laut_sign::transparency::LogTrust;
 
-use crate::trust_model::TrustedKey;
+use crate::nitro::{self, VerificationTime};
+use crate::trust_model::{AttestationPolicy, TrustedKey};
 
 /// The serialized bundles `cache` holds for `input_hash`. A miss, an
 /// unreachable cache, an oversized object, and a malformed document all yield
@@ -80,9 +81,41 @@ pub fn verify_resolved_trace_signature(
         if log_requirement.is_some_and(|trust| trust.verify(&bundle, &trusted.key).is_err()) {
             return None;
         }
+        if let Some(policy) = &trusted.attestation {
+            verify_hardware_attestation(&statement, input_hash, policy)?;
+        }
         return Some((statement, trusted.kid.clone()));
     }
     None
+}
+
+fn verify_hardware_attestation(
+    statement: &serde_json::Value,
+    input_hash: &str,
+    policy: &AttestationPolicy,
+) -> Option<()> {
+    match policy {
+        AttestationPolicy::AwsNitro(nitro_policy) => {
+            let build_type = attestation::build_type(statement)?;
+            let expected_pcr16 = attestation::nitro_pcr16_expected(build_type, input_hash);
+            let expected_user_data = attestation::claim_commitment(statement).ok()?;
+            let cose_bytes = attestation::extract_nitro_attestation(statement).ok()??;
+            // TODO(timestamps): Once C2SP `cosignature/v1` witness timestamps
+            // or RFC 3161 TSA verification are wired in, pass
+            // `VerificationTime::Trusted(t_log)` here instead. Until then,
+            // `DocumentSelfTimestamp` fails closed unless the policy
+            // explicitly sets `allow_self_timestamp: true`.
+            nitro::verify_attestation(
+                &cose_bytes,
+                nitro_policy,
+                &expected_pcr16,
+                &expected_user_data,
+                VerificationTime::DocumentSelfTimestamp,
+            )
+            .ok()?;
+            Some(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +132,7 @@ mod tests {
         vec![TrustedKey {
             kid: format!("{name}:{}", &fp[..16]),
             key: vk,
+            attestation: None,
         }]
     }
 
@@ -261,5 +295,184 @@ mod tests {
             );
             assert_eq!(claim.is_some(), admitted, "{label}");
         }
+    }
+
+    #[test]
+    fn nitro_attestation_necessary_but_not_sufficient_and_defeats_replay_and_forgery() {
+        use std::collections::BTreeMap;
+
+        use crate::nitro::{NitroPolicy, test_pki::TestNitroPki};
+
+        const NOW: u64 = 1_797_000_000;
+        let pki = TestNitroPki::generate(NOW);
+        let pcr0 = [0xaa; 48];
+        let hash = "0".repeat(32);
+        let other_hash = "1".repeat(32);
+        let op1_key = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
+        let op2_key = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
+        let outputs = json!({
+            "out": {
+                "path": format!("/nix/store/{hash}-test"),
+                "hash": format!("sha256:{}", "0".repeat(52)),
+            }
+        });
+        let castore = json!({"out": "CgA"});
+
+        // Build statement for op1, compute non-circular claim commitment C,
+        // mint real Nitro COSE_Sign1 with PCR0 + pre-build PCR16 + user_data=C,
+        // attach to byproducts, and sign DSSE with op1_key.
+        let mut stmt = attestation::build_trace_statement(
+            &hash,
+            None,
+            &outputs,
+            &castore,
+            42,
+            Some("nix"),
+            Some("2.34"),
+            &attestation::builder_id(&op1_key.verifying_key()).unwrap(),
+            false,
+        )
+        .unwrap();
+        let commitment = attestation::claim_commitment(&stmt).unwrap();
+        let pcr16 = attestation::nitro_pcr16_expected(attestation::CA_BUILD_TYPE, &hash);
+        let pcrs = BTreeMap::from([(0, pcr0), (16, pcr16)]);
+        let cose = pki.mint_attestation(NOW * 1000, &pcrs, Some(&commitment));
+        attestation::attach_nitro_attestation(&mut stmt, &cose).unwrap();
+        let bundle = attestation::Bundle::sign(&stmt, &op1_key).unwrap();
+        let serialized = serde_json::to_string(&bundle).unwrap();
+
+        let make_trusted = |name: &str, sk: &LautSigningKey, att: Option<AttestationPolicy>| {
+            let vk = sk.verifying_key();
+            let fp = vk.spki_fingerprint().unwrap();
+            vec![TrustedKey {
+                kid: format!("{name}:{}", &fp[..16]),
+                key: vk,
+                attestation: att,
+            }]
+        };
+
+        let strict_policy = NitroPolicy {
+            root_cert_der: pki.root_cert_der.clone(),
+            expected_pcrs: BTreeMap::from([(0, pcr0)]),
+            allow_self_timestamp: false,
+        };
+        let self_ts_policy = NitroPolicy {
+            allow_self_timestamp: true,
+            ..strict_policy.clone()
+        };
+
+        // 1. Gradual verification: non-TEE verifier accepts the bundle as-is.
+        let plain_trusted = make_trusted("op1", &op1_key, None);
+        assert!(verify_resolved_trace_signature(&hash, &serialized, &plain_trusted, None).is_some());
+
+        // 2. Fail-closed default: without trusted timestamp, allow_self_timestamp=false rejects.
+        let strict_trusted = make_trusted(
+            "op1",
+            &op1_key,
+            Some(AttestationPolicy::AwsNitro(strict_policy)),
+        );
+        assert!(verify_resolved_trace_signature(&hash, &serialized, &strict_trusted, None).is_none());
+
+        // 3. With allow_self_timestamp=true, valid K_op + Nitro COSE_Sign1 passes.
+        let nitro_trusted = make_trusted(
+            "op1",
+            &op1_key,
+            Some(AttestationPolicy::AwsNitro(self_ts_policy.clone())),
+        );
+        let admitted =
+            verify_resolved_trace_signature(&hash, &serialized, &nitro_trusted, None).unwrap();
+        assert_eq!(admitted.1, nitro_trusted[0].kid);
+
+        // 4. K_op alone is NOT sufficient: omitting the Nitro byproduct fails.
+        let unattested = attestation::create_trace_bundle(
+            &hash, None, &outputs, &castore, 42, None, None, &op1_key, false,
+        )
+        .unwrap();
+        assert!(
+            verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&unattested).unwrap(),
+                &nitro_trusted,
+                None,
+            )
+            .is_none()
+        );
+
+        // 5. Output tampering by compromised parent holding K_op fails because
+        //    user_data == claim_commitment(original) != claim_commitment(tampered).
+        let mut tampered_stmt = stmt.clone();
+        tampered_stmt["subject"][0]["digest"][attestation::NIX_CA_STORE_PATH] =
+            format!("/nix/store/{other_hash}-evil").into();
+        let tampered_bundle = attestation::Bundle::sign(&tampered_stmt, &op1_key).unwrap();
+        assert!(
+            verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&tampered_bundle).unwrap(),
+                &nitro_trusted,
+                None,
+            )
+            .is_none()
+        );
+
+        // 6. Cross-operator replay: op2 steals op1's valid COSE_Sign1 and
+        //    re-signs under K_op2 -> rejected because builder.id is in C.
+        let mut replayed_stmt = stmt.clone();
+        replayed_stmt["predicate"]["runDetails"]["builder"]["id"] =
+            attestation::builder_id(&op2_key.verifying_key()).unwrap().into();
+        let replayed_bundle = attestation::Bundle::sign(&replayed_stmt, &op2_key).unwrap();
+        let op2_trusted = make_trusted(
+            "op2",
+            &op2_key,
+            Some(AttestationPolicy::AwsNitro(self_ts_policy.clone())),
+        );
+        assert!(
+            verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&replayed_bundle).unwrap(),
+                &op2_trusted,
+                None,
+            )
+            .is_none()
+        );
+
+        // 7. Cross-derivation forgery: popped D_evil (PCR16 locked to other_hash)
+        //    tries to forge a trace for hash -> rejected even if user_data matches!
+        let wrong_pcr16 =
+            attestation::nitro_pcr16_expected(attestation::CA_BUILD_TYPE, &other_hash);
+        let cose_wrong_pcr16 = pki.mint_attestation(
+            NOW * 1000,
+            &BTreeMap::from([(0, pcr0), (16, wrong_pcr16)]),
+            Some(&commitment),
+        );
+        let mut forged_stmt = stmt.clone();
+        forged_stmt["predicate"]["runDetails"]
+            .as_object_mut()
+            .unwrap()
+            .remove("byproducts");
+        attestation::attach_nitro_attestation(&mut forged_stmt, &cose_wrong_pcr16).unwrap();
+        let forged_bundle = attestation::Bundle::sign(&forged_stmt, &op1_key).unwrap();
+        assert!(
+            verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&forged_bundle).unwrap(),
+                &nitro_trusted,
+                None,
+            )
+            .is_none()
+        );
+
+        // 8. Wrong PCR0 policy rejected.
+        let wrong_pcr0_trusted = make_trusted(
+            "op1",
+            &op1_key,
+            Some(AttestationPolicy::AwsNitro(NitroPolicy {
+                expected_pcrs: BTreeMap::from([(0, [0xff; 48])]),
+                ..self_ts_policy
+            })),
+        );
+        assert!(
+            verify_resolved_trace_signature(&hash, &serialized, &wrong_pcr0_trusted, None)
+                .is_none()
+        );
     }
 }

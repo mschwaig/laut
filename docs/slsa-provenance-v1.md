@@ -12,10 +12,16 @@ part of the contract of both build types below.
 
 ## Envelope
 
-Use Sigstore Bundle v0.3 (`application/vnd.dev.sigstore.bundle.v0.3+json`) with
-`dsseEnvelope`, payload type `application/vnd.in-toto+json`, and one DSSE
-signature over DSSE PAE. Serialize the statement once; verification uses those
-exact bytes, not canonicalized JSON. Reject duplicate JSON object keys.
+The in-toto Statement v1 / SLSA Provenance v1 payload defined below is
+independent of the outer authentication envelope. Trace collections are JSON
+Lines streams dispatched by each line's `mediaType`; verifiers ignore lines
+with unknown `mediaType` values without failing the collection.
+
+The current managed-key profile uses Sigstore Bundle v0.3
+(`application/vnd.dev.sigstore.bundle.v0.3+json`) with `dsseEnvelope`, payload
+type `application/vnd.in-toto+json`, and one DSSE signature over DSSE PAE.
+Serialize the statement once; verification uses those exact bytes, not
+canonicalized JSON. Reject duplicate JSON object keys.
 
 Supported managed-key build signing algorithms:
 
@@ -224,6 +230,80 @@ named `laut-debug-preimage`, media type `application/json`, with base64 `content
 holding the debugging JSON (derivation name/path and resolved ATerm preimage).
 It is not emitted by default. Debug corpus inspection is deliberately
 unauthenticated and does not admit claims into verification.
+
+## Hardware Attestation Byproducts
+
+Hardware-attested builders (see [hardware-attested builds](hardware-attestation.md))
+keep the standard Sigstore Bundle v0.3 outer envelope signed by a dedicated
+long-lived operator key `K_op`, and attach hardware attestation evidence under
+`predicate.runDetails.byproducts`. Attestation monotonically strengthens a
+claim and does **not** set a `criticalFeatures` marker; consumers that do not
+require attestation may ignore the byproduct while consumers that configure
+`require_attestation` on a trust-model key leaf enforce both `K_op` and the
+hardware evidence.
+
+### Claim Commitment
+
+To bind a hardware attestation document to a statement without circularly
+hashing `byproducts`, laut defines a deterministic 48-byte SHA-384 **claim
+commitment** `C` over the exact authenticated build claim:
+
+```text
+preimage =
+    "laut:claim:v1\0"
+ || u64_be(len(buildType))    || buildType
+ || u64_be(len(builder.id))   || builder.id
+ || u64_be(len(resolvedInput.digest))
+    for each (scheme, value) in resolvedInput.digest sorted by scheme bytes:
+        || u64_be(len(scheme)) || scheme
+        || u64_be(len(value))  || value
+ || u64_be(len(criticalFeatures))
+    for each feature in criticalFeatures sorted by bytes:
+        || u64_be(len(feature)) || feature
+ || u64_be(len(subject))
+    for each subject sorted by subject.name bytes:
+        || u64_be(len(name)) || name
+        || u64_be(len(subject.digest))
+           for each (scheme, value) in subject.digest sorted by scheme bytes:
+               || u64_be(len(scheme)) || scheme
+               || u64_be(len(value))  || value
+
+C = SHA-384(preimage)
+```
+
+All lengths and counts are 8-byte unsigned big-endian integers; strings are
+UTF-8 bytes. `C` commits to `builder.id` (preventing cross-operator replay of a
+hardware attestation), `buildType`, all sibling input and output digests, and
+`criticalFeatures`, while fitting in 48 bytes (`<= 64 B` for SEV-SNP/TDX and
+`<= 512 B` for AWS Nitro `user_data`).
+
+### AWS Nitro Sandboxes (`aws-nitro-nsm-attestation`)
+
+An AWS Nitro Sandbox attaches a `byproducts` entry (at most one per statement):
+
+- `name`: `"aws-nitro-nsm-attestation"`
+- `mediaType`: `"application/cose; cose-type=\"cose-sign1\""`
+- `content`: standard base64 of the raw CBOR `COSE_Sign1` (tag 18, `ES384`)
+  attestation document returned by `/dev/nsm`.
+
+Verification checks:
+
+1. Valid CBOR `COSE_Sign1` (ES384) and valid Nitro `AttestationDocument`
+   structure (`digest == "SHA384"`, non-empty `module_id`, `timestamp > 0`,
+   valid PCR map and CA bundle).
+2. X.509 certificate chain (`certificate` → `cabundle` → configured root CA,
+   e.g. `AWS_NitroEnclaves_Root-G1`) including ECDSA P-384 signatures, basic
+   constraints (`CA`/`pathLenConstraint`), key usage (`keyCertSign` on CAs,
+   `digitalSignature` on leaf), and validity at the verification timestamp
+   (trusted log/TSA timestamp in production).
+3. Configured PCR policy matches, requiring at least one non-zero image
+   measurement (`PCR0` or `PCR8`) to block `debug_mode: true`.
+4. Pre-build input commitment in `PCR16`:
+   ```text
+   PCR16 == SHA-384(0^48 || "laut:v1\0" || buildType || "\0" || nix_ca_rdrv)
+   ```
+   extended and locked via `LockPCR(16)` before running untrusted build code.
+5. `AttestationDocument.user_data == C` (48-byte claim commitment).
 
 ## Storage and Logging
 

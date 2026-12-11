@@ -1,7 +1,7 @@
 //! Managed-key Sigstore bundles and laut's SLSA provenance profile.
 //! See docs/slsa-provenance-v1.md for the wire contract.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use base64::{
     Engine as _, alphabet,
@@ -9,6 +9,7 @@ use base64::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha384};
 
 use crate::keyfiles::{LautSigningKey, LautVerifyingKey};
 
@@ -24,6 +25,8 @@ pub const NIX_RESOLVED_INPUT: &str = "nix-ca-rdrv";
 pub const NIX_CA_STORE_PATH: &str = "nix-ca-store-path";
 pub const NIX_NAR_SHA256: &str = "nix-nar-sha256";
 pub const SNIX_CASTORE_ENTRY: &str = "snix-castore-entry";
+pub const NITRO_ATTESTATION_BYPRODUCT: &str = "aws-nitro-nsm-attestation";
+pub const COSE_SIGN1_MEDIA_TYPE: &str = "application/cose; cose-type=\"cose-sign1\"";
 pub const MAX_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -271,15 +274,20 @@ pub fn nix_output_path(subject: &Value) -> Option<&str> {
     Some(path)
 }
 
-pub fn from_ia(statement: &Value) -> bool {
+pub fn build_type(statement: &Value) -> Option<&str> {
     statement
         .pointer("/predicate/buildDefinition/buildType")
         .and_then(Value::as_str)
-        == Some(IA_BUILD_TYPE)
 }
 
-/// Validate the wire contract without imposing a consumer's feature policy.
-pub fn validate_statement(s: &Value, key: &LautVerifyingKey) -> Result<(), Error> {
+pub fn from_ia(statement: &Value) -> bool {
+    build_type(statement) == Some(IA_BUILD_TYPE)
+}
+
+/// Validate the envelope-agnostic in-toto/SLSA statement structure without
+/// binding `builder.id` to a specific managed signing key or imposing a
+/// consumer's feature policy.
+pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     let invalid = || Error::Invalid("statement does not match laut's SLSA v1 profile");
     if s["_type"] != STATEMENT_TYPE || s["predicateType"] != PREDICATE_TYPE {
         return Err(invalid());
@@ -307,7 +315,10 @@ pub fn validate_statement(s: &Value, key: &LautVerifyingKey) -> Result<(), Error
     }
     validate_identity_resource(params.get("resolvedInput").ok_or_else(invalid)?)?;
     let run = &s["predicate"]["runDetails"];
-    if run["builder"]["id"] != builder_id(key)? {
+    if run["builder"]["id"]
+        .as_str()
+        .is_none_or(|id| id.is_empty())
+    {
         return Err(invalid());
     }
     if let Some(versions) = run["builder"].get("version") {
@@ -344,6 +355,189 @@ pub fn validate_statement(s: &Value, key: &LautVerifyingKey) -> Result<(), Error
     Ok(())
 }
 
+/// Validate the managed-key wire contract: statement structure plus explicit
+/// signer-builder binding (`builder.id == urn:laut:builder:sha256:<spki>`).
+pub fn validate_statement(s: &Value, key: &LautVerifyingKey) -> Result<(), Error> {
+    validate_statement_structure(s)?;
+    if s["predicate"]["runDetails"]["builder"]["id"] != builder_id(key)? {
+        return Err(Error::Invalid(
+            "statement builder.id does not match verifying key",
+        ));
+    }
+    Ok(())
+}
+
+/// Deterministic 48-byte SHA-384 commitment over the authenticated build claim
+/// (`buildType`, `builder.id`, all `resolvedInput` digests, sorted
+/// `criticalFeatures`, and all `subject` names and digests).
+///
+/// Explicitly excludes `byproducts` and `metadata.invocationId` so hardware
+/// attestations (AWS Nitro `user_data`, SEV-SNP `report_data`, TDX
+/// `reportdata`, TPM `qualifyingData`) can bind the exact build claim without
+/// circular hashing when embedded in `predicate.runDetails.byproducts`.
+pub fn claim_commitment(statement: &Value) -> Result<[u8; 48], Error> {
+    validate_statement_structure(statement)?;
+
+    fn update_len(h: &mut Sha384, n: usize) {
+        h.update((n as u64).to_be_bytes());
+    }
+    fn update_str(h: &mut Sha384, s: &str) {
+        update_len(h, s.len());
+        h.update(s.as_bytes());
+    }
+    fn update_digest_set(h: &mut Sha384, map: &serde_json::Map<String, Value>) {
+        let sorted: BTreeMap<&str, &str> = map
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str().expect("validated digest value")))
+            .collect();
+        update_len(h, sorted.len());
+        for (scheme, value) in sorted {
+            update_str(h, scheme);
+            update_str(h, value);
+        }
+    }
+
+    let mut hasher = Sha384::new();
+    hasher.update(b"laut:claim:v1\0");
+
+    let build = &statement["predicate"]["buildDefinition"];
+    update_str(&mut hasher, build["buildType"].as_str().expect("validated buildType"));
+    update_str(
+        &mut hasher,
+        statement["predicate"]["runDetails"]["builder"]["id"]
+            .as_str()
+            .expect("validated builder.id"),
+    );
+
+    let params = build["externalParameters"]
+        .as_object()
+        .expect("validated externalParameters");
+    update_digest_set(
+        &mut hasher,
+        params["resolvedInput"]["digest"]
+            .as_object()
+            .expect("validated resolvedInput.digest"),
+    );
+
+    let mut features = BTreeSet::new();
+    if let Some(arr) = params
+        .get("criticalFeatures")
+        .and_then(Value::as_array)
+    {
+        for f in arr {
+            features.insert(f.as_str().expect("validated feature"));
+        }
+    }
+    update_len(&mut hasher, features.len());
+    for feature in features {
+        update_str(&mut hasher, feature);
+    }
+
+    let mut subjects: BTreeMap<&str, &serde_json::Map<String, Value>> = BTreeMap::new();
+    for subject in statement["subject"].as_array().expect("validated subjects") {
+        let name = subject["name"].as_str().expect("validated subject name");
+        let digests = subject["digest"]
+            .as_object()
+            .expect("validated subject digest");
+        subjects.insert(name, digests);
+    }
+    update_len(&mut hasher, subjects.len());
+    for (name, digests) in subjects {
+        update_str(&mut hasher, name);
+        update_digest_set(&mut hasher, digests);
+    }
+
+    Ok(hasher.finalize().into())
+}
+
+/// Exact payload extended into AWS Nitro `PCR16` (followed by `LockPCR(16)`)
+/// before executing an untrusted derivation build.
+pub fn nitro_pcr16_data(build_type: &str, input_hash: &str) -> Vec<u8> {
+    let mut data = Vec::with_capacity(8 + build_type.len() + 1 + input_hash.len());
+    data.extend_from_slice(b"laut:v1\0");
+    data.extend_from_slice(build_type.as_bytes());
+    data.push(0);
+    data.extend_from_slice(input_hash.as_bytes());
+    data
+}
+
+/// Expected AWS Nitro `PCR16` value after extending the zero initial PCR with
+/// [`nitro_pcr16_data`]: `SHA-384(0^48 || "laut:v1\0" || buildType || "\0" || input_hash)`.
+pub fn nitro_pcr16_expected(build_type: &str, input_hash: &str) -> [u8; 48] {
+    let mut hasher = Sha384::new();
+    hasher.update([0u8; 48]);
+    hasher.update(nitro_pcr16_data(build_type, input_hash));
+    hasher.finalize().into()
+}
+
+/// Attach a raw CBOR `COSE_Sign1` AWS Nitro NSM attestation document under
+/// `predicate.runDetails.byproducts`, preserving any existing byproducts (such
+/// as `laut-debug-preimage`).
+pub fn attach_nitro_attestation(statement: &mut Value, cose_doc: &[u8]) -> Result<(), Error> {
+    if cose_doc.is_empty() {
+        return Err(Error::Invalid("empty Nitro attestation document"));
+    }
+    let run = statement
+        .pointer_mut("/predicate/runDetails")
+        .and_then(Value::as_object_mut)
+        .ok_or(Error::Invalid("statement missing runDetails"))?;
+    let byproducts = run
+        .entry("byproducts")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or(Error::Invalid("runDetails.byproducts must be an array"))?;
+    if byproducts
+        .iter()
+        .any(|b| b.get("name").and_then(Value::as_str) == Some(NITRO_ATTESTATION_BYPRODUCT))
+    {
+        return Err(Error::Invalid("duplicate Nitro attestation byproduct"));
+    }
+    byproducts.push(json!({
+        "name": NITRO_ATTESTATION_BYPRODUCT,
+        "mediaType": COSE_SIGN1_MEDIA_TYPE,
+        "content": encode(cose_doc),
+    }));
+    Ok(())
+}
+
+/// Extract the raw CBOR `COSE_Sign1` bytes of the `aws-nitro-nsm-attestation`
+/// byproduct, if present. Rejects duplicate or malformed Nitro byproduct
+/// entries.
+pub fn extract_nitro_attestation(statement: &Value) -> Result<Option<Vec<u8>>, Error> {
+    let Some(byproducts) = statement
+        .pointer("/predicate/runDetails/byproducts")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let arr = byproducts
+        .as_array()
+        .ok_or(Error::Invalid("runDetails.byproducts must be an array"))?;
+    let mut found: Option<Vec<u8>> = None;
+    for entry in arr {
+        if entry.get("name").and_then(Value::as_str) != Some(NITRO_ATTESTATION_BYPRODUCT) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Error::Invalid("duplicate Nitro attestation byproduct"));
+        }
+        if entry.get("mediaType").and_then(Value::as_str) != Some(COSE_SIGN1_MEDIA_TYPE) {
+            return Err(Error::Invalid("unexpected Nitro attestation mediaType"));
+        }
+        let content = entry
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Invalid("missing Nitro attestation content"))?;
+        let bytes = decode(content)?;
+        if bytes.is_empty() {
+            return Err(Error::Invalid("empty Nitro attestation content"));
+        }
+        found = Some(bytes);
+    }
+    Ok(found)
+}
+
 fn validate_identity_resource(resource: &Value) -> Result<(), Error> {
     let invalid = || Error::Invalid("invalid resource descriptor");
     let fields = resource.as_object().ok_or_else(invalid)?;
@@ -377,8 +571,13 @@ fn validate_identity_resource(resource: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// Build an unsigned in-toto Statement v1 / SLSA Provenance v1 JSON value.
+///
+/// Split out from [`create_trace_bundle`] so hardware-attested signers can
+/// compute [`claim_commitment`], attach attestation evidence via
+/// [`attach_nitro_attestation`], and sign with [`Bundle::sign`].
 #[allow(clippy::too_many_arguments)]
-pub fn create_trace_bundle(
+pub fn build_trace_statement(
     input_hash: &str,
     debug: Option<&Value>,
     outputs: &Value,
@@ -386,9 +585,9 @@ pub fn create_trace_bundle(
     invocation: u128,
     flavor: Option<&str>,
     version: Option<&str>,
-    key: &LautSigningKey,
+    builder_id_str: &str,
     from_ia: bool,
-) -> Result<Bundle, Error> {
+) -> Result<Value, Error> {
     let mut subjects = Vec::new();
     for (name, output) in outputs
         .as_object()
@@ -441,7 +640,7 @@ pub fn create_trace_bundle(
                 },
             },
             "runDetails": {
-                "builder": {"id": builder_id(&key.verifying_key())?, "version": versions},
+                "builder": {"id": builder_id_str, "version": versions},
                 "metadata": {"invocationId": format!("{invocation:032x}")},
             },
         },
@@ -452,6 +651,33 @@ pub fn create_trace_bundle(
             "content": encode(serde_json::to_vec(debug)?),
         }]);
     }
+    Ok(statement)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_trace_bundle(
+    input_hash: &str,
+    debug: Option<&Value>,
+    outputs: &Value,
+    castore: &Value,
+    invocation: u128,
+    flavor: Option<&str>,
+    version: Option<&str>,
+    key: &LautSigningKey,
+    from_ia: bool,
+) -> Result<Bundle, Error> {
+    let bid = builder_id(&key.verifying_key())?;
+    let statement = build_trace_statement(
+        input_hash,
+        debug,
+        outputs,
+        castore,
+        invocation,
+        flavor,
+        version,
+        &bid,
+        from_ia,
+    )?;
     Bundle::sign(&statement, key)
 }
 
@@ -798,5 +1024,153 @@ mod tests {
         for value in ["+/8=", "-_8=", "+/8", "-_8"] {
             assert_eq!(decode(value).unwrap(), [251, 255]);
         }
+    }
+
+    #[test]
+    fn validate_statement_structure_is_decoupled_from_managed_key() {
+        let (key, bundle) = p384_fixture();
+        let mut statement = bundle.verify(&key.verifying_key()).unwrap();
+        // Custom non-key-derived builder.id passes structural validation, but
+        // managed-key validation rejects the mismatch.
+        statement["predicate"]["runDetails"]["builder"]["id"] =
+            "urn:laut:builder:aws-nitro:pcr0:deadbeef".into();
+        assert!(validate_statement_structure(&statement).is_ok());
+        assert!(validate_statement(&statement, &key.verifying_key()).is_err());
+
+        // Empty builder.id still fails structural validation.
+        statement["predicate"]["runDetails"]["builder"]["id"] = "".into();
+        assert!(validate_statement_structure(&statement).is_err());
+    }
+
+    #[test]
+    fn claim_commitment_is_canonical_and_excludes_byproducts() {
+        let (key_a, bundle_a) = p384_fixture();
+        let (key_b, _) = p384_fixture();
+        let mut base = bundle_a.verify(&key_a.verifying_key()).unwrap();
+        // Two outputs + two critical features so we can test order invariance.
+        base["subject"] = json!([
+            {
+                "name": "out",
+                "digest": {
+                    NIX_CA_STORE_PATH: format!("/nix/store/{}-a", "0".repeat(32)),
+                    NIX_NAR_SHA256: "1".repeat(64),
+                }
+            },
+            {
+                "name": "dev",
+                "digest": {
+                    NIX_NAR_SHA256: "2".repeat(64),
+                    NIX_CA_STORE_PATH: format!("/nix/store/{}-a-dev", "3".repeat(32)),
+                }
+            }
+        ]);
+        base["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] =
+            json!(["b-feat", "a-feat"]);
+
+        let c_base = claim_commitment(&base).unwrap();
+
+        // Reordering subjects, criticalFeatures, changing invocationId, and
+        // attaching byproducts must NOT change the commitment (breaks circularity).
+        let mut reordered = base.clone();
+        reordered["subject"] = json!([base["subject"][1].clone(), base["subject"][0].clone()]);
+        reordered["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] =
+            json!(["a-feat", "b-feat"]);
+        reordered["predicate"]["runDetails"]["metadata"]["invocationId"] = "f".repeat(32).into();
+        attach_nitro_attestation(&mut reordered, b"cose-bytes").unwrap();
+        assert_eq!(claim_commitment(&reordered).unwrap(), c_base);
+
+        // Absent / null / [] criticalFeatures all commit identically.
+        let mut cf_empty = base.clone();
+        cf_empty["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] =
+            json!([]);
+        let mut cf_null = cf_empty.clone();
+        cf_null["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] =
+            Value::Null;
+        let mut cf_absent = cf_empty.clone();
+        cf_absent["predicate"]["buildDefinition"]["externalParameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("criticalFeatures");
+        let c_empty = claim_commitment(&cf_empty).unwrap();
+        assert_eq!(claim_commitment(&cf_null).unwrap(), c_empty);
+        assert_eq!(claim_commitment(&cf_absent).unwrap(), c_empty);
+
+        // Mutating any security-relevant field changes the commitment.
+        let mut diff_builder = base.clone();
+        diff_builder["predicate"]["runDetails"]["builder"]["id"] =
+            builder_id(&key_b.verifying_key()).unwrap().into();
+        assert_ne!(claim_commitment(&diff_builder).unwrap(), c_base);
+
+        let mut diff_build_type = base.clone();
+        diff_build_type["predicate"]["buildDefinition"]["buildType"] = IA_BUILD_TYPE.into();
+        assert_ne!(claim_commitment(&diff_build_type).unwrap(), c_base);
+
+        let mut diff_input = base.clone();
+        diff_input["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"]
+            [NIX_RESOLVED_INPUT] = "1".repeat(32).into();
+        assert_ne!(claim_commitment(&diff_input).unwrap(), c_base);
+
+        let mut diff_output = base.clone();
+        diff_output["subject"][0]["digest"][NIX_NAR_SHA256] = "9".repeat(64).into();
+        assert_ne!(claim_commitment(&diff_output).unwrap(), c_base);
+
+        assert_ne!(c_empty, c_base);
+    }
+
+    #[test]
+    fn nitro_pcr16_and_byproduct_round_trip() {
+        let pcr_ca = nitro_pcr16_expected(CA_BUILD_TYPE, &"0".repeat(32));
+        let pcr_ia = nitro_pcr16_expected(IA_BUILD_TYPE, &"0".repeat(32));
+        let pcr_other = nitro_pcr16_expected(CA_BUILD_TYPE, &"1".repeat(32));
+        assert_ne!(pcr_ca, [0u8; 48]);
+        assert_ne!(pcr_ca, pcr_ia);
+        assert_ne!(pcr_ca, pcr_other);
+
+        // Matches Nitro's extend(0^48, data) formula directly.
+        let mut h = Sha384::new();
+        h.update([0u8; 48]);
+        h.update(nitro_pcr16_data(CA_BUILD_TYPE, &"0".repeat(32)));
+        assert_eq!(pcr_ca, <[u8; 48]>::from(h.finalize()));
+
+        // Byproduct attach/extract coexists with laut-debug-preimage and
+        // rejects duplicates or wrong mediaType.
+        let key = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
+        let mut statement = build_trace_statement(
+            &"0".repeat(32),
+            Some(&json!({"drv_name": "test"})),
+            &json!({"out": {"path": format!("/nix/store/{}-test", "0".repeat(32)), "hash": format!("sha256:{}", "0".repeat(52))}}),
+            &json!({"out": "CgA"}),
+            42,
+            Some("nix"),
+            Some("2.34"),
+            &builder_id(&key.verifying_key()).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(extract_nitro_attestation(&statement).unwrap(), None);
+
+        let cose = b"\xd2\x84synthetic-cose-bytes";
+        attach_nitro_attestation(&mut statement, cose).unwrap();
+        assert!(attach_nitro_attestation(&mut statement, cose).is_err());
+
+        let bundle = Bundle::sign(&statement, &key).unwrap();
+        let verified = bundle.verify(&key.verifying_key()).unwrap();
+        assert_eq!(
+            extract_nitro_attestation(&verified).unwrap().as_deref(),
+            Some(cose.as_slice())
+        );
+
+        let mut bad_media = verified.clone();
+        bad_media["predicate"]["runDetails"]["byproducts"][1]["mediaType"] =
+            "application/octet-stream".into();
+        assert!(extract_nitro_attestation(&bad_media).is_err());
+
+        let mut dup = verified;
+        let second = dup["predicate"]["runDetails"]["byproducts"][1].clone();
+        dup["predicate"]["runDetails"]["byproducts"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
+        assert!(extract_nitro_attestation(&dup).is_err());
     }
 }

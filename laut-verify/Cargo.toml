@@ -8,13 +8,17 @@ laut-sign = { path = "../laut-sign" }
 nix-compat = { workspace = true }
 ureq = { workspace = true }
 ed25519-dalek = { workspace = true }
+p384 = { workspace = true }
+data-encoding = { workspace = true }
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+ciborium = "0.2"
+const-oid = "0.9"
+der = "0.7"
+x509-cert = { version = "0.2", features = ["pem"] }
 
 [dev-dependencies]
-data-encoding = { workspace = true }
-ed25519-dalek = { workspace = true }
-p384 = { workspace = true }
+rand = { workspace = true }
 tempfile = { workspace = true }

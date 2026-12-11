@@ -277,3 +277,292 @@ impl<B: Backend> Orchestrator<B> {
         Ok(verified)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::BTreeMap;
+
+    use laut_sign::attestation;
+    use laut_sign::constructive_trace;
+    use laut_sign::keyfiles::{self, KeyAlgorithm, LautSigningKey};
+    use nix_compat::store_path::{hash_placeholder, hash_upstream_placeholder};
+    use serde_json::json;
+
+    use crate::backend::InMemoryBackend;
+    use crate::debug::NullProbe;
+    use crate::nitro::{NitroPolicySpec, test_pki::TestNitroPki};
+    use crate::trust_model::AttestationPolicySpec;
+
+    /// End-to-end orchestrator test for a 2-step CA DAG (`src (FOD) -> lib -> app`)
+    /// under `Threshold(2, [Key(builder_aws + aws_nitro), Key(builder_onprem)])`.
+    /// Exercises real ATerm resolution, claim_commitment, pre-build PCR16 locking,
+    /// X.509 P-384 COSE_Sign1 verification, and adversary-resilience grounding.
+    #[test]
+    fn orchestrator_verifies_hybrid_nitro_attested_and_onprem_threshold() {
+        const NOW: u64 = 1_797_000_000;
+        let pki = TestNitroPki::generate(NOW);
+        let root_pem = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(root_pem.path(), &pki.root_cert_pem).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let aws_sk_path = dir.path().join("aws.key");
+        let onprem_sk_path = dir.path().join("onprem.key");
+        keyfiles::generate_keypair(&aws_sk_path, KeyAlgorithm::EcdsaP384).unwrap();
+        keyfiles::generate_keypair(&onprem_sk_path, KeyAlgorithm::EcdsaP384).unwrap();
+        let aws_sk = keyfiles::parse_private_key_file(&aws_sk_path).unwrap();
+        let onprem_sk = keyfiles::parse_private_key_file(&onprem_sk_path).unwrap();
+        let aws_pub = std::fs::read_to_string(keyfiles::public_key_path(&aws_sk_path))
+            .unwrap()
+            .trim()
+            .replacen("local:", "builder-aws:", 1);
+        let onprem_pub = std::fs::read_to_string(keyfiles::public_key_path(&onprem_sk_path))
+            .unwrap()
+            .trim()
+            .replacen("local:", "builder-onprem:", 1);
+
+        // 32-char nixbase32 hashes (alphabet excludes e, o, t, u).
+        let src_drv = "/nix/store/11111111111111111111111111111111-src.drv";
+        let src_out = "/nix/store/22222222222222222222222222222222-src";
+        let lib_drv = "/nix/store/33333333333333333333333333333333-lib.drv";
+        let lib_out = "/nix/store/44444444444444444444444444444444-lib";
+        let app_drv = "/nix/store/55555555555555555555555555555555-app.drv";
+        let app_out = "/nix/store/66666666666666666666666666666666-app";
+
+        let out_ph = hash_placeholder("out");
+        let src_ph = hash_upstream_placeholder("/nix/store/", src_drv, "out").unwrap();
+        let lib_ph = hash_upstream_placeholder("/nix/store/", lib_drv, "out").unwrap();
+
+        let src_aterm = format!(
+            r#"Derive([("out","{src_out}","r:sha256","{}")],[],[],"x86_64-linux","/bin/sh",[],[("name","src"),("out","{src_out}")])"#,
+            "0".repeat(64)
+        );
+        let lib_aterm = format!(
+            r#"Derive([("out","","r:sha256","")],[("{src_drv}",["out"])],[],"x86_64-linux","/bin/sh",[],[("name","lib"),("out","{out_ph}"),("src","{src_ph}")])"#
+        );
+        let app_aterm = format!(
+            r#"Derive([("out","","r:sha256","")],[("{lib_drv}",["out"])],[],"x86_64-linux","/bin/sh",[],[("lib","{lib_ph}"),("name","app"),("out","{out_ph}")])"#
+        );
+
+        let recursive_json = serde_json::to_string(&json!({
+            src_drv: {
+                "name": "src",
+                "outputs": {
+                    "out": { "path": src_out, "hashAlgo": "r:sha256", "hash": "0".repeat(64) }
+                },
+                "inputDrvs": {},
+                "inputSrcs": [],
+                "system": "x86_64-linux",
+                "builder": "/bin/sh",
+                "args": [],
+                "env": { "name": "src", "out": src_out }
+            },
+            lib_drv: {
+                "name": "lib",
+                "outputs": {
+                    "out": { "hashAlgo": "sha256", "method": "nar" }
+                },
+                "inputDrvs": { src_drv: { "outputs": ["out"] } },
+                "inputSrcs": [],
+                "system": "x86_64-linux",
+                "builder": "/bin/sh",
+                "args": [],
+                "env": { "name": "lib", "out": out_ph, "src": src_ph }
+            },
+            app_drv: {
+                "name": "app",
+                "outputs": {
+                    "out": { "hashAlgo": "sha256", "method": "nar" }
+                },
+                "inputDrvs": { lib_drv: { "outputs": ["out"] } },
+                "inputSrcs": [],
+                "system": "x86_64-linux",
+                "builder": "/bin/sh",
+                "args": [],
+                "env": { "lib": lib_ph, "name": "app", "out": out_ph }
+            }
+        }))
+        .unwrap();
+
+        let make_backend = || InMemoryBackend {
+            recursive_json: recursive_json.clone(),
+            aterms: HashMap::from([
+                (src_drv.to_owned(), src_aterm.clone()),
+                (lib_drv.to_owned(), lib_aterm.clone()),
+                (app_drv.to_owned(), app_aterm.clone()),
+            ]),
+        };
+
+        // Compute the resolved input hashes for lib and app.
+        let lib_res = HashMap::from([(
+            src_drv.to_owned(),
+            HashMap::from([("out".to_owned(), src_out.to_owned())]),
+        )]);
+        let (lib_rdrv_path, _) =
+            constructive_trace::compute_resolved_input_hash("lib", lib_aterm.as_bytes(), &lib_res)
+                .unwrap();
+        let lib_hash = store_path::extract_store_hash(&lib_rdrv_path).unwrap();
+
+        let app_res = HashMap::from([(
+            lib_drv.to_owned(),
+            HashMap::from([("out".to_owned(), lib_out.to_owned())]),
+        )]);
+        let (app_rdrv_path, _) =
+            constructive_trace::compute_resolved_input_hash("app", app_aterm.as_bytes(), &app_res)
+                .unwrap();
+        let app_hash = store_path::extract_store_hash(&app_rdrv_path).unwrap();
+
+        let pcr0 = [0xaa; 48];
+        let sign_plain = |input_hash: &str, out_path: &str, sk: &LautSigningKey| -> String {
+            let b = attestation::create_trace_bundle(
+                input_hash,
+                None,
+                &json!({"out": {"path": out_path, "hash": format!("sha256:{}", "0".repeat(52))}}),
+                &json!({"out": "CgA"}),
+                1,
+                Some("nix"),
+                Some("2.34"),
+                sk,
+                false,
+            )
+            .unwrap();
+            serde_json::to_string(&b).unwrap()
+        };
+        let sign_nitro = |input_hash: &str,
+                          pcr16_input_hash: &str,
+                          out_path: &str,
+                          sk: &LautSigningKey|
+         -> String {
+            let mut stmt = attestation::build_trace_statement(
+                input_hash,
+                None,
+                &json!({"out": {"path": out_path, "hash": format!("sha256:{}", "0".repeat(52))}}),
+                &json!({"out": "CgA"}),
+                2,
+                Some("nix"),
+                Some("2.34"),
+                &attestation::builder_id(&sk.verifying_key()).unwrap(),
+                false,
+            )
+            .unwrap();
+            let c = attestation::claim_commitment(&stmt).unwrap();
+            let pcr16 = attestation::nitro_pcr16_expected(attestation::CA_BUILD_TYPE, pcr16_input_hash);
+            let cose = pki.mint_attestation(
+                NOW * 1000,
+                &BTreeMap::from([(0, pcr0), (16, pcr16)]),
+                Some(&c),
+            );
+            attestation::attach_nitro_attestation(&mut stmt, &cose).unwrap();
+            serde_json::to_string(&attestation::Bundle::sign(&stmt, sk).unwrap()).unwrap()
+        };
+
+        let trust_model = TrustModelSpec::Threshold {
+            threshold: 2,
+            of: vec![
+                TrustModelSpec::Key {
+                    key: aws_pub,
+                    require_attestation: Some(AttestationPolicySpec::AwsNitro(NitroPolicySpec {
+                        root_cert: root_pem.path().to_path_buf(),
+                        pcr0: Some(data_encoding::HEXLOWER.encode(&pcr0)),
+                        pcr1: None,
+                        pcr2: None,
+                        pcr3: None,
+                        pcr4: None,
+                        pcr5: None,
+                        pcr8: None,
+                        allow_self_timestamp: true,
+                    })),
+                },
+                TrustModelSpec::Key {
+                    key: onprem_pub,
+                    require_attestation: None,
+                },
+            ],
+        };
+
+        let run_with_db = |db: TraceDb| {
+            let mut orch = Orchestrator::new(
+                make_backend(),
+                Config {
+                    root_drv_path: app_drv.to_owned(),
+                    caches: vec![],
+                    read_dbs: vec![db],
+                    user_db: TraceDb::in_memory().unwrap(),
+                    trust_model: trust_model.clone(),
+                    log_requirement: None,
+                    debug_probe: Box::new(NullProbe),
+                },
+            )
+            .unwrap();
+            orch.verify().unwrap()
+        };
+
+        // Case 1: Both builders ground the full chain, AWS with valid Nitro attestations.
+        let good_db = TraceDb::in_memory().unwrap();
+        good_db
+            .insert(
+                &lib_hash,
+                [
+                    sign_plain(&lib_hash, lib_out, &onprem_sk).as_str(),
+                    sign_nitro(&lib_hash, &lib_hash, lib_out, &aws_sk).as_str(),
+                ],
+            )
+            .unwrap();
+        good_db
+            .insert(
+                &app_hash,
+                [
+                    sign_plain(&app_hash, app_out, &onprem_sk).as_str(),
+                    sign_nitro(&app_hash, &app_hash, app_out, &aws_sk).as_str(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(run_with_db(good_db).len(), 1);
+
+        // Case 2: AWS signs `app` with valid K_op but WITHOUT Nitro attestation -> fails 2-of-2!
+        let missing_att_db = TraceDb::in_memory().unwrap();
+        missing_att_db
+            .insert(
+                &lib_hash,
+                [
+                    sign_plain(&lib_hash, lib_out, &onprem_sk).as_str(),
+                    sign_nitro(&lib_hash, &lib_hash, lib_out, &aws_sk).as_str(),
+                ],
+            )
+            .unwrap();
+        missing_att_db
+            .insert(
+                &app_hash,
+                [
+                    sign_plain(&app_hash, app_out, &onprem_sk).as_str(),
+                    sign_plain(&app_hash, app_out, &aws_sk).as_str(),
+                ],
+            )
+            .unwrap();
+        assert!(run_with_db(missing_att_db).is_empty());
+
+        // Case 3: Compromised `lib` sandbox (PCR16 locked to lib_hash) tries to
+        // forge an attestation for `app` -> rejected by PCR16 check, fails 2-of-2!
+        let forged_pcr16_db = TraceDb::in_memory().unwrap();
+        forged_pcr16_db
+            .insert(
+                &lib_hash,
+                [
+                    sign_plain(&lib_hash, lib_out, &onprem_sk).as_str(),
+                    sign_nitro(&lib_hash, &lib_hash, lib_out, &aws_sk).as_str(),
+                ],
+            )
+            .unwrap();
+        forged_pcr16_db
+            .insert(
+                &app_hash,
+                [
+                    sign_plain(&app_hash, app_out, &onprem_sk).as_str(),
+                    sign_nitro(&app_hash, &lib_hash, app_out, &aws_sk).as_str(),
+                ],
+            )
+            .unwrap();
+        assert!(run_with_db(forged_pcr16_db).is_empty());
+    }
+}

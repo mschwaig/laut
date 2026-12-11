@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod config;
 pub mod debug;
+pub mod nitro;
 pub mod orchestrator;
 pub mod signature_verify;
 pub mod string_interner;

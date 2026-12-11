@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::nitro::{self, NitroPolicy, NitroPolicySpec};
 use crate::string_interner::{KeyId, StringInterner};
 use crate::verifier::TrustModel;
 use laut_sign::keyfiles::{self, LautVerifyingKey};
@@ -40,6 +41,10 @@ pub enum Error {
     },
     #[error("the same public key appears under two names in the trust model ({first:?} and {second:?})")]
     DuplicateKey { first: String, second: String },
+    #[error("key {kid:?} cannot be reused across incompatible attestation policies (use separate keys per execution boundary)")]
+    ConflictingAttestation { kid: String },
+    #[error("attestation policy: {0}")]
+    AttestationPolicy(#[from] nitro::Error),
     #[error("trust model validation: {0}")]
     Validation(String),
     #[error("reading generated public key {path:?}: {source}")]
@@ -50,6 +55,22 @@ pub enum Error {
     },
 }
 
+/// Optional hardware attestation requirement tightening a [`TrustModelSpec::Key`]
+/// leaf. Extensible for additional TEE platforms (SEV-SNP, TDX, TPM 2.0)
+/// without changing the outer key leaf schema.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum AttestationPolicySpec {
+    #[serde(rename = "aws_nitro")]
+    AwsNitro(NitroPolicySpec),
+}
+
+/// Resolved hardware attestation requirement enforced alongside key verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttestationPolicy {
+    AwsNitro(NitroPolicy),
+}
+
 /// A declarative trust-model spec, isomorphic to [`TrustModel`] but with
 /// keys expressed as public-key strings instead of interned [`KeyId`]s.
 /// Unknown fields are rejected so e.g. `{key, of}` doesn't silently parse as a
@@ -57,8 +78,13 @@ pub enum Error {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum TrustModelSpec {
-    /// A single trusted key.
-    Key { key: String },
+    /// A single trusted key, optionally tightened by a hardware attestation
+    /// policy (`require_attestation`).
+    Key {
+        key: String,
+        #[serde(default)]
+        require_attestation: Option<AttestationPolicySpec>,
+    },
     /// A single legacy trusted key. Only allowed as a direct child of a
     /// top-level `Threshold { threshold: 1, ... }`.
     KeyLegacy { key_legacy: String },
@@ -80,6 +106,8 @@ pub struct TrustedKey {
     /// trust configuration, never from unsigned envelope hints.
     pub kid: String,
     pub key: LautVerifyingKey,
+    /// Optional hardware attestation policy required in addition to `key`.
+    pub attestation: Option<AttestationPolicy>,
 }
 
 /// Resolve a [`TrustModelSpec`] into a validated [`TrustModel`], interning
@@ -123,15 +151,21 @@ struct Resolver<'a> {
 impl Resolver<'_> {
     fn resolve(&mut self, spec: &TrustModelSpec) -> Result<TrustModel, Error> {
         Ok(match spec {
-            TrustModelSpec::Key { key } => TrustModel::Key(self.resolve_key(key)?),
+            TrustModelSpec::Key {
+                key,
+                require_attestation,
+            } => {
+                let attestation = self.resolve_attestation(require_attestation.as_ref())?;
+                TrustModel::Key(self.resolve_key(key, attestation)?)
+            }
             TrustModelSpec::KeyLegacy { key_legacy } => {
-                TrustModel::KeyLegacy(self.resolve_key(key_legacy)?)
+                TrustModel::KeyLegacy(self.resolve_key(key_legacy, None)?)
             }
             TrustModelSpec::Generated { generated } if self.read_generated => {
                 let path = keyfiles::public_key_path(generated);
                 let key = std::fs::read_to_string(&path)
                     .map_err(|source| Error::GeneratedKey { path, source })?;
-                TrustModel::Key(self.resolve_key(key.trim())?)
+                TrustModel::Key(self.resolve_key(key.trim(), None)?)
             }
             TrustModelSpec::Generated { generated } => {
                 TrustModel::Key(self.interner.key(&format!("generated:{}", generated.display())))
@@ -145,10 +179,39 @@ impl Resolver<'_> {
         })
     }
 
+    fn resolve_attestation(
+        &self,
+        spec: Option<&AttestationPolicySpec>,
+    ) -> Result<Option<AttestationPolicy>, Error> {
+        let Some(spec) = spec else {
+            return Ok(None);
+        };
+        match spec {
+            AttestationPolicySpec::AwsNitro(nitro_spec) => {
+                if self.read_generated {
+                    Ok(Some(AttestationPolicy::AwsNitro(nitro_spec.resolve()?)))
+                } else {
+                    // `--check-config` mode: validate PCRs and invariants
+                    // without requiring root_cert files to exist in the build sandbox.
+                    let expected_pcrs = nitro_spec.validate()?;
+                    Ok(Some(AttestationPolicy::AwsNitro(NitroPolicy {
+                        root_cert_der: Vec::new(),
+                        expected_pcrs,
+                        allow_self_timestamp: nitro_spec.allow_self_timestamp,
+                    })))
+                }
+            }
+        }
+    }
+
     /// Parse a public key spec and intern its configured identity. Rejects key
-    /// material already used under another name, which `validate()` can't see
-    /// because it only compares kids.
-    fn resolve_key(&mut self, spec: &str) -> Result<KeyId, Error> {
+    /// material already used under another name or another attestation policy,
+    /// which `validate()` can't see because it only compares kids.
+    fn resolve_key(
+        &mut self,
+        spec: &str,
+        attestation: Option<AttestationPolicy>,
+    ) -> Result<KeyId, Error> {
         let (name, key) = keyfiles::parse_public_key_spec(spec).map_err(|source| Error::InvalidKey {
             spec: spec.to_owned(),
             source,
@@ -165,10 +228,14 @@ impl Resolver<'_> {
                     second: kid,
                 });
             }
+            Some(prev) if prev.attestation != attestation => {
+                return Err(Error::ConflictingAttestation { kid });
+            }
             Some(_) => {}
             None => self.keys.push(TrustedKey {
                 kid: kid.clone(),
                 key,
+                attestation,
             }),
         }
         Ok(self.interner.key(&kid))
@@ -195,17 +262,22 @@ mod tests {
         format!("{}:{}", name, BASE64.encode(&pk))
     }
 
+    fn plain_key(key: String) -> TrustModelSpec {
+        TrustModelSpec::Key {
+            key,
+            require_attestation: None,
+        }
+    }
+
     #[test]
     fn single_key_resolves_ed25519_and_p384() {
-        let spec = TrustModelSpec::Key {
-            key: key_spec("builderA", &[1u8; 32]),
-        };
+        let spec = plain_key(key_spec("builderA", &[1u8; 32]));
         let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
         assert!(matches!(tm, TrustModel::Key(_)));
         assert!(matches!(keys[0].key, LautVerifyingKey::Ed25519Ph(_)));
 
         let (_dir, _secret, p384_pub) = generated_key(KeyAlgorithm::EcdsaP384);
-        let p384_spec = TrustModelSpec::Key { key: p384_pub };
+        let p384_spec = plain_key(p384_pub);
         let (tm, keys) = resolve_spec(&p384_spec, &mut StringInterner::new()).unwrap();
         assert!(matches!(tm, TrustModel::Key(_)));
         assert!(matches!(keys[0].key, LautVerifyingKey::EcdsaP384(_)));
@@ -216,12 +288,7 @@ mod tests {
         let (_dir, _secret, p384_pub) = generated_key(KeyAlgorithm::EcdsaP384);
         let spec = TrustModelSpec::Threshold {
             threshold: 2,
-            of: vec![
-                TrustModelSpec::Key {
-                    key: key_spec("a", &[1u8; 32]),
-                },
-                TrustModelSpec::Key { key: p384_pub },
-            ],
+            of: vec![plain_key(key_spec("a", &[1u8; 32])), plain_key(p384_pub)],
         };
         let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
         assert_eq!(keys.len(), 2);
@@ -242,9 +309,7 @@ mod tests {
                 TrustModelSpec::KeyLegacy {
                     key_legacy: key_spec("cache", &[3u8; 32]),
                 },
-                TrustModelSpec::Key {
-                    key: key_spec("self", &[4u8; 32]),
-                },
+                plain_key(key_spec("self", &[4u8; 32])),
             ],
         };
         let (tm, _) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
@@ -271,18 +336,12 @@ mod tests {
         let nested = TrustModelSpec::Threshold {
             threshold: 2,
             of: vec![
-                TrustModelSpec::Key {
-                    key: key_spec("a", &[1u8; 32]),
-                },
+                plain_key(key_spec("a", &[1u8; 32])),
                 TrustModelSpec::Threshold {
                     threshold: 1,
                     of: vec![
-                        TrustModelSpec::Key {
-                            key: key_spec("a", &[1u8; 32]),
-                        },
-                        TrustModelSpec::Key {
-                            key: key_spec("b", &[2u8; 32]),
-                        },
+                        plain_key(key_spec("a", &[1u8; 32])),
+                        plain_key(key_spec("b", &[2u8; 32])),
                     ],
                 },
             ],
@@ -293,18 +352,14 @@ mod tests {
                 TrustModelSpec::KeyLegacy {
                     key_legacy: key_spec("cache", &[1u8; 32]),
                 },
-                TrustModelSpec::Key {
-                    key: key_spec("self", &[1u8; 32]),
-                },
+                plain_key(key_spec("self", &[1u8; 32])),
             ],
         };
         let (_dir, generated, public) = generated_key(KeyAlgorithm::EcdsaP384);
         let renamed_generated = TrustModelSpec::Threshold {
             threshold: 2,
             of: vec![
-                TrustModelSpec::Key {
-                    key: public.replacen("local", "a", 1),
-                },
+                plain_key(public.replacen("local", "a", 1)),
                 TrustModelSpec::Generated { generated },
             ],
         };
@@ -327,12 +382,8 @@ mod tests {
                 TrustModelSpec::Threshold {
                     threshold: 2,
                     of: vec![
-                        TrustModelSpec::Key {
-                            key: key_spec("cache", &[1u8; 32]),
-                        },
-                        TrustModelSpec::Key {
-                            key: key_spec("b", &[2u8; 32]),
-                        },
+                        plain_key(key_spec("cache", &[1u8; 32])),
+                        plain_key(key_spec("b", &[2u8; 32])),
                     ],
                 },
             ],
@@ -346,9 +397,7 @@ mod tests {
         let spec = TrustModelSpec::Threshold {
             threshold: 1,
             of: (0..65u8)
-                .map(|i| TrustModelSpec::Key {
-                    key: key_spec(&format!("k{i}"), &[i; 32]),
-                })
+                .map(|i| plain_key(key_spec(&format!("k{i}"), &[i; 32])))
                 .collect(),
         };
         let err = resolve_spec(&spec, &mut StringInterner::new()).unwrap_err();
@@ -363,9 +412,7 @@ mod tests {
             "bad name:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI=",
             "a:unknown-alg:AAAA",
         ] {
-            let spec = TrustModelSpec::Key {
-                key: bad.to_owned(),
-            };
+            let spec = plain_key(bad.to_owned());
             let err = resolve_spec(&spec, &mut StringInterner::new()).unwrap_err();
             assert!(matches!(err, Error::InvalidKey { .. }), "{bad}: {err}");
         }
@@ -376,9 +423,7 @@ mod tests {
         let spec = TrustModelSpec::Threshold {
             threshold: 2,
             of: vec![
-                TrustModelSpec::Key {
-                    key: key_spec("a", &[1u8; 32]),
-                },
+                plain_key(key_spec("a", &[1u8; 32])),
                 TrustModelSpec::Generated {
                     generated: "/nonexistent/local.key".into(),
                 },
@@ -396,7 +441,7 @@ mod tests {
             resolve_spec(&TrustModelSpec::Generated { generated }, &mut StringInterner::new())
                 .unwrap();
         let (_, inline_keys) =
-            resolve_spec(&TrustModelSpec::Key { key: public }, &mut StringInterner::new()).unwrap();
+            resolve_spec(&plain_key(public), &mut StringInterner::new()).unwrap();
         assert_eq!(generated_keys, inline_keys);
     }
 
@@ -404,5 +449,79 @@ mod tests {
     fn serde_rejects_unknown_fields() {
         let json = r#"{"key":"a:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI=","of":[]}"#;
         assert!(serde_json::from_str::<TrustModelSpec>(json).is_err());
+    }
+
+    #[test]
+    fn nitro_attestation_policy_deserializes_validates_and_enforces_key_separation() {
+        let pki = crate::nitro::test_pki::TestNitroPki::generate(1_797_000_000);
+        let root_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(root_file.path(), &pki.root_cert_pem).unwrap();
+        let (_dir, _secret, p384_pub) = generated_key(KeyAlgorithm::EcdsaP384);
+        let pcr0 = "aa".repeat(48);
+
+        let json_cfg = serde_json::json!({
+            "key": p384_pub,
+            "require_attestation": {
+                "aws_nitro": {
+                    "root_cert": root_file.path(),
+                    "pcr0": pcr0,
+                }
+            }
+        });
+        let spec: TrustModelSpec = serde_json::from_value(json_cfg).unwrap();
+        check_spec(&spec).unwrap();
+        let (_, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
+        assert!(matches!(
+            keys[0].attestation,
+            Some(AttestationPolicy::AwsNitro(_))
+        ));
+
+        // `--check-config` works without root_cert on disk, while still
+        // rejecting missing PCR0/PCR8 or zero PCR0.
+        let missing_root: TrustModelSpec = serde_json::from_value(serde_json::json!({
+            "key": p384_pub,
+            "require_attestation": {
+                "aws_nitro": {
+                    "root_cert": "/nonexistent/aws-nitro-root.pem",
+                    "pcr0": pcr0,
+                }
+            }
+        }))
+        .unwrap();
+        check_spec(&missing_root).unwrap();
+        assert!(matches!(
+            resolve_spec(&missing_root, &mut StringInterner::new()),
+            Err(Error::AttestationPolicy(_))
+        ));
+
+        let debug_zero: TrustModelSpec = serde_json::from_value(serde_json::json!({
+            "key": p384_pub,
+            "require_attestation": {
+                "aws_nitro": {
+                    "root_cert": "/nonexistent/aws-nitro-root.pem",
+                    "pcr0": "00".repeat(48),
+                }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            check_spec(&debug_zero),
+            Err(Error::AttestationPolicy(_))
+        ));
+
+        // Same key cannot be reused as both legacy (unattested) and Nitro-attested.
+        let mixed = TrustModelSpec::Threshold {
+            threshold: 1,
+            of: vec![
+                TrustModelSpec::KeyLegacy {
+                    key_legacy: p384_pub.clone(),
+                },
+                spec,
+            ],
+        };
+        assert!(matches!(
+            resolve_spec(&mixed, &mut StringInterner::new()),
+            Err(Error::ConflictingAttestation { .. })
+        ));
     }
 }
