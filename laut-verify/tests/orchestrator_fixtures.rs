@@ -92,6 +92,7 @@ fn make_orchestrator(
             read_dbs: vec![fixture_trace_db()],
             user_db: TraceDb::in_memory().unwrap(),
             trust_model: trust_model_spec(),
+            log_requirement: None,
             debug_probe: Box::new(laut_verify::debug::NullProbe),
         },
     )
@@ -176,6 +177,7 @@ fn remote_signatures_are_kept_in_user_db() {
             read_dbs: vec![],
             user_db: TraceDb::open(&user_db).unwrap(),
             trust_model: trust_model_spec(),
+            log_requirement: None,
             debug_probe: Box::new(laut_verify::debug::NullProbe),
         },
     )

@@ -14,9 +14,10 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use laut_sign::cache::CacheTransport;
-use laut_sign::trace_db::{self, TraceDb};
 use laut_sign::drv_json::{self, DrvJson};
 use laut_sign::store_path;
+use laut_sign::trace_db::{self, TraceDb};
+use laut_sign::transparency::LogTrust;
 
 use crate::backend::{self, Backend};
 use crate::debug::DebugProbe;
@@ -90,6 +91,9 @@ pub struct Config {
     pub user_db: TraceDb,
     /// Declarative trust model spec, from the verify config file.
     pub trust_model: TrustModelSpec,
+    /// When set, every admitted bundle must carry a valid Rekor v2 inclusion
+    /// proof from one of these explicitly configured transparency logs.
+    pub log_requirement: Option<LogTrust>,
     /// The verify CLI passes a `DifftProbe` when `--debug-preimage-corpus` is
     /// set, a `NullProbe` otherwise.
     pub debug_probe: Box<dyn DebugProbe>,
@@ -102,6 +106,7 @@ pub struct Orchestrator<B: Backend> {
     user_db: TraceDb,
     /// Keys of the trust model's leaves, for signature verification.
     trusted_keys: Vec<TrustedKey>,
+    log_requirement: Option<LogTrust>,
     pub(crate) regime: Regime,
     debug_probe: Box<dyn DebugProbe>,
 
@@ -181,6 +186,7 @@ impl<B: Backend> Orchestrator<B> {
             read_dbs: cfg.read_dbs,
             user_db: cfg.user_db,
             trusted_keys,
+            log_requirement: cfg.log_requirement,
             regime,
             debug_probe: cfg.debug_probe,
             derivations,

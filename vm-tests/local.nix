@@ -78,11 +78,17 @@ testLib.runTest {
     b_drv = machine.succeed(f"nix-instantiate {chain} -A b").strip()
     machine.succeed(f"su - alice -c 'laut verify {b_drv}'")
 
-    def flip_signature(jws):
-        signing_input, sig = jws.rsplit(".", 1)
-        return f"{signing_input}.{'B' if sig[0] == 'A' else 'A'}{sig[1:]}"
+    def flip_signature(bundle_json):
+        import json
+        bundle = json.loads(bundle_json)
+        sig = bundle["dsseEnvelope"]["signatures"][0]["sig"]
+        bundle["dsseEnvelope"]["signatures"][0]["sig"] = (
+            ("B" if sig[0] == "A" else "A") + sig[1:]
+        )
+        return json.dumps(bundle, separators=(",", ":"))
 
-    sql(f"UPDATE traces SET signature = '{flip_signature(a_signature)}' WHERE input_hash = '{a_hash}'")
+    tampered = flip_signature(a_signature).replace("'", chr(39) * 2)
+    sql(f"UPDATE traces SET signature = '{tampered}' WHERE input_hash = '{a_hash}'")
 
     # With a's signatures broken, b no longer resolves. laut must report that
     # as a failed verification (exit 118), not as an error (exit 1).

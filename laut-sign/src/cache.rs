@@ -1,6 +1,6 @@
-//! Remote signature caches, shared by signer and verifier: cache URL
-//! parsing, the `traces/<input_hash>` layout and its
-//! `{ "signatures": [...] }` document.
+//! Remote signature caches, shared by signer and verifier: cache URL parsing,
+//! the scheme-qualified `traces/<scheme>/<input_hash>` layout, and JSON Lines
+//! bundle collections (one Sigstore Bundle v0.3 JSON object per line).
 //!
 //! `http(s)://` caches are uploaded to by [`crate::http_cache`]. `file://`
 //! directories in the same layout (e.g. a copied cache) are read-only
@@ -11,7 +11,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use crate::attestation;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -50,11 +50,24 @@ pub fn parse_cache_url(url: &str) -> Result<CacheTransport, Error> {
     }
 }
 
-pub fn traces_dir(cache_dir: &Path) -> PathBuf {
-    cache_dir.join("traces")
+/// Cache-relative collection directory for an input identity scheme.
+pub fn trace_directory(input_scheme: &str) -> String {
+    format!("traces/{input_scheme}")
 }
 
-/// Read `<cache_dir>/traces/<input_hash>`, or `None` if there is none.
+/// Cache-relative object path for an input identity under `input_scheme`.
+pub fn trace_path(input_scheme: &str, input_hash: &str) -> String {
+    format!("{}/{input_hash}", trace_directory(input_scheme))
+}
+
+/// Local directory holding Nix resolved-input trace collections.
+pub fn traces_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir
+        .join("traces")
+        .join(attestation::NIX_RESOLVED_INPUT)
+}
+
+/// Read `<cache_dir>/traces/<scheme>/<input_hash>`, or `None` if there is none.
 pub fn read_file_traces(cache_dir: &Path, input_hash: &str) -> Result<Option<Vec<u8>>, Error> {
     match fs::read(traces_dir(cache_dir).join(input_hash)) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -63,33 +76,17 @@ pub fn read_file_traces(cache_dir: &Path, input_hash: &str) -> Result<Option<Vec
     }
 }
 
-/// The signatures in a traces document; none if it is malformed.
+/// Split a JSON Lines bundle collection into individual non-empty bundle lines.
+/// Returns empty if `body` is not valid UTF-8.
 pub fn parse_signatures(body: &[u8]) -> Vec<String> {
-    let doc: Option<Value> = serde_json::from_slice(body).ok();
-    doc.as_ref()
-        .and_then(|d| d.get("signatures"))
-        .and_then(|s| s.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|s| s.as_str().map(str::to_owned))
-        .collect()
-}
-
-/// Add `signature` to an existing traces document (or start a new one).
-/// Returns the new document body, or `None` if the signature is already there.
-pub(crate) fn merge_signature(existing: Option<Value>, signature: &str) -> Option<String> {
-    let mut signatures = match existing {
-        Some(Value::Object(mut doc)) => match doc.remove("signatures") {
-            Some(Value::Array(sigs)) => sigs,
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Vec::new();
     };
-    if signatures.iter().any(|s| s.as_str() == Some(signature)) {
-        return None;
-    }
-    signatures.push(Value::String(signature.to_owned()));
-    Some(json!({ "signatures": signatures }).to_string())
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
@@ -97,16 +94,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_appends_and_dedups() {
-        let doc = merge_signature(None, "a").unwrap();
-        let doc = merge_signature(Some(serde_json::from_str(&doc).unwrap()), "b").unwrap();
-        let parsed: Value = serde_json::from_str(&doc).unwrap();
-        assert_eq!(parsed, json!({ "signatures": ["a", "b"] }));
-        assert!(merge_signature(Some(parsed), "a").is_none());
+    fn trace_paths_are_scheme_qualified() {
+        assert_eq!(
+            trace_directory(attestation::NIX_RESOLVED_INPUT),
+            "traces/nix-ca-rdrv"
+        );
+        assert_eq!(
+            trace_path(attestation::NIX_RESOLVED_INPUT, "hash"),
+            "traces/nix-ca-rdrv/hash"
+        );
+        assert_eq!(
+            trace_path("another-input", "hash"),
+            "traces/another-input/hash"
+        );
+    }
+
+    #[test]
+    fn parses_jsonl_bundles() {
+        let sigs = parse_signatures(b"{\"a\":1}\n\n  {\"b\":2}  \n");
+        assert_eq!(sigs, vec!["{\"a\":1}", "{\"b\":2}"]);
+        assert!(parse_signatures(&[0xff, 0xfe]).is_empty());
     }
 
     #[test]
     fn rejects_unknown_scheme() {
-        assert!(matches!(parse_cache_url("s3://bucket"), Err(Error::UnsupportedUrl(_))));
+        assert!(matches!(
+            parse_cache_url("s3://bucket"),
+            Err(Error::UnsupportedUrl(_))
+        ));
     }
 }

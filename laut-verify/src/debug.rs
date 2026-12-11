@@ -16,17 +16,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use laut_sign::attestation;
 use laut_sign::cache::{self, CacheTransport};
 use serde_json::Value;
-
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 /// A looser identity than `ct_input_hash`. Used to find signer-side preimages
 /// when the exact-hash lookup misses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Identity {
-    /// `payload.in.debug.drv_name` on the signer side, `udrv.name` locally.
+    /// `drv_name` in the `laut-debug-preimage` byproduct on the signer side,
+    /// `udrv.name` locally.
     DrvName,
 }
 
@@ -146,11 +145,12 @@ pub fn build_corpus_from_cache(cache_url: &str) -> Result<InMemoryCorpusIndex, C
 
 fn build_from_http(cache_url: &str) -> Result<InMemoryCorpusIndex, CorpusError> {
     let base_url = cache_url.trim_end_matches('/');
-    let listing_url = format!("{}/traces/", base_url);
+    let dir = cache::trace_directory(attestation::NIX_RESOLVED_INPUT);
+    let listing_url = format!("{base_url}/{dir}/");
     let names = fetch_listing(&listing_url)?;
     let mut index = InMemoryCorpusIndex::new();
     for name in names {
-        let trace_url = format!("{}/traces/{}", base_url, name);
+        let trace_url = format!("{base_url}/{dir}/{name}");
         let Ok(body) = fetch_bytes(&trace_url) else {
             continue;
         };
@@ -184,8 +184,8 @@ fn build_from_dir(traces_dir: &std::path::Path) -> Result<InMemoryCorpusIndex, C
 }
 
 fn extract_into(index: &mut InMemoryCorpusIndex, body: &[u8]) {
-    for jws in cache::parse_signatures(body) {
-        let Some((drv_name, drv_path, aterm)) = extract_debug_from_jws(&jws) else {
+    for line in cache::parse_signatures(body) {
+        let Some((drv_name, drv_path, aterm)) = extract_debug_from_bundle(&line) else {
             continue;
         };
         index.add(
@@ -264,16 +264,23 @@ fn read_body(url: &str, resp: ureq::Response) -> Result<Vec<u8>, CorpusError> {
     Ok(buf)
 }
 
-/// Scan a JWS compact serialization for the debug block we're after, without
-/// verifying the signature. Returns `(drv_name, drv_path, aterm_preimage)`
-/// if all three are present.
-pub fn extract_debug_from_jws(jws: &str) -> Option<(String, String, String)> {
-    let mut parts = jws.split('.');
-    let _header = parts.next()?;
-    let payload_b64 = parts.next()?;
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
-    let debug = payload.get("in").and_then(|v| v.get("debug"))?;
+/// Scan a Sigstore v0.3 bundle for its `laut-debug-preimage` byproduct without
+/// verifying the signature. Returns `(drv_name, drv_path, aterm_preimage)` if
+/// all three are present. Debug inspection is deliberately unauthenticated and
+/// never admits claims into verification.
+pub fn extract_debug_from_bundle(bundle_json: &str) -> Option<(String, String, String)> {
+    let bundle = attestation::parse_bundle(bundle_json.as_bytes()).ok()?;
+    let payload_bytes = attestation::decode(&bundle.dsse_envelope.payload).ok()?;
+    let statement: Value = serde_json::from_slice(&payload_bytes).ok()?;
+    let byproducts = statement
+        .pointer("/predicate/runDetails/byproducts")?
+        .as_array()?;
+    let descriptor = byproducts
+        .iter()
+        .find(|v| v.get("name").and_then(Value::as_str) == Some("laut-debug-preimage"))?;
+    let content_b64 = descriptor.get("content")?.as_str()?;
+    let debug_bytes = attestation::decode(content_b64).ok()?;
+    let debug: Value = serde_json::from_slice(&debug_bytes).ok()?;
     let drv_name = debug.get("drv_name")?.as_str()?.to_owned();
     let drv_path = debug.get("rdrv_path")?.as_str()?.to_owned();
     let aterm = debug.get("rdrv_aterm_ca_preimage")?.as_str()?.to_owned();
@@ -416,31 +423,51 @@ mod tests {
     }
 
     #[test]
-    fn extract_debug_from_well_formed_jws() {
-        // Hand-build a JWS-shaped string with the debug block we expect.
-        let payload = serde_json::json!({
-            "in": {
-                "rdrv_aterm_ca": "ct123",
-                "debug": {
-                    "drv_name": "hello",
-                    "rdrv_path": "/nix/store/abc-hello.drv",
-                    "rdrv_aterm_ca_preimage": "Derive(...)",
+    fn extract_debug_from_well_formed_bundle() {
+        let debug = serde_json::json!({
+            "drv_name": "hello",
+            "rdrv_path": "/nix/store/abc-hello.drv",
+            "rdrv_aterm_ca_preimage": "Derive(...)",
+        });
+        let statement = serde_json::json!({
+            "predicate": {
+                "runDetails": {
+                    "byproducts": [{
+                        "name": "laut-debug-preimage",
+                        "mediaType": "application/json",
+                        "content": attestation::encode(serde_json::to_vec(&debug).unwrap()),
+                    }]
                 }
             }
         });
-        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_string(&payload).unwrap().as_bytes());
-        let jws = format!("header.{}.sig", payload_b64);
-        let (name, path, aterm) = extract_debug_from_jws(&jws).unwrap();
+        let bundle = serde_json::json!({
+            "mediaType": attestation::BUNDLE_TYPE,
+            "verificationMaterial": {"publicKey": {"hint": "h"}},
+            "dsseEnvelope": {
+                "payloadType": attestation::PAYLOAD_TYPE,
+                "payload": attestation::encode(serde_json::to_vec(&statement).unwrap()),
+                "signatures": [{"keyid": "h", "sig": "AAAA"}],
+            }
+        });
+        let (name, path, aterm) =
+            extract_debug_from_bundle(&serde_json::to_string(&bundle).unwrap()).unwrap();
         assert_eq!(name, "hello");
         assert_eq!(path, "/nix/store/abc-hello.drv");
         assert_eq!(aterm, "Derive(...)");
     }
 
     #[test]
-    fn extract_debug_returns_none_when_block_missing() {
-        let payload = serde_json::json!({"in": {"rdrv_aterm_ca": "ct123"}});
-        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_string(&payload).unwrap().as_bytes());
-        let jws = format!("header.{}.sig", payload_b64);
-        assert!(extract_debug_from_jws(&jws).is_none());
+    fn extract_debug_returns_none_when_byproduct_missing() {
+        let statement = serde_json::json!({"predicate": {"runDetails": {}}});
+        let bundle = serde_json::json!({
+            "mediaType": attestation::BUNDLE_TYPE,
+            "verificationMaterial": {"publicKey": {"hint": "h"}},
+            "dsseEnvelope": {
+                "payloadType": attestation::PAYLOAD_TYPE,
+                "payload": attestation::encode(serde_json::to_vec(&statement).unwrap()),
+                "signatures": [{"keyid": "h", "sig": "AAAA"}],
+            }
+        });
+        assert!(extract_debug_from_bundle(&serde_json::to_string(&bundle).unwrap()).is_none());
     }
 }

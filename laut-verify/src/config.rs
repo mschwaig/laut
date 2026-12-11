@@ -1,4 +1,5 @@
-//! `laut verify` config file: the caches to query and the trust model.
+//! `laut verify` config file: the caches to query, the trust model, and
+//! optional transparency-log requirements.
 //!
 //! The NixOS module writes it to [`DEFAULT_PATH`] from
 //! `services.laut.verify`, so a bare `laut verify <target>` works there.
@@ -7,7 +8,7 @@
 //! {
 //!   "caches": ["https://cache.example.org"],
 //!   "trust_model": { "threshold": 1, "of": [
-//!     { "key": "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI=" },
+//!     { "key": "builderA:ecdsa-p384:<base64-spki>" },
 //!     { "generated": "/var/lib/laut/local.key" }
 //!   ] }
 //! }
@@ -44,6 +45,10 @@ pub struct VerifyConfig {
     #[serde(default)]
     pub caches: Vec<CacheTransport>,
     pub trust_model: TrustModelSpec,
+    #[serde(default)]
+    pub require_log: bool,
+    #[serde(default)]
+    pub trusted_root: Option<PathBuf>,
 }
 
 pub fn load(path: &Path) -> Result<VerifyConfig, Error> {
@@ -72,6 +77,21 @@ mod tests {
         let cfg = load(f.path()).unwrap();
         assert_eq!(cfg.caches, vec![CacheTransport::File("/srv/cache".into())]);
         assert!(matches!(cfg.trust_model, TrustModelSpec::Key { .. }));
+        assert!(!cfg.require_log);
+        assert!(cfg.trusted_root.is_none());
+    }
+
+    #[test]
+    fn loads_log_options() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            f.path(),
+            br#"{"caches":[],"trust_model":{"key":"a:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="},"require_log":true,"trusted_root":"/etc/sigstore/root.json"}"#,
+        )
+        .unwrap();
+        let cfg = load(f.path()).unwrap();
+        assert!(cfg.require_log);
+        assert_eq!(cfg.trusted_root, Some(PathBuf::from("/etc/sigstore/root.json")));
     }
 
     #[test]

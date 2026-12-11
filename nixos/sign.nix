@@ -11,6 +11,8 @@ let
   stateDir = "/var/lib/laut";
   keyFile = lib.defaultTo cfg.generatedKeyFile cfg.secretKeyFile;
   uploadFlag = lib.optionalString (cfg.cacheUrl != null) ''--to "${cfg.cacheUrl}"'';
+  rekorFlags = lib.optionalString (cfg.rekorUrl != null)
+    ''--rekor "${cfg.rekorUrl}" --trusted-root "${cfg.trustedRoot}"'';
 in {
   options.services.laut.sign = {
     enable = lib.mkEnableOption "laut build-trace signing via a Nix post-build hook";
@@ -50,17 +52,24 @@ in {
       default = null;
       example = lib.literalExpression "config.sops.secrets.laut-key.path";
       description = ''
-        Runtime path to a Nix-format secret key file
-        (`name:base64-private-key`) readable by the nix-daemon. Used both
-        for narinfo signing (`nix copy --secret-key-files`) and for laut
-        trace signing.
+        Runtime path to a secret key file readable by the nix-daemon:
+        PKCS#8/SEC1 PEM (ECDSA P-384 or Ed25519) or legacy Nix format
+        (`name:base64-private-key`). When using a Nix-format key with
+        `copyStorePaths = true`, it is also passed to `nix copy --secret-key-files`.
 
-        Trust it by its public key, a `{ key = "name:base64"; }` leaf in
-        `services.laut.verify.trustModel`.
+        Trust it by its public key in `services.laut.verify.trustModel`.
 
         If null, `laut generate-key` creates a key named `local` at
         `generatedKeyFile` on first boot, which a `{ generated = true; }`
         leaf stands for.
+      '';
+    };
+
+    keyAlgorithm = lib.mkOption {
+      type = lib.types.enum [ "ecdsa-p384" "ed25519" ];
+      default = "ecdsa-p384";
+      description = ''
+        Algorithm for the auto-generated host key when `secretKeyFile` is null.
       '';
     };
 
@@ -75,12 +84,30 @@ in {
       '';
     };
 
+    rekorUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "https://rekor.example.org";
+      description = ''
+        Optional Rekor v2 transparency log base URL. Requires `trustedRoot`.
+      '';
+    };
+
+    trustedRoot = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+      default = null;
+      example = "/etc/sigstore/trusted-root.json";
+      description = ''
+        Path to a Sigstore TrustedRoot v0.1 JSON file authenticating `rekorUrl`.
+      '';
+    };
+
     includePreimage = lib.mkOption {
       type = lib.types.bool;
       default = false;
       description = ''
-        Embed the resolved ATerm preimage in the signed JWS debug block.
-        Test/dev only — production signers should keep this off so
+        Embed the resolved ATerm preimage in the signed `laut-debug-preimage`
+        byproduct. Test/dev only — production signers should keep this off so
         preimages never leak into shared caches.
       '';
     };
@@ -96,6 +123,10 @@ in {
         assertion =
           cfg.cacheUrl == null || lib.hasPrefix "http://" cfg.cacheUrl || lib.hasPrefix "https://" cfg.cacheUrl;
         message = "services.laut.sign.cacheUrl must be an http(s):// cache. Local traces always go to ${stateDir}/traces.sqlite, so drop a file:// cacheUrl.";
+      }
+      {
+        assertion = (cfg.rekorUrl == null) == (cfg.trustedRoot == null);
+        message = "services.laut.sign: `rekorUrl` and `trustedRoot` must be set together.";
       }
     ];
 
@@ -113,7 +144,7 @@ in {
       serviceConfig = {
         Type = "oneshot";
         StateDirectory = "laut";
-        ExecStart = "${cfg.package}/bin/laut generate-key ${cfg.generatedKeyFile}";
+        ExecStart = "${cfg.package}/bin/laut generate-key --algorithm ${cfg.keyAlgorithm} ${cfg.generatedKeyFile}";
       };
     };
 
@@ -127,11 +158,15 @@ in {
       ${lib.optionalString cfg.copyStorePaths ''
         echo Pushing "$OUT_PATHS" to ${cfg.cacheUrl}
         printf "%s" "$OUT_PATHS" | xargs ${nix} copy --to "${cfg.cacheUrl}" --no-require-sigs
-        printf "%s" "$DRV_PATH"^'*' | xargs ${nix} copy --to "${cfg.cacheUrl}" --secret-key-files "${keyFile}"
+        if head -n 1 "${keyFile}" | grep -q '^-----BEGIN '; then
+          printf "%s" "$DRV_PATH"^'*' | xargs ${nix} copy --to "${cfg.cacheUrl}" --no-require-sigs
+        else
+          printf "%s" "$DRV_PATH"^'*' | xargs ${nix} copy --to "${cfg.cacheUrl}" --secret-key-files "${keyFile}"
+        fi
       ''}
 
       ${cfg.package}/bin/laut sign-and-upload ${lib.optionalString cfg.includePreimage "--include-preimage "}"$DRV_PATH" \
-        --secret-key-file "${keyFile}" ${uploadFlag}
+        --secret-key-file "${keyFile}" ${uploadFlag} ${rekorFlags}
     '');
   };
 }

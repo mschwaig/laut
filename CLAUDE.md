@@ -3,7 +3,9 @@
 ## Project Overview
 
 `laut` is a Rust tool for creating and verifying cryptographic signatures for
-Nix build traces. The signature format is JWS-based and supports configurable
+Nix build traces. Traces are encoded as Sigstore Bundle v0.3 JSON envelopes
+carrying DSSE-signed in-toto Statement v1 / SLSA Provenance v1 claims (with
+optional offline-verifiable Rekor v2 inclusion proofs), supporting configurable
 trust models and verifiable provenance data for builds.
 
 ## Workspace layout
@@ -14,9 +16,11 @@ Cargo workspace at the repo root, three members:
   work lives in `laut-sign` and `laut-verify`.
 - `laut-sign/` — sign-side orchestration + everything both sides need:
   derivation-path computation, content hashing, the constructive-trace
-  resolved-input-hash routine, cache URLs and the `traces/` layout (HTTP
-  upload), the local trace DB, JWS assembly, keyfile parsing, `nix`
-  subprocess wrappers.
+  resolved-input-hash routine, cache URLs and the `traces/<scheme>/` JSONL
+  layout (HTTP upload), the local trace DB, SLSA/DSSE Sigstore bundle assembly
+  (`attestation.rs`), Rekor v2 submission & offline verification
+  (`transparency.rs`), algorithm-typed keyfile parsing (ECDSA P-384 + Ed25519ph),
+  and `nix` subprocess wrappers.
 - `laut-verify/` — verify-side only: the orchestrator pipeline (under
   `src/orchestrator/`), the trust-model evaluator, signature verification,
   the hash-divergence debug probe.
@@ -74,8 +78,10 @@ nix build .#checks.x86_64-linux.small-ca-sign
 nix build .#checks.x86_64-linux.small-ca-verify
 nix build .#checks.x86_64-linux.small-ia-sign
 nix build .#checks.x86_64-linux.small-ia-verify
+nix build .#checks.x86_64-linux.small-sigstore-sign
+nix build .#checks.x86_64-linux.small-sigstore-verify
 nix build .#checks.x86_64-linux.debug-probe
-nix build .#checks.x86_64-linux.local-ca  # one host, zero-config sign + verify
+nix build .#checks.x86_64-linux.local-ca  # one host, zero-config sign + verify (P-384)
 ```
 
 The `debug-probe` test exercises `laut verify --debug-preimage-corpus` by
@@ -102,23 +108,27 @@ touch laut-verify/src/lib.rs
 
 ### Signing (called from a post-build hook)
 ```bash
-laut sign-and-upload [--to HTTP_CACHE_URL] [--db PATH] --secret-key-file [KEY] [DRV_PATH]
+laut sign-and-upload [--to HTTP_CACHE_URL] [--rekor URL --trusted-root PATH] [--db PATH] --secret-key-file [KEY] [DRV_PATH]
 ```
 
-`--to` uploads the trace to an HTTP cache. It is then recorded in the local
-trace DB (`--db`, default `/var/lib/laut/traces.sqlite`); a failure there
-only warns, so a blocked DB can't stop nix builds.
+`--to` uploads the Sigstore v0.3 bundle (as JSON Lines under
+`traces/nix-ca-rdrv/<input-hash>`) to an HTTP cache. With `--rekor` and
+`--trusted-root`, the bundle is submitted to Rekor v2 and its verified
+inclusion proof + checkpoint are attached before upload. It is then recorded
+in the local trace DB (`--db`, default `/var/lib/laut/traces.sqlite`); a
+failure there only warns, so a blocked DB can't stop nix builds.
 
 `$OUT_PATHS` (set by `nix` in the post-build hook) supplies the output paths.
 Exit codes: `0` = signed or no-op (the hook fired on the unresolved drv or
-on a FOD/IA), `1` = error. Plain `laut sign` exits `117` on a no-op.
+on a FOD), `1` = error. Plain `laut sign` exits `117` on a no-op.
 
-`laut generate-key PATH` creates a host key (and `PATH.public`) unless PATH
-exists; a `generated` trust-model leaf refers to it by that PATH.
+`laut generate-key [--algorithm ecdsa-p384|ed25519] PATH` creates a host key
+(default ECDSA P-384 PKCS#8 PEM, plus tagged `PATH.public`) unless PATH exists;
+a `generated` trust-model leaf refers to it by that PATH.
 
 ### Verification
 ```bash
-laut verify [--config verify.json] [--cache URL] [--db PATH] [DRV_PATH_OR_FLAKE_REF]
+laut verify [--config verify.json] [--cache URL] [--require-log --trusted-root PATH] [--db PATH] [DRV_PATH_OR_FLAKE_REF]
 ```
 
 A target is detected as either `/nix/store/*.drv` or a flake reference
@@ -148,8 +158,10 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 
 ## Architecture notes
 
-- **Sign-side orchestration**: `laut-sign/src/sign.rs` is the entry; the JWS
-  payload assembly is in `sign/jws.rs`, the `$NIX_CONFIG` regex in
+- **Sign-side orchestration**: `laut-sign/src/sign.rs` is the entry; the
+  SLSA/DSSE Sigstore bundle assembly is in `attestation.rs`, Rekor v2
+  submission & offline verification in `transparency.rs`, algorithm-typed keys
+  (ECDSA P-384 + Ed25519ph) in `keyfiles.rs`, and the `$NIX_CONFIG` regex in
   `sign/nix_version.rs`.
 - **Verify-side orchestration**: `laut-verify/src/orchestrator.rs` is the
   entry. Sub-modules under `orchestrator/`:
