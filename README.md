@@ -29,8 +29,8 @@ The fundamentals are in place, with a few things still needing work (marked ❎)
 * which can be re-configured over time, ✅ based on ...
 * verifiable provenance data for builders ❎
 * like realizations for CA derivations ✅, and also for IA derivations ✅
-* based on a new proposed signature format on top of JWS ✅, with
-* arbitrary additional ✅ but detachable ❎ metadata
+* based on in-toto Statement v1 + SLSA Provenance v1 in a DSSE / Sigstore v0.3 bundle ✅ (with ECDSA P-384 + Ed25519ph and optional Rekor v2 proofs ✅), with
+* arbitrary additional ✅ and detachable ✅ verification material (see `docs/slsa-provenance-v1.md` and `docs/design.md`)
 
 Right now `laut` can resolve the dependencies for and verify a fully
 content-addressing or input-addressing `hello` binary, end to end, in our VM
@@ -226,15 +226,18 @@ It's a Rust workspace (`laut-cli` for argument parsing and dispatch,
 `laut-sign` for sign-side orchestration and the shared core, and
 `laut-verify` for verification). The hashing schemes and ATerm / castore
 encoding come from `nix-compat` / `laut-compat` on the
-`mschwaig/snix#fanfic` branch, and the signature envelope is JWS-based.
-NixOS modules under `nixos/` wrap the CLI for end-user deployment.
+`mschwaig/snix#fanfic` branch, and traces are encoded as Sigstore Bundle v0.3
+JSON objects wrapping DSSE-signed in-toto Statement v1 / SLSA Provenance v1
+claims (supporting ECDSA P-384 and Ed25519ph keys, plus optional Rekor v2
+inclusion proofs; see `docs/slsa-provenance-v1.md`). NixOS modules under
+`nixos/` wrap the CLI for end-user deployment.
 
 The signing side is straightforward: it walks the derivation, computes the
 resolved input hash, gathers output content hashes, and assembles a signed
-JWS token. Both content-addressed and input-addressed derivations are
-supported — for IA derivations the signer walks the runtime closure to
-substitute synthetic CA paths and computes the CA-equivalent resolved input
-hash.
+SLSA provenance bundle (optionally submitting it to Rekor v2). Both
+content-addressed and input-addressed derivations are supported — for IA
+derivations the signer walks the runtime closure to substitute synthetic CA
+paths and computes the CA-equivalent resolved input hash.
 
 The verification is more complicated, as it instantiates an actual dependency
 tree in memory, then walks through that tree to gather information. As part of

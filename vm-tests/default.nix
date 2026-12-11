@@ -101,9 +101,14 @@ let
     isLarge = true; isMemoryConstrained = false;
   };
   smallCaSign = smallCaSet."small-ca-sign";
+  smallSigstore = import ./small-sigstore.nix {
+    inherit pkgs system laut laut-sign-only;
+  };
 in
   smallCaSet // smallIaSet // mediumCaSet // mediumIaSet // largeCaSet // largeIaSet // {
     local-ca = import ./local.nix fullArgs;
+    small-sigstore-sign = smallSigstore.sign;
+    small-sigstore-verify = smallSigstore.verify;
 
     # Exercises the hash-divergence debug probe end-to-end: reuses the
     # small-ca-sign cache (preimages on), tampers one trace's preimage with a

@@ -1,29 +1,17 @@
-//! Fetch JWS signatures from remote caches and verify them against trusted keys.
+//! Fetch Sigstore v0.3 SLSA provenance bundles from remote caches and admit
+//! authenticated build claims from configured trusted keys.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::Signature;
 use std::io::Read;
 
+use laut_sign::attestation::{self, parse_bundle};
 use laut_sign::cache::{self, CacheTransport};
+use laut_sign::transparency::LogTrust;
 
 use crate::trust_model::TrustedKey;
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("invalid jwt structure")]
-    InvalidJwtStructure,
-    #[error("base64 decode error: {0}")]
-    Base64(#[from] base64::DecodeError),
-    #[error("json parse error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("invalid signature length: expected 64, got {0}")]
-    InvalidSignatureLength(usize),
-}
-
-/// The signatures `cache` holds for `input_hash`. A miss, an unreachable
-/// cache and a malformed document all yield none, so one bad cache doesn't
-/// fail the whole verification.
+/// The serialized bundles `cache` holds for `input_hash`. A miss, an
+/// unreachable cache, an oversized object, and a malformed document all yield
+/// none, so one bad cache doesn't fail the whole verification.
 pub fn fetch_remote_signatures(cache: &CacheTransport, input_hash: &str) -> Vec<String> {
     let body = match cache {
         CacheTransport::Http(base_url) => fetch_http_traces(base_url, input_hash),
@@ -34,141 +22,244 @@ pub fn fetch_remote_signatures(cache: &CacheTransport, input_hash: &str) -> Vec<
 
 /// `base_url` is canonical (see `CacheTransport::Http`).
 fn fetch_http_traces(base_url: &str, input_hash: &str) -> Option<Vec<u8>> {
-    let resp = ureq::get(&format!("{base_url}/traces/{input_hash}")).call().ok()?;
+    let url = format!(
+        "{}/{}",
+        base_url,
+        cache::trace_path(attestation::NIX_RESOLVED_INPUT, input_hash)
+    );
+    let resp = ureq::get(&url).call().ok()?;
     let mut buf = Vec::new();
-    resp.into_reader().read_to_end(&mut buf).ok()?;
+    resp.into_reader()
+        .take(attestation::MAX_OBJECT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > attestation::MAX_OBJECT_BYTES {
+        return None;
+    }
     Some(buf)
 }
 
-/// Verify an EdDSA JWS compact serialization against the trusted key whose kid
-/// equals the header `kid` exactly (name included), and return the parsed
-/// payload + that kid. Returns `None` if no trusted key has that kid or the
-/// signature doesn't validate.
-fn verify_jws_eddsa(
-    jws: &str,
-    trusted_keys: &[TrustedKey],
-) -> Result<Option<(serde_json::Value, String)>, Error> {
-    let mut parts = jws.split('.');
-    let header_b64 = parts.next().ok_or(Error::InvalidJwtStructure)?;
-    let payload_b64 = parts.next().ok_or(Error::InvalidJwtStructure)?;
-    let sig_b64 = parts.next().ok_or(Error::InvalidJwtStructure)?;
-    if parts.next().is_some() {
-        return Err(Error::InvalidJwtStructure);
-    }
-
-    let header_bytes = URL_SAFE_NO_PAD.decode(header_b64)?;
-    let header: serde_json::Value = serde_json::from_slice(&header_bytes)?;
-    let Some(trusted) = header
-        .get("kid")
-        .and_then(|v| v.as_str())
-        .and_then(|kid| trusted_keys.iter().find(|k| k.kid == kid))
-    else {
-        return Ok(None);
-    };
-
-    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64)?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::InvalidSignatureLength(sig_bytes.len()))?;
-    let signature = Signature::from_bytes(&sig_arr);
-
-    let signed_message = format!("{}.{}", header_b64, payload_b64);
-    if trusted
-        .key
-        .verify_strict(signed_message.as_bytes(), &signature)
-        .is_err()
-    {
-        return Ok(None);
-    }
-
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64)?;
-    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)?;
-    Ok(Some((payload, trusted.kid.clone())))
-}
-
-/// Verify the JWS against the trusted key with its kid, and check that the
-/// payload's `in.rdrv_aterm_ca` matches `input_hash` and `out.nix` is an
-/// object. Returns `(payload, kid)` if the signature is accepted.
+/// Verify a serialized Sigstore v0.3 bundle against the configured trusted
+/// keys, enforce critical-feature and Nix-identity admission, and (if
+/// required) verify its Rekor v2 transparency-log inclusion proof.
+///
+/// The returned identity is supplied by the caller's trust configuration,
+/// never by unsigned DSSE hints or by a log's admission policy.
 pub fn verify_resolved_trace_signature(
     input_hash: &str,
-    signature: &str,
+    serialized: &str,
     trusted_keys: &[TrustedKey],
+    log_requirement: Option<&LogTrust>,
 ) -> Option<(serde_json::Value, String)> {
-    let (payload, kid) = verify_jws_eddsa(signature, trusted_keys).ok().flatten()?;
-    let rdrv = payload
-        .get("in")
-        .and_then(|v| v.get("rdrv_aterm_ca"))
-        .and_then(|v| v.as_str());
-    let has_outputs = payload
-        .get("out")
-        .and_then(|v| v.get("nix"))
-        .is_some_and(|v| v.is_object());
-    (rdrv == Some(input_hash) && has_outputs).then_some((payload, kid))
+    let bundle = parse_bundle(serialized.as_bytes()).ok()?;
+    for trusted in trusted_keys {
+        let Ok(statement) = bundle.verify(&trusted.key) else {
+            continue;
+        };
+        // No critical features are supported yet. Signature authentication
+        // alone must not turn an unfamiliar execution contract into a vote.
+        if statement["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"]
+            .as_array()
+            .is_some_and(|features| !features.is_empty())
+        {
+            return None;
+        }
+        if attestation::nix_input_hash(&statement) != Some(input_hash) {
+            return None;
+        }
+        // The format does not require these schemes. This reasoner does:
+        // decline the whole atomic claim rather than dropping an output.
+        if statement["subject"]
+            .as_array()
+            .expect("validated subjects")
+            .iter()
+            .any(|subject| attestation::nix_output_path(subject).is_none())
+        {
+            return None;
+        }
+        if log_requirement.is_some_and(|trust| trust.verify(&bundle, &trusted.key).is_err()) {
+            return None;
+        }
+        return Some((statement, trusted.kid.clone()));
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-    use laut_sign::thumbprint;
+    use ed25519_dalek::SigningKey as EdSigningKey;
+    use laut_sign::keyfiles::LautSigningKey;
+    use p384::ecdsa::SigningKey as P384SigningKey;
+    use serde_json::json;
 
-    fn make_key() -> SigningKey {
-        let seed = [7u8; 32];
-        SigningKey::from_bytes(&seed)
-    }
-
-    fn trusted(name: &str, sk: &SigningKey) -> Vec<TrustedKey> {
-        let key = sk.verifying_key();
-        vec![TrustedKey { kid: thumbprint::kid(name, key.as_bytes()), key }]
-    }
-
-    fn payload(input_hash: &str) -> serde_json::Value {
-        serde_json::json!({
-            "in": { "rdrv_aterm_ca": input_hash },
-            "out": { "nix": { "out": { "path": "/nix/store/x" } } },
-        })
-    }
-
-    fn make_jws(signing_key: &SigningKey, header: &serde_json::Value, payload: &serde_json::Value) -> String {
-        let header_b64 = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
-        let payload_b64 = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
-        let signing_input = format!("{}.{}", header_b64, payload_b64);
-        let sig = signing_key.sign(signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
-        format!("{}.{}", signing_input, sig_b64)
+    fn trusted_entry(name: &str, sk: &LautSigningKey) -> Vec<TrustedKey> {
+        let vk = sk.verifying_key();
+        let fp = vk.spki_fingerprint().unwrap();
+        vec![TrustedKey {
+            kid: format!("{name}:{}", &fp[..16]),
+            key: vk,
+        }]
     }
 
     #[test]
-    fn verify_round_trip() {
-        let sk = make_key();
-        let header = serde_json::json!({ "alg": "EdDSA", "kid": trusted("test", &sk)[0].kid });
-        let jws = make_jws(&sk, &header, &payload("abc123"));
-
-        assert!(verify_resolved_trace_signature("abc123", &jws, &trusted("test", &sk)).is_some());
-        assert!(verify_resolved_trace_signature("wronghash", &jws, &trusted("test", &sk)).is_none());
+    fn binds_lookup_and_configured_signer_not_hint_for_both_algorithms() {
+        let keys = [
+            LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32])),
+            LautSigningKey::EcdsaP384(P384SigningKey::from_slice(&[11u8; 48]).unwrap()),
+        ];
+        for key in keys {
+            let hash = "0".repeat(32);
+            let mut bundle = attestation::create_trace_bundle(
+                &hash,
+                None,
+                &json!({"out": {"path": format!("/nix/store/{hash}-test"), "hash": format!("sha256:{}", "0".repeat(52))}}),
+                &json!({"out": "CgA"}),
+                42,
+                None,
+                None,
+                &key,
+                false,
+            )
+            .unwrap();
+            bundle.verification_material.public_key.hint = "attacker".into();
+            bundle.dsse_envelope.signatures[0].keyid = "attacker".into();
+            let trusted = trusted_entry("configured", &key);
+            let serialized = serde_json::to_string(&bundle).unwrap();
+            let accepted =
+                verify_resolved_trace_signature(&hash, &serialized, &trusted, None).unwrap();
+            assert_eq!(accepted.1, trusted[0].kid);
+            assert!(
+                verify_resolved_trace_signature(&"1".repeat(32), &serialized, &trusted, None)
+                    .is_none()
+            );
+            bundle.dsse_envelope.signatures[0].sig = attestation::encode([0; 64]);
+            assert!(
+                verify_resolved_trace_signature(
+                    &hash,
+                    &serde_json::to_string(&bundle).unwrap(),
+                    &trusted,
+                    None,
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]
-    fn verify_rejects_bad_signature() {
-        let sk = make_key();
-        let header = serde_json::json!({ "alg": "EdDSA", "kid": trusted("test", &sk)[0].kid });
-        let mut jws = make_jws(&sk, &header, &payload("abc123"));
-        // Flip a character in the signature.
-        let last = jws.pop().unwrap();
-        jws.push(if last == 'A' { 'B' } else { 'A' });
-
-        assert!(verify_resolved_trace_signature("abc123", &jws, &trusted("test", &sk)).is_none());
+    fn critical_features_gate_admission_not_authentication() {
+        let key = LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32]));
+        let hash = "0".repeat(32);
+        let trusted = trusted_entry("configured", &key);
+        for from_ia in [false, true] {
+            let bundle = attestation::create_trace_bundle(
+                &hash,
+                None,
+                &json!({"out": {"path": format!("/nix/store/{hash}-test"), "hash": format!("sha256:{}", "0".repeat(52))}}),
+                &json!({"out": "CgA"}),
+                42,
+                None,
+                None,
+                &key,
+                from_ia,
+            )
+            .unwrap();
+            let mut statement = bundle.verify(&key.verifying_key()).unwrap();
+            statement["predicate"]["runDetails"]["builder"]["example_host"] =
+                json!({"extra": true});
+            for features in [
+                json!([]),
+                json!([""]),
+                json!(["gpu-access"]),
+                json!(["a", "b"]),
+                json!(null),
+            ] {
+                statement["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] =
+                    features.clone();
+                let signed = attestation::Bundle::sign(&statement, &key).unwrap();
+                assert_eq!(signed.verify(&key.verifying_key()).unwrap(), statement);
+                let serialized = serde_json::to_string(&signed).unwrap();
+                let claim = verify_resolved_trace_signature(&hash, &serialized, &trusted, None);
+                let expect_ok = features.is_null() || features == json!([]);
+                assert_eq!(claim.is_some(), expect_ok, "{features}");
+                if expect_ok {
+                    assert_eq!(claim.unwrap().0, statement);
+                }
+            }
+            statement["predicate"]["buildDefinition"]["externalParameters"]
+                .as_object_mut()
+                .unwrap()
+                .remove("criticalFeatures");
+            let signed = attestation::Bundle::sign(&statement, &key).unwrap();
+            assert!(
+                verify_resolved_trace_signature(
+                    &hash,
+                    &serde_json::to_string(&signed).unwrap(),
+                    &trusted,
+                    None,
+                )
+                .is_some()
+            );
+        }
     }
 
-    /// Right key, wrong name in the kid: the signature names a different
-    /// trust-model leaf than the one configured for this key.
     #[test]
-    fn verify_rejects_kid_name_mismatch() {
-        let sk = make_key();
-        let header = serde_json::json!({ "alg": "EdDSA", "kid": trusted("other", &sk)[0].kid });
-        let jws = make_jws(&sk, &header, &payload("abc123"));
+    fn identity_selection_gates_whole_claims_not_authentication() {
+        use attestation::{NIX_CA_STORE_PATH, NIX_RESOLVED_INPUT};
 
-        assert!(verify_resolved_trace_signature("abc123", &jws, &trusted("test", &sk)).is_none());
+        let key = LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32]));
+        let hash = "0".repeat(32);
+        let path = format!("/nix/store/{hash}-test");
+        let trusted = trusted_entry("configured", &key);
+        let bundle = attestation::create_trace_bundle(
+            &hash,
+            None,
+            &json!({"out": {"path": path, "hash": format!("sha256:{}", "0".repeat(52))}}),
+            &json!({"out": "CgA"}),
+            42,
+            None,
+            None,
+            &key,
+            false,
+        )
+        .unwrap();
+        let original = bundle.verify(&key.verifying_key()).unwrap();
+        let input = json!({NIX_RESOLVED_INPUT: hash});
+        let output = json!({"name": "out", "digest": {NIX_CA_STORE_PATH: path}});
+        let unknown_output = json!({"name": "dev", "digest": {"future-store-path": path}});
+        let malformed_output = json!({
+            "name": "dev",
+            "digest": {NIX_CA_STORE_PATH: "relative/path", "future-store-path": path},
+        });
+        let cases = [
+            ("store path alone, no mediaType", input.clone(), json!([output]), true),
+            ("alternative identities only", json!({"future-input": hash}), json!([unknown_output]), false),
+            ("input values do not match across schemes", json!({"future-input": hash}), json!([output]), false),
+            ("output values do not match across schemes", input.clone(), json!([unknown_output]), false),
+            ("selected input must match cache key", json!({NIX_RESOLVED_INPUT: "1".repeat(32), "future-input": hash}), json!([output]), false),
+            ("selected input must be valid base32", json!({NIX_RESOLVED_INPUT: "e".repeat(32), "future-input": hash}), json!([output]), false),
+            ("selected input must have current length", json!({NIX_RESOLVED_INPUT: "0".repeat(31), "future-input": hash}), json!([output]), false),
+            ("selected path must be absolute", input.clone(), json!([malformed_output]), false),
+            ("selected path must be a store path", input.clone(), json!([{"name": "out", "digest": {NIX_CA_STORE_PATH: format!("/tmp/{hash}-test"), "future-store-path": path}}]), false),
+            ("unknown output last rejects whole claim", input.clone(), json!([output, unknown_output]), false),
+            ("unknown output first rejects whole claim", input.clone(), json!([unknown_output, output]), false),
+            ("malformed output last rejects whole claim", input.clone(), json!([output, malformed_output]), false),
+            ("malformed output first rejects whole claim", input.clone(), json!([malformed_output, output]), false),
+        ];
+        for (label, input, subjects, admitted) in cases {
+            let mut statement = original.clone();
+            statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"] =
+                input;
+            statement["subject"] = subjects;
+            let signed = attestation::Bundle::sign(&statement, &key).unwrap();
+            assert_eq!(signed.verify(&key.verifying_key()).unwrap(), statement, "{label}");
+            let claim = verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&signed).unwrap(),
+                &trusted,
+                None,
+            );
+            assert_eq!(claim.is_some(), admitted, "{label}");
+        }
     }
 }

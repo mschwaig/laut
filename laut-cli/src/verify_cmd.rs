@@ -1,10 +1,9 @@
 //! Verify command handler. Behind `--features verify`.
 //!
 //! Resolves flake-ref targets via `nix eval --raw <ref>.drvPath`, loads the
-//! config file (caches + trust model) and opens the trace DBs, then hands
-//! everything to [`laut_verify::orchestrator`]. Exit code `118` matches the
-//! Python CLI's "verification failed" code so post-build hooks can
-//! distinguish failure from a hard error.
+//! config file (caches + trust model + optional log policy) and opens the
+//! trace DBs, then hands everything to [`laut_verify::orchestrator`]. Exit
+//! code `118` matches the "verification failed" convention.
 //!
 //! `--check-config` stops after loading and statically validating the config.
 
@@ -12,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use laut_sign::trace_db::{self, TraceDb};
+use laut_sign::transparency::{self, LogTrust};
 use laut_verify::backend::RealBackend;
 use laut_verify::config;
 use laut_verify::debug::{build_corpus_from_cache, DebugProbe, DifftProbe, NullProbe};
@@ -30,6 +30,10 @@ pub enum Error {
     Config(#[from] config::Error),
     #[error("config: {0}")]
     TrustModel(#[from] trust_model::Error),
+    #[error("transparency: {0}")]
+    Transparency(#[from] transparency::Error),
+    #[error("config: require_log is enabled but no trusted_root was configured")]
+    MissingTrustedRoot,
     #[error("{0}")]
     TraceDb(#[from] trace_db::Error),
     #[error("temp dir: {0}")]
@@ -51,11 +55,25 @@ pub enum Error {
 pub fn run(args: VerifyArgs) -> Result<ExitCode, Error> {
     // Cheap; fail on a bad config before flake resolution or corpus building.
     let file_cfg = config::load(&args.config)?;
+    let require_log = args.require_log || file_cfg.require_log;
+    let trusted_root = args.trusted_root.or(file_cfg.trusted_root);
+    if require_log && trusted_root.is_none() {
+        return Err(Error::MissingTrustedRoot);
+    }
     if args.check_config {
         trust_model::check_spec(&file_cfg.trust_model)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let target = args.target.expect("clap requires a target without --check-config");
+    let log_requirement = if require_log {
+        let root_path = trusted_root.expect("checked above");
+        Some(LogTrust::from_file(&root_path)?)
+    } else {
+        None
+    };
+
+    let target = args
+        .target
+        .expect("clap requires a target without --check-config");
     let caches = if args.cache.is_empty() {
         file_cfg.caches
     } else {
@@ -82,6 +100,7 @@ pub fn run(args: VerifyArgs) -> Result<ExitCode, Error> {
         read_dbs: open_host_db(&args.db),
         user_db: open_user_db()?,
         trust_model: file_cfg.trust_model,
+        log_requirement,
         debug_probe: probe,
     };
     let mut orch = Orchestrator::new(RealBackend, cfg)?;

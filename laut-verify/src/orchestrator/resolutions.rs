@@ -85,15 +85,9 @@ impl<B: Backend> Orchestrator<B> {
                 continue;
             }
             for (payload, kid) in signatures {
-                // Regime filter: IA verifier rejects CA-shaped traces (no
-                // `from_ia`); CA verifier rejects IA-shaped ones. Cross-regime
-                // mixing is deliberately not supported yet — see the design
-                // notes and the followup TODO around bit-equivalence testing.
-                let signed_from_ia = payload
-                    .get("in")
-                    .and_then(|v| v.get("from_ia"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                // Regime filter: CA and synthetic IA build types are distinct.
+                // Cross-regime mixing is deliberately not supported yet.
+                let signed_from_ia = laut_sign::attestation::from_ia(&payload);
                 let regime_match = match self.regime {
                     Regime::Ca => !signed_from_ia,
                     Regime::Ia => signed_from_ia,
@@ -102,23 +96,16 @@ impl<B: Backend> Orchestrator<B> {
                     continue;
                 }
 
-                let nix_outputs = payload
-                    .get("out")
-                    .and_then(|v| v.get("nix"))
-                    .and_then(|v| v.as_object());
-                let Some(nix_outputs) = nix_outputs else {
-                    continue;
-                };
+                let subjects = payload["subject"].as_array().expect("validated subjects");
                 // Single content-keyed map: `UnresolvedOutput` lookups give us
                 // both the value the verifier wants and a stable iteration
                 // order for the dedup key. No parallel structure.
                 let mut outputs: BTreeMap<UnresolvedOutput, String> = BTreeMap::new();
                 let mut consistent = true;
-                for (output_name, claim) in nix_outputs {
-                    let Some(path) = claim.get("path").and_then(|v| v.as_str()) else {
-                        consistent = false;
-                        break;
-                    };
+                for subject in subjects {
+                    let output_name = subject["name"].as_str().expect("validated output name");
+                    let path = laut_sign::attestation::nix_output_path(subject)
+                        .expect("admitted Nix output identity");
                     let Some(udrv_output) = udrv.outputs.get(output_name) else {
                         // Signer claimed an output we don't have — skip claim.
                         consistent = false;

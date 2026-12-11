@@ -1,46 +1,31 @@
 //! Trust-model verification for laut.
 //!
-//! Implements the witness-family semantics from `docs/semantics.md`:
-//! verification of a target `(udrv, output_subset)` succeeds iff every
-//! dependency path of the target has a *witness family* — a non-empty set of
-//! grounded, linked paths of provenance-log claims such that at every position
-//! (udrv) along the dependency path,
+//! Implements the adversary-resilience semantics from `docs/semantics.md`:
+//! verification of a target `(udrv, output_subset)` succeeds iff, no matter
+//! which untrusted set of signers is removed (any subset of model keys that
+//! does not satisfy the trust model), the remaining signers still form a
+//! complete grounded build from FODs (or legacy signatures) to the target.
 //!
-//!   1. no two paths of the family use the same signer (unit capacity per
-//!      (position, key)), and
-//!   2. the set of signers the family uses at that position is a *qualified*
-//!      set of the trust model's access structure.
-//!
-//! Equivalently (Menger / max-flow–min-cut, for flat thresholds): the trust
-//! model must hold across every *cut* separating the inputs from the target,
-//! not merely at every position. Checking positions in isolation would accept
-//! configurations where signatures that never link into a common route are
-//! counted together; see the `alternating_reinforcement_*` tests.
-//!
-//! The algorithm is a demand-driven search from the target toward the inputs.
-//! The state at a position is a set of *alternative demand multisets*: each
-//! multiset lists, per path of a candidate family, the output subset that
-//! path's downstream claim requires here. Alternatives arise because family
-//! width and upstream routing are chosen per dependency path. At each
-//! position, serving one demand multiset means choosing, per demand, a route
-//! (an rdrv whose matching claims continue upstream, or a legacy claim that
-//! terminates the path) and then an injective, qualified signer assignment —
-//! a small bipartite matching, enumerated over signer bitmasks. Realizable
-//! choices induce the demand multisets for each dependency position; claims
-//! that never link toward the target are never visited.
+//! Because removing more signers only makes grounding harder, it suffices to
+//! check the inclusion-minimal surviving ("honest") key sets — the complements
+//! of the maximal untrusted sets. Each check is a single memoised reachability
+//! pass over the linkage graph (`supports_under`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::string_interner::{ContentHash, KeyId, OutputName, RDrv, UDrv};
 
-/// Signer sets are `u64` bitmasks over the model's leaves.
+/// Signer sets are `u64` bitmasks over the model's leaves/keys.
 pub const MAX_LEAVES: usize = u64::BITS as usize;
+
+/// Cap on the number of minimal honest key sets a trust model may induce.
+/// Practical models have a handful (e.g. 2 for 2-of-2, 3 for 2-of-3, 10 for
+/// 3-of-5); this guards against combinatorial blowup from large mid-range
+/// thresholds such as 10-of-20.
+pub const MAX_HONEST_SETS: usize = 4096;
 
 /// A recursive threshold-based trust model. `KeyLegacy` marks a key that
 /// short-circuits the linking-up check at the point where it signs.
-///
-/// Leaves (`Key` and `KeyLegacy`), in tree order, are numbered `0..`; that
-/// index is the leaf's bit in signer bitmasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustModel {
     Key(KeyId),
@@ -49,27 +34,6 @@ pub enum TrustModel {
 }
 
 impl TrustModel {
-    /// Is the set of leaves in `mask` a qualified set of the access
-    /// structure this model denotes?
-    fn satisfied_by(&self, mask: u64) -> bool {
-        self.satisfied_from(mask, &mut 0)
-    }
-
-    /// `next` is the bit of the first leaf in `self`; advanced past its leaves.
-    fn satisfied_from(&self, mask: u64, next: &mut usize) -> bool {
-        match self {
-            TrustModel::Key(_) | TrustModel::KeyLegacy(_) => {
-                let hit = mask & (1 << *next) != 0;
-                *next += 1;
-                hit
-            }
-            // `count` visits every child, so each advances `next`.
-            TrustModel::Threshold(t, children) => {
-                children.iter().filter(|c| c.satisfied_from(mask, next)).count() >= *t
-            }
-        }
-    }
-
     /// Leaves in tree order as `(key, is_legacy)`.
     fn collect_leaves(&self, out: &mut Vec<(KeyId, bool)>) {
         match self {
@@ -83,33 +47,39 @@ impl TrustModel {
         }
     }
 
-    /// Size of the smallest qualified set. Family widths below this can never
-    /// satisfy condition 2, so the search skips them.
-    fn min_qualified_size(&self) -> usize {
-        match self {
-            TrustModel::Key(_) | TrustModel::KeyLegacy(_) => 1,
-            TrustModel::Threshold(t, children) => {
-                let mut sizes: Vec<usize> =
-                    children.iter().map(|c| c.min_qualified_size()).collect();
-                sizes.sort_unstable();
-                sizes.into_iter().take(*t).sum()
+    /// Assign one bit per distinct key in tree order and compute the bitmask of
+    /// keys that have a `KeyLegacy` leaf.
+    fn index_keys(&self) -> (Vec<KeyId>, HashMap<KeyId, usize>, u64) {
+        let mut tagged = Vec::new();
+        self.collect_leaves(&mut tagged);
+        let mut keys = Vec::new();
+        let mut key_bit: HashMap<KeyId, usize> = HashMap::new();
+        let mut legacy_mask = 0u64;
+        for (key, is_legacy) in tagged {
+            let bit = *key_bit.entry(key).or_insert_with(|| {
+                let idx = keys.len();
+                keys.push(key);
+                idx
+            });
+            if is_legacy {
+                legacy_mask |= 1u64 << bit;
             }
         }
+        (keys, key_bit, legacy_mask)
     }
 
     /// Structural well-formedness:
     ///
     /// - At most [`MAX_LEAVES`] leaves.
     /// - Each key appears in at most one `Key` and at most one `KeyLegacy`
-    ///   leaf. Otherwise a threshold could count the same signature more than
-    ///   once. A key may be in both kinds of leaf, so a signer can move from
-    ///   legacy to laut trust without a new key. The search still gives each
-    ///   key unit capacity per position, so one signature serves one path.
+    ///   leaf. Otherwise a threshold could count the same key more than once.
+    ///   A key may appear in both kinds of leaf so a signer can migrate from
+    ///   legacy to laut trust without changing keys.
     /// - Every `Threshold(t, children)` has `1 <= t <= children.len()`.
     /// - `KeyLegacy` may only appear as a direct child of a top-level
-    ///   `Threshold(1, ...)`. This is what makes the legacy short-circuit
-    ///   unambiguous: the user opts in to "trust this signer as-is" via an OR
-    ///   at the very root of the model.
+    ///   `Threshold(1, ...)`. This keeps the legacy short-circuit unambiguous:
+    ///   the user opts in to "trust this signer as-is" via an OR at the root.
+    /// - Induces at most [`MAX_HONEST_SETS`] minimal honest key sets.
     pub fn validate(&self) -> Result<(), String> {
         let mut leaves = Vec::new();
         self.collect_leaves(&mut leaves);
@@ -131,10 +101,13 @@ impl TrustModel {
         self.validate_thresholds()?;
 
         match self {
-            TrustModel::Key(_) => Ok(()),
-            TrustModel::KeyLegacy(_) => Err(
-                "KeyLegacy is only allowed as a child of a top-level Threshold(1, [...])".into(),
-            ),
+            TrustModel::Key(_) => {}
+            TrustModel::KeyLegacy(_) => {
+                return Err(
+                    "KeyLegacy is only allowed as a child of a top-level Threshold(1, [...])"
+                        .into(),
+                );
+            }
             TrustModel::Threshold(t, children) => {
                 let has_legacy = children
                     .iter()
@@ -150,9 +123,12 @@ impl TrustModel {
                         ensure_no_legacy(child)?;
                     }
                 }
-                Ok(())
             }
         }
+
+        let (_, key_bit, _) = self.index_keys();
+        honest_sets_capped(self, &key_bit, MAX_HONEST_SETS)?;
+        Ok(())
     }
 
     fn validate_thresholds(&self) -> Result<(), String> {
@@ -185,6 +161,84 @@ fn ensure_no_legacy(tm: &TrustModel) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Compute the inclusion-minimal honest key bitmasks `H` such that `K \ H`
+/// does not satisfy `tm`.
+///
+/// For `Key(k)` / `KeyLegacy(k)`, `k` itself must stay honest (`[1 << k]`).
+/// For `Threshold(t, children)` with `n` children, an untrusted coalition can
+/// satisfy at most `t - 1` children, so at least `n - t + 1` children must
+/// remain unsatisfied — each contributing an honest set.
+fn honest_sets_capped(
+    tm: &TrustModel,
+    key_bit: &HashMap<KeyId, usize>,
+    cap: usize,
+) -> Result<Vec<u64>, String> {
+    match tm {
+        TrustModel::Key(k) | TrustModel::KeyLegacy(k) => Ok(vec![1u64 << key_bit[k]]),
+        TrustModel::Threshold(t, children) => {
+            let n = children.len();
+            let need = n - t + 1;
+            let mut child_sets = Vec::with_capacity(n);
+            for c in children {
+                child_sets.push(honest_sets_capped(c, key_bit, cap)?);
+            }
+
+            // dp[j] holds the inclusion-minimal masks covering `j` of the
+            // children seen so far.
+            let mut dp: Vec<Vec<u64>> = vec![Vec::new(); need + 1];
+            dp[0].push(0);
+
+            for (i, sets) in child_sets.iter().enumerate() {
+                let remaining = n - 1 - i;
+                let min_j = need.saturating_sub(remaining).max(1);
+                let max_j = (i + 1).min(need);
+                for j in (min_j..=max_j).rev() {
+                    if dp[j - 1].is_empty() {
+                        continue;
+                    }
+                    let mut combined = std::mem::take(&mut dp[j]);
+                    for &prev in &dp[j - 1] {
+                        for &s in sets {
+                            combined.push(prev | s);
+                            if combined.len() >= cap.saturating_mul(4) {
+                                reduce_antichain(&mut combined);
+                                if combined.len() > cap {
+                                    return Err(format!(
+                                        "trust model induces more than {cap} minimal honest key sets"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    reduce_antichain(&mut combined);
+                    if combined.len() > cap {
+                        return Err(format!(
+                            "trust model induces more than {cap} minimal honest key sets"
+                        ));
+                    }
+                    dp[j] = combined;
+                }
+            }
+
+            Ok(dp.pop().unwrap_or_default())
+        }
+    }
+}
+
+/// Keep only inclusion-minimal bitmasks (drop any mask that is a superset of
+/// another).
+fn reduce_antichain(masks: &mut Vec<u64>) {
+    masks.sort_unstable_by_key(|m| (m.count_ones(), *m));
+    masks.dedup();
+    let mut minimal: Vec<u64> = Vec::with_capacity(masks.len());
+    for &m in masks.iter() {
+        if !minimal.iter().any(|&sub| sub & m == sub) {
+            minimal.push(m);
+        }
+    }
+    *masks = minimal;
 }
 
 /// A required output map for a udrv at a particular position in the DAG.
@@ -293,393 +347,334 @@ impl Facts {
     }
 }
 
-/// The demands one candidate family places on a position: per path of the
-/// family, the output subset its downstream claim requires here. Kept sorted
-/// so it can serve as a memo key.
-type Demands = Vec<Subset>;
-
-/// How one demand of a multiset is served at a position.
-#[derive(Clone, Debug)]
-enum RouteOption {
-    /// The path continues upstream through claims on this rdrv; `signers` is
-    /// the bitmask of `Key` leaves whose key signed a matching claim on it.
-    Continue { rdrv: RDrv, signers: u64 },
-    /// The path terminates at a legacy-signed claim; `signers` is the bitmask
-    /// of `KeyLegacy` leaves whose key signed a matching claim at this position.
-    Terminate { signers: u64 },
-}
-
-impl RouteOption {
-    fn signers(&self) -> u64 {
-        match self {
-            RouteOption::Continue { signers, .. } | RouteOption::Terminate { signers } => *signers,
-        }
-    }
+/// Counterexample recorded when verification fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// An untrusted set of model keys whose removal breaks every grounded build
+    /// to the target. Empty when even all trusted keys together cannot ground
+    /// the target.
+    pub removed_keys: Vec<KeyId>,
+    /// `(udrv, subset)` nodes where groundedness failed once `removed_keys`
+    /// were excluded.
+    pub missing: Vec<(UDrv, Subset)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyResult {
     pub verified: bool,
-    /// Signers usable by witness families at each position, collected during a
-    /// successful search. Empty when verification fails.
+    /// Signers that participated in grounded derivations at each position,
+    /// collected on success. Empty when verification fails.
     pub evidence: HashMap<UDrv, HashSet<KeyId>>,
-    /// Positions together with a demand multiset that could not be served by
-    /// distinct, qualified signers. Populated during the search; only
-    /// meaningful as diagnostics when verification fails.
-    pub unservable: Vec<(UDrv, Vec<Subset>)>,
+    /// Present when `verified` is `false`.
+    pub failure: Option<Failure>,
 }
 
-/// The verifier holds borrowed references to the facts and trust model plus
-/// the memo tables built up during a single call.
+/// The verifier holds borrowed references to the facts plus the precomputed
+/// minimal honest key sets of the trust model.
 pub struct Verifier<'a> {
     facts: &'a Facts,
-    trust_model: &'a TrustModel,
-
-    /// The key of each leaf, in tree order; the index is the leaf's bit in
-    /// signer bitmasks.
-    leaves: Vec<KeyId>,
-    /// The bits of the leaves each key appears in. Claims by keys outside the
-    /// model can never contribute to a qualified set and are ignored entirely.
-    key_masks: HashMap<KeyId, u64>,
-    /// The bits of the `KeyLegacy` leaves.
+    /// Distinct model keys in tree order; the index is the key's bit.
+    keys: Vec<KeyId>,
+    key_bit: HashMap<KeyId, usize>,
+    /// Bitmask of keys that appear in a `KeyLegacy` leaf.
     legacy_mask: u64,
-    /// Per leaf bit, the `key_masks` entry of that leaf's key.
-    key_mask_of_bit: Vec<u64>,
-    /// Smallest possible family width (size of the smallest qualified set).
-    min_width: usize,
-
-    /// Memo for `covered`. The default-false-during-recursion idiom prevents
-    /// infinite recursion on malformed cyclic inputs.
-    covered_memo: HashMap<(UDrv, Vec<Demands>), bool>,
-    qualified_memo: HashMap<u64, bool>,
-
-    evidence_acc: HashMap<UDrv, HashSet<KeyId>>,
-    unservable_acc: BTreeSet<(UDrv, Demands)>,
+    /// Bitmask with all `keys.len()` bits set.
+    all_keys_mask: u64,
+    /// Inclusion-minimal honest key sets (complements of maximal untrusted sets).
+    honest_sets: Vec<u64>,
 }
 
 impl<'a> Verifier<'a> {
     /// `trust_model` must have passed [`TrustModel::validate`].
     pub fn new(facts: &'a Facts, trust_model: &'a TrustModel) -> Self {
         debug_assert_eq!(trust_model.validate(), Ok(()));
-        let mut tagged = Vec::new();
-        trust_model.collect_leaves(&mut tagged);
-        let mut key_masks: HashMap<KeyId, u64> = HashMap::new();
-        let mut legacy_mask = 0;
-        for (bit, (key, legacy)) in tagged.iter().enumerate() {
-            *key_masks.entry(*key).or_default() |= 1 << bit;
-            if *legacy {
-                legacy_mask |= 1 << bit;
-            }
-        }
-        let key_mask_of_bit = tagged.iter().map(|(key, _)| key_masks[key]).collect();
-        let leaves = tagged.into_iter().map(|(key, _)| key).collect();
-        let min_width = trust_model.min_qualified_size();
+        let (keys, key_bit, legacy_mask) = trust_model.index_keys();
+        let all_keys_mask = if keys.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << keys.len()) - 1
+        };
+        let honest_sets = honest_sets_capped(trust_model, &key_bit, MAX_HONEST_SETS)
+            .expect("validated trust model fits within MAX_HONEST_SETS");
         Verifier {
             facts,
-            trust_model,
-            leaves,
-            key_masks,
+            keys,
+            key_bit,
             legacy_mask,
-            key_mask_of_bit,
-            min_width,
-            covered_memo: HashMap::new(),
-            qualified_memo: HashMap::new(),
-            evidence_acc: HashMap::new(),
-            unservable_acc: BTreeSet::new(),
+            all_keys_mask,
+            honest_sets,
         }
     }
 
-    /// Verify `(target_udrv, target_subset)` per the witness-family semantics.
+    /// Verify `(target_udrv, target_subset)`: succeeds iff every minimal honest
+    /// key set can ground the target.
     pub fn verify(&mut self, target_udrv: UDrv, target_subset: Subset) -> VerifyResult {
-        self.covered_memo.clear();
-        self.evidence_acc.clear();
-        self.unservable_acc.clear();
+        if let Some(fod_outputs) = self.facts.fods.get(&target_udrv) {
+            let verified = target_subset.matches_output_map(fod_outputs);
+            return VerifyResult {
+                verified,
+                evidence: HashMap::new(),
+                failure: if verified {
+                    None
+                } else {
+                    Some(Failure {
+                        removed_keys: Vec::new(),
+                        missing: vec![(target_udrv, target_subset)],
+                    })
+                },
+            };
+        }
 
-        let verified = if let Some(fod_outputs) = self.facts.fods.get(&target_udrv) {
-            // A target that is itself an FOD verifies trivially against its
-            // known output map; no signed evidence is required.
-            target_subset.matches_output_map(fod_outputs)
-        } else {
-            // Family width is chosen per dependency path; feed every viable
-            // width as an alternative demand multiset for the target position.
-            // Unit capacity per key caps the width at the number of keys.
-            let alternatives: Vec<Demands> = (self.min_width..=self.key_masks.len())
-                .map(|m| vec![target_subset.clone(); m])
-                .collect();
-            self.covered(target_udrv, alternatives)
-        };
+        // Prune honest sets to keys that actually appear in `facts`, keeping
+        // only inclusion-minimal pruned masks (preserving the original mask for
+        // counterexample reporting).
+        let active_mask = self.active_key_mask();
+        let effective = self.pruned_honest_sets(active_mask);
+
+        let mut evidence: HashMap<UDrv, HashSet<KeyId>> = HashMap::new();
+        for (pruned_honest, original_honest) in effective {
+            let mut memo: HashMap<(UDrv, Subset), bool> = HashMap::new();
+            let mut missing: BTreeSet<(UDrv, Subset)> = BTreeSet::new();
+            if !self.supports_under(
+                target_udrv,
+                &target_subset,
+                pruned_honest,
+                &mut memo,
+                &mut missing,
+            ) {
+                if missing.is_empty() {
+                    missing.insert((target_udrv, target_subset));
+                }
+                let removed_mask = self.all_keys_mask & !original_honest;
+                return VerifyResult {
+                    verified: false,
+                    evidence: HashMap::new(),
+                    failure: Some(Failure {
+                        removed_keys: self.keys_in_mask(removed_mask).collect(),
+                        missing: missing.into_iter().collect(),
+                    }),
+                };
+            }
+            self.collect_evidence(
+                target_udrv,
+                &target_subset,
+                pruned_honest,
+                &memo,
+                &mut evidence,
+            );
+        }
 
         VerifyResult {
-            verified,
-            evidence: if verified {
-                std::mem::take(&mut self.evidence_acc)
-            } else {
-                HashMap::new()
-            },
-            unservable: std::mem::take(&mut self.unservable_acc).into_iter().collect(),
+            verified: true,
+            evidence,
+            failure: None,
         }
     }
 
-    /// True iff every dependency path from `udrv` can be covered by a witness
-    /// family serving one of the `alternatives` demand multisets. Alternatives
-    /// exist because families (and hence widths and routes) are chosen per
-    /// dependency path; each path commits to one alternative.
-    fn covered(&mut self, udrv: UDrv, mut alternatives: Vec<Demands>) -> bool {
-        alternatives.sort();
-        alternatives.dedup();
-
-        // An empty demand multiset means every path of that family already
-        // terminated (at a legacy claim) downstream of here: nothing upstream
-        // is required on this dependency path.
-        if alternatives.iter().any(|d| d.is_empty()) {
-            return true;
-        }
-        if alternatives.is_empty() {
-            return false;
-        }
-
-        if let Some(fod_outputs) = self.facts.fods.get(&udrv) {
-            return alternatives
-                .iter()
-                .any(|d| d.iter().all(|s| s.matches_output_map(fod_outputs)));
-        }
-
-        let memo_key = (udrv, alternatives.clone());
-        if let Some(&cached) = self.covered_memo.get(&memo_key) {
-            return cached;
-        }
-        // Set false before recursing so cycles in malformed input terminate.
-        self.covered_memo.insert(memo_key.clone(), false);
-
-        let dep_positions = self.dep_positions(udrv);
-        let mut evidence_here: HashSet<KeyId> = HashSet::new();
-        let mut successors: HashMap<UDrv, BTreeSet<Demands>> = HashMap::new();
-        let mut any_transition = false;
-
-        for demands in &alternatives {
-            let transitions = self.realizable_transitions(udrv, demands, &dep_positions, &mut evidence_here);
-            if transitions.is_empty() {
-                self.unservable_acc.insert((udrv, demands.clone()));
-                continue;
-            }
-            any_transition = true;
-            for transition in transitions {
-                for (dep_udrv, dep_demands) in transition {
-                    successors.entry(dep_udrv).or_default().insert(dep_demands);
+    fn active_key_mask(&self) -> u64 {
+        let mut active = 0u64;
+        for claims in self.facts.rdrv_claims.values() {
+            for claim in claims {
+                if let Some(&bit) = self.key_bit.get(&claim.signer) {
+                    active |= 1u64 << bit;
                 }
             }
         }
+        active
+    }
 
-        let result = if !any_transition {
-            false
+    /// Return `(pruned_honest, original_honest)` pairs where `pruned_honest =
+    /// original_honest & active_mask`, keeping only inclusion-minimal
+    /// `pruned_honest` masks.
+    fn pruned_honest_sets(&self, active_mask: u64) -> Vec<(u64, u64)> {
+        let mut pairs: Vec<(u64, u64)> = self
+            .honest_sets
+            .iter()
+            .map(|&orig| (orig & active_mask, orig))
+            .collect();
+        pairs.sort_unstable_by_key(|&(pruned, orig)| (pruned.count_ones(), pruned, orig));
+        let mut minimal: Vec<(u64, u64)> = Vec::with_capacity(pairs.len());
+        for (pruned, orig) in pairs {
+            if !minimal.iter().any(|&(sub, _)| sub & pruned == sub) {
+                minimal.push((pruned, orig));
+            }
+        }
+        minimal
+    }
+
+    /// True iff `(udrv, subset)` has a complete grounded build using only keys
+    /// in `honest_mask`. Records leaf failures into `missing` when returning
+    /// `false`.
+    fn supports_under(
+        &self,
+        udrv: UDrv,
+        subset: &Subset,
+        honest_mask: u64,
+        memo: &mut HashMap<(UDrv, Subset), bool>,
+        missing: &mut BTreeSet<(UDrv, Subset)>,
+    ) -> bool {
+        let key = (udrv, subset.clone());
+        if let Some(&cached) = memo.get(&key) {
+            return cached;
+        }
+        // Guard against cycles in malformed inputs.
+        memo.insert(key.clone(), false);
+
+        let result = if let Some(fod_outputs) = self.facts.fods.get(&udrv) {
+            let ok = subset.matches_output_map(fod_outputs);
+            if !ok {
+                missing.insert(key.clone());
+            }
+            ok
         } else {
-            // Per-path independence: each dependency position only needs SOME
-            // alternative to work for the paths that continue through it.
-            dep_positions.iter().all(|dep_udrv| {
-                let alts: Vec<Demands> = successors
-                    .get(dep_udrv)
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
-                self.covered(*dep_udrv, alts)
-            })
+            self.compute_supports_under(udrv, subset, honest_mask, memo, missing)
         };
 
-        if result {
-            self.evidence_acc
-                .entry(udrv)
-                .or_default()
-                .extend(evidence_here);
-        }
-        self.covered_memo.insert(memo_key, result);
+        memo.insert(key, result);
         result
     }
 
-    /// The dependency positions of `udrv` (every rdrv of a udrv resolves the
-    /// same dependency udrvs; the union is defensive).
-    fn dep_positions(&self, udrv: UDrv) -> Vec<UDrv> {
-        let mut deps = BTreeSet::new();
-        if let Some(rdrvs) = self.facts.udrv_to_rdrvs.get(&udrv) {
-            for rdrv in rdrvs {
-                if let Some(subsets) = self.facts.rdrv_dep_subsets.get(rdrv) {
-                    for (dep_udrv, _) in subsets {
-                        deps.insert(*dep_udrv);
+    fn compute_supports_under(
+        &self,
+        udrv: UDrv,
+        subset: &Subset,
+        honest_mask: u64,
+        memo: &mut HashMap<(UDrv, Subset), bool>,
+        missing: &mut BTreeSet<(UDrv, Subset)>,
+    ) -> bool {
+        let Some(rdrvs) = self.facts.udrv_to_rdrvs.get(&udrv) else {
+            missing.insert((udrv, subset.clone()));
+            return false;
+        };
+
+        let mut had_matching_claim = false;
+        let empty_deps = Vec::new();
+        for &rdrv in rdrvs {
+            let Some(claims) = self.facts.rdrv_claims.get(&rdrv) else {
+                continue;
+            };
+            let mut matching_mask = 0u64;
+            for claim in claims {
+                if !subset.matches_output_map(&claim.output_map) {
+                    continue;
+                }
+                if let Some(&bit) = self.key_bit.get(&claim.signer) {
+                    let b = 1u64 << bit;
+                    if honest_mask & b != 0 {
+                        matching_mask |= b;
                     }
                 }
             }
+            if matching_mask == 0 {
+                continue;
+            }
+            had_matching_claim = true;
+
+            // A legacy key terminates the build check at this position.
+            if matching_mask & self.legacy_mask != 0 {
+                return true;
+            }
+
+            let dep_subsets = self
+                .facts
+                .rdrv_dep_subsets
+                .get(&rdrv)
+                .unwrap_or(&empty_deps);
+            if dep_subsets.iter().all(|(dep_udrv, dep_subset)| {
+                self.supports_under(*dep_udrv, dep_subset, honest_mask, memo, missing)
+            }) {
+                return true;
+            }
         }
-        deps.into_iter().collect()
+
+        if !had_matching_claim {
+            missing.insert((udrv, subset.clone()));
+        }
+        false
     }
 
-    /// Enumerate the ways `demands` can be served at `udrv`: per demand a
-    /// route (continue through an rdrv, or terminate at a legacy claim) such
-    /// that an injective, qualified signer assignment exists. Returns the
-    /// distinct demand multisets each realizable choice induces per dependency
-    /// position. Signers appearing in a qualified assignment are recorded into
-    /// `evidence_out`.
-    fn realizable_transitions(
-        &mut self,
-        udrv: UDrv,
-        demands: &Demands,
-        dep_positions: &[UDrv],
-        evidence_out: &mut HashSet<KeyId>,
-    ) -> BTreeSet<BTreeMap<UDrv, Demands>> {
-        let mut transitions = BTreeSet::new();
-        let Some(rdrvs) = self.facts.udrv_to_rdrvs.get(&udrv) else {
-            return transitions;
-        };
+    /// Walk grounded nodes proved in `memo` for `honest_mask` and add their
+    /// participating signers to `evidence`.
+    fn collect_evidence(
+        &self,
+        target_udrv: UDrv,
+        target_subset: &Subset,
+        honest_mask: u64,
+        memo: &HashMap<(UDrv, Subset), bool>,
+        evidence: &mut HashMap<UDrv, HashSet<KeyId>>,
+    ) {
+        let mut visited: HashSet<(UDrv, Subset)> = HashSet::new();
+        let mut worklist = vec![(target_udrv, target_subset.clone())];
+        visited.insert((target_udrv, target_subset.clone()));
+        let empty_deps = Vec::new();
 
-        // Route options per demand.
-        let mut options: Vec<Vec<RouteOption>> = Vec::with_capacity(demands.len());
-        for subset in demands {
-            let mut opts = Vec::new();
-            let mut legacy_signers = 0u64;
+        while let Some((udrv, subset)) = worklist.pop() {
+            if self.facts.fods.contains_key(&udrv) {
+                continue;
+            }
+            let Some(rdrvs) = self.facts.udrv_to_rdrvs.get(&udrv) else {
+                continue;
+            };
             for &rdrv in rdrvs {
                 let Some(claims) = self.facts.rdrv_claims.get(&rdrv) else {
                     continue;
                 };
-                let mut signers = 0u64;
+                let mut matching_mask = 0u64;
                 for claim in claims {
                     if !subset.matches_output_map(&claim.output_map) {
                         continue;
                     }
-                    // Signers outside the model can never contribute to a
-                    // qualified set; ignore their claims.
-                    let Some(&mask) = self.key_masks.get(&claim.signer) else {
-                        continue;
-                    };
-                    signers |= mask & !self.legacy_mask;
-                    legacy_signers |= mask & self.legacy_mask;
-                }
-                if signers != 0 {
-                    opts.push(RouteOption::Continue { rdrv, signers });
-                }
-            }
-            if legacy_signers != 0 {
-                opts.push(RouteOption::Terminate { signers: legacy_signers });
-            }
-            if opts.is_empty() {
-                // Some demand cannot be served at all: no transition exists.
-                return transitions;
-            }
-            options.push(opts);
-        }
-
-        // Enumerate route vectors (choice of option per demand) depth-first.
-        let mut chosen: Vec<usize> = Vec::with_capacity(demands.len());
-        self.enumerate_routes(
-            &options,
-            &mut chosen,
-            dep_positions,
-            evidence_out,
-            &mut transitions,
-        );
-        transitions
-    }
-
-    fn enumerate_routes(
-        &mut self,
-        options: &[Vec<RouteOption>],
-        chosen: &mut Vec<usize>,
-        dep_positions: &[UDrv],
-        evidence_out: &mut HashSet<KeyId>,
-        transitions: &mut BTreeSet<BTreeMap<UDrv, Demands>>,
-    ) {
-        if chosen.len() == options.len() {
-            let route: Vec<&RouteOption> = chosen
-                .iter()
-                .zip(options)
-                .map(|(&i, opts)| &opts[i])
-                .collect();
-
-            // Injective signer assignment: track the set of achievable signer
-            // bitmasks across demands (condition 1), then check any of them is
-            // qualified (condition 2). A key has unit capacity, so once one of
-            // its leaves is used, its other leaf is no longer free.
-            let mut masks: HashSet<u64> = HashSet::new();
-            masks.insert(0);
-            for opt in &route {
-                let signers = opt.signers();
-                let mut next = HashSet::new();
-                for &mask in &masks {
-                    let mut free = signers & !self.keys_closure(mask);
-                    while free != 0 {
-                        let bit = free & free.wrapping_neg();
-                        next.insert(mask | bit);
-                        free &= free - 1;
+                    if let Some(&bit) = self.key_bit.get(&claim.signer) {
+                        let b = 1u64 << bit;
+                        if honest_mask & b != 0 {
+                            matching_mask |= b;
+                        }
                     }
                 }
-                if next.is_empty() {
-                    // No injective assignment for this route vector.
-                    return;
+                if matching_mask == 0 {
+                    continue;
                 }
-                masks = next;
-            }
 
-            let mut qualified_union = 0u64;
-            for &mask in &masks {
-                if self.mask_qualified(mask) {
-                    qualified_union |= mask;
+                // Legacy signers terminate here without propagating upstream.
+                let legacy_hits = matching_mask & self.legacy_mask;
+                if legacy_hits != 0 {
+                    evidence
+                        .entry(udrv)
+                        .or_default()
+                        .extend(self.keys_in_mask(legacy_hits));
                 }
-            }
-            if qualified_union == 0 {
-                return;
-            }
-            evidence_out.extend(self.keys_in_mask(qualified_union));
 
-            // Demands induced per dependency position: each continuing rdrv
-            // contributes its resolution subset at every dep it resolves;
-            // terminated paths contribute nothing.
-            let mut transition: BTreeMap<UDrv, Demands> = dep_positions
-                .iter()
-                .map(|&d| (d, Vec::new()))
-                .collect();
-            for opt in &route {
-                if let RouteOption::Continue { rdrv, .. } = opt {
-                    if let Some(subsets) = self.facts.rdrv_dep_subsets.get(rdrv) {
-                        for (dep_udrv, subset) in subsets {
-                            transition.entry(*dep_udrv).or_default().push(subset.clone());
+                let regular_hits = matching_mask & !self.legacy_mask;
+                if regular_hits != 0 {
+                    let dep_subsets = self
+                        .facts
+                        .rdrv_dep_subsets
+                        .get(&rdrv)
+                        .unwrap_or(&empty_deps);
+                    let deps_ok = dep_subsets.iter().all(|(dep_udrv, dep_subset)| {
+                        memo.get(&(*dep_udrv, dep_subset.clone())) == Some(&true)
+                    });
+                    if deps_ok {
+                        evidence
+                            .entry(udrv)
+                            .or_default()
+                            .extend(self.keys_in_mask(regular_hits));
+                        for (dep_udrv, dep_subset) in dep_subsets {
+                            let next = (*dep_udrv, dep_subset.clone());
+                            if visited.insert(next.clone()) {
+                                worklist.push(next);
+                            }
                         }
                     }
                 }
             }
-            for d in transition.values_mut() {
-                d.sort();
-            }
-            transitions.insert(transition);
-            return;
         }
-
-        for i in 0..options[chosen.len()].len() {
-            chosen.push(i);
-            self.enumerate_routes(options, chosen, dep_positions, evidence_out, transitions);
-            chosen.pop();
-        }
-    }
-
-    fn mask_qualified(&mut self, mask: u64) -> bool {
-        if let Some(&q) = self.qualified_memo.get(&mask) {
-            return q;
-        }
-        let q = self.trust_model.satisfied_by(mask);
-        self.qualified_memo.insert(mask, q);
-        q
-    }
-
-    /// All leaf bits of every key that has a leaf in `mask`.
-    fn keys_closure(&self, mask: u64) -> u64 {
-        let mut closure = 0;
-        let mut rest = mask;
-        while rest != 0 {
-            closure |= self.key_mask_of_bit[rest.trailing_zeros() as usize];
-            rest &= rest - 1;
-        }
-        closure
     }
 
     fn keys_in_mask(&self, mask: u64) -> impl Iterator<Item = KeyId> + '_ {
-        (0..self.leaves.len())
-            .filter(move |bit| mask & (1 << bit) != 0)
-            .map(|bit| self.leaves[bit])
+        (0..self.keys.len())
+            .filter(move |bit| mask & (1u64 << bit) != 0)
+            .map(|bit| self.keys[bit])
     }
 }
 
@@ -699,8 +694,11 @@ mod tests {
         TrustModel::Threshold(t, keys.iter().map(|k| TrustModel::Key(*k)).collect())
     }
 
-    fn unservable_at(result: &VerifyResult, udrv: UDrv) -> bool {
-        result.unservable.iter().any(|(u, _)| *u == udrv)
+    fn missing_at(result: &VerifyResult, udrv: UDrv) -> bool {
+        result
+            .failure
+            .as_ref()
+            .is_some_and(|f| f.missing.iter().any(|(u, _)| *u == udrv))
     }
 
     // Distinct IDs for tests. We don't go through the interner so we can keep tests focused
@@ -738,7 +736,7 @@ mod tests {
     const K_CACHE: KeyId = KeyId(403);
 
     /// Linear chain FOD -> A -> B with both keys signing every step, agreeing.
-    /// Threshold(2) must verify: a width-2 family exists at every position.
+    /// Threshold(2) must verify.
     #[test]
     fn linear_chain_both_signers_agree() {
         let mut facts = Facts::new();
@@ -759,8 +757,7 @@ mod tests {
     }
 
     /// Intermediate disagreement that doesn't reconverge upstream: k2 builds A with HA2,
-    /// but B's rdrv resolves A to HA. Both B-demands need HA at A, which only k1 signed;
-    /// two paths cannot both use k1 at A. Threshold(2) fails.
+    /// but B's rdrv resolves A to HA. Removing k1 leaves k2 unable to ground (A, HA).
     #[test]
     fn intermediate_disagreement_no_convergence() {
         let mut facts = Facts::new();
@@ -777,12 +774,12 @@ mod tests {
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
         assert!(!result.verified);
-        assert!(unservable_at(&result, A));
+        assert!(missing_at(&result, A));
+        assert_eq!(result.failure.as_ref().unwrap().removed_keys, vec![K1]);
     }
 
     /// The convergence case: k1 and k2 disagree on A but each signs a B-rdrv that uses
-    /// their own A. Both rdrvs at B produce the same HB. The two grounded paths are
-    /// signer-disjoint at every position; threshold(2) verifies.
+    /// their own A. Removing k1 leaves k2's complete chain; removing k2 leaves k1's.
     #[test]
     fn divergence_at_a_converges_at_b() {
         let mut facts = Facts::new();
@@ -804,35 +801,111 @@ mod tests {
         assert_eq!(result.evidence[&B], [K1, K2].into());
     }
 
-    /// Cross-linking is admitted: k1 signs A->HA and B(A=HA2)->HB; k2 signs A->HA2 and
-    /// B(A=HA)->HB. Neither key has a single-signer chain, but two signer-disjoint
-    /// grounded paths exist (paths may change signers between positions). Entries are
-    /// statements about bitwise input/output relations, so they compose across builders.
+    /// Single-key criss-cross attack: k1 is compromised, k2 is honest but substituted
+    /// k1's poisoned HA2 when building B. Removing k1 leaves k2 with A->HA and
+    /// B(HA2)->HB, which do not link. Threshold(2, [k1, k2]) must reject.
     #[test]
-    fn crosswise_linking_accepted() {
+    fn single_key_criss_cross_rejected() {
         let mut facts = Facts::new();
         facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
         facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
-        facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA)]));
-        facts.add_rdrv(R_A_2, A, [((F1, OUT), HF)].into());
-        facts.add_claim(R_A_2, K2, make_output_map(&[(OUT, HA2)]));
-        // B built against k2's A, signed by k1.
-        facts.add_rdrv(R_B_1, B, [((A, OUT), HA2)].into());
+        facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA)]));
+        facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA2)]));
+        // k1 lies that B(HA) -> HB_evil.
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
         facts.add_claim(R_B_1, K1, make_output_map(&[(OUT, HB)]));
-        // B built against k1's A, signed by k2.
-        facts.add_rdrv(R_B_2, B, [((A, OUT), HA)].into());
+        // Honest k2 ran B on substituted HA2 and truthfully signed B(HA2) -> HB_evil.
+        facts.add_rdrv(R_B_2, B, [((A, OUT), HA2)].into());
         facts.add_claim(R_B_2, K2, make_output_map(&[(OUT, HB)]));
 
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
+        assert!(!result.verified);
+        assert!(missing_at(&result, A));
+    }
+
+    /// Sibling-branch criss-cross on a branching DAG: C depends on both A and B.
+    /// Honest k2 builds A->HA and B->HB, and builds C twice with one poisoned input
+    /// from k1 each time: C(HA, HB2)->HC and C(HA2, HB)->HC. Removing k1 leaves
+    /// neither rdrv of C grounded under k2 alone.
+    #[test]
+    fn sibling_branch_criss_cross_rejected() {
+        let mut facts = Facts::new();
+        facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
+        facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
+        facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA)]));
+        facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA2)]));
+        facts.add_rdrv(R_B_1, B, [((F1, OUT), HF)].into());
+        facts.add_claim(R_B_1, K2, make_output_map(&[(OUT, HB)]));
+        facts.add_claim(R_B_1, K1, make_output_map(&[(OUT, HB2)]));
+
+        facts.add_rdrv(R_C_1, C, [((A, OUT), HA), ((B, OUT), HB2)].into());
+        facts.add_claim(R_C_1, K2, make_output_map(&[(OUT, HC)]));
+        facts.add_claim(R_C_1, K1, make_output_map(&[(OUT, HC)]));
+        facts.add_rdrv(R_C_2, C, [((A, OUT), HA2), ((B, OUT), HB)].into());
+        facts.add_claim(R_C_2, K2, make_output_map(&[(OUT, HC)]));
+        facts.add_claim(R_C_2, K1, make_output_map(&[(OUT, HC)]));
+
+        let tm = threshold(2, &[K1, K2]);
+        let mut v = Verifier::new(&facts, &tm);
+        let result = v.verify(C, make_subset(&[(OUT, HC)]));
+        assert!(!result.verified);
+    }
+
+    /// Criss-cross with a legacy cache: K_CACHE signs A->HA (good), k1 lies A->HA2
+    /// and B(HA)->HB, honest k2 substitutes HA2 and signs B(HA2)->HB. Removing
+    /// untrusted k1 leaves {K_CACHE, k2} with no link between HA and HA2.
+    #[test]
+    fn legacy_cache_criss_cross_rejected() {
+        let mut facts = Facts::new();
+        facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
+        facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
+        facts.add_claim(R_A_1, K_CACHE, make_output_map(&[(OUT, HA)]));
+        facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA2)]));
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
+        facts.add_claim(R_B_1, K1, make_output_map(&[(OUT, HB)]));
+        facts.add_rdrv(R_B_2, B, [((A, OUT), HA2)].into());
+        facts.add_claim(R_B_2, K2, make_output_map(&[(OUT, HB)]));
+
+        let tm = TrustModel::Threshold(
+            1,
+            vec![
+                TrustModel::KeyLegacy(K_CACHE),
+                threshold(2, &[K1, K2]),
+            ],
+        );
+        let mut v = Verifier::new(&facts, &tm);
+        let result = v.verify(B, make_subset(&[(OUT, HB)]));
+        assert!(!result.verified);
+        assert!(missing_at(&result, A));
+        assert_eq!(result.failure.as_ref().unwrap().removed_keys, vec![K1]);
+    }
+
+    /// Cross-linking on matching hashes: under 2-of-3, k1+k2 sign A->HA and k2+k3
+    /// sign B(HA)->HB. Deleting any single key still leaves a complete linked chain
+    /// (in particular, deleting k2 leaves k1 at A linked to k3 at B via HA).
+    #[test]
+    fn matching_hash_cross_linking_accepted() {
+        let mut facts = Facts::new();
+        facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
+        facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
+        facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA)]));
+        facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA)]));
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
+        facts.add_claim(R_B_1, K2, make_output_map(&[(OUT, HB)]));
+        facts.add_claim(R_B_1, K3, make_output_map(&[(OUT, HB)]));
+
+        let tm = threshold(2, &[K1, K2, K3]);
+        let mut v = Verifier::new(&facts, &tm);
+        let result = v.verify(B, make_subset(&[(OUT, HB)]));
         assert!(result.verified);
     }
 
-    /// The alternating-reinforcement counterexample from docs/semantics.md: k1 and k2
+    /// The alternating-reinforcement example from docs/semantics.md: k1 and k2
     /// build divergent chains converging at C; k3 co-signs a1, b2, and c-from-b1.
-    /// Every position sees all three signers (the old per-position semantics accepted
-    /// this), but the cut {k1@b1, k2@a2} has size 2: only 2 disjoint paths exist.
+    /// Under Threshold(3), removing {k1, k2} leaves k3 with no linked chain.
+    /// Under Threshold(2), removing any single key leaves a complete chain.
     #[test]
     fn alternating_reinforcement_rejected_at_three() {
         let mut facts = Facts::new();
@@ -861,20 +934,18 @@ mod tests {
         let result = v.verify(C, make_subset(&[(OUT, HC)]));
         assert!(
             !result.verified,
-            "only 2 signer-disjoint grounded paths exist; 3-of-3 must fail"
+            "removing {{k1, k2}} leaves k3 with no linked chain; 3-of-3 must fail"
         );
 
-        // The same evidence carries width 2: 2-of-3 verifies.
         let tm2 = threshold(2, &[K1, K2, K3]);
         let mut v = Verifier::new(&facts, &tm2);
         let result = v.verify(C, make_subset(&[(OUT, HC)]));
-        assert!(result.verified, "two disjoint paths exist; 2-of-3 verifies");
+        assert!(result.verified, "removing any single key leaves a complete chain");
     }
 
-    /// Hall-condition failure: three divergent routes at A, demanded by three B-rdrvs.
-    /// Routes a1 and a2 are both signed only by k1; a3 by k2 and k3. Per-route counts
-    /// and the per-position distinct-signer count (3) both look sufficient, but a1 and
-    /// a2 jointly need two distinct signers and only k1 covers them.
+    /// Three divergent routes at A, demanded by three B-rdrvs: a1 and a2 are signed
+    /// only by k1; a3 by k2 and k3. Under Threshold(3), removing {k1, k3} leaves k2
+    /// with B(HA2)->HB and A->HA3, which do not link.
     #[test]
     fn hall_condition_failure_detected() {
         let mut facts = Facts::new();
@@ -898,12 +969,11 @@ mod tests {
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
         assert!(!result.verified);
-        assert!(unservable_at(&result, A));
+        assert!(missing_at(&result, A));
     }
 
     /// "No double counting at a position": k1 signs both divergent A claims, k2 signs
-    /// only at B. Any width-2 family needs two distinct signers at A; only k1 signs
-    /// there. Threshold(2) fails.
+    /// only at B. Removing k1 leaves k2 with nothing at A. Threshold(2) fails.
     #[test]
     fn no_double_counting_at_a_position() {
         let mut facts = Facts::new();
@@ -922,11 +992,10 @@ mod tests {
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
         assert!(!result.verified);
-        assert!(unservable_at(&result, A));
+        assert!(missing_at(&result, A));
     }
 
-    /// Threshold(1) — any single signer suffices, and the single grounded path may
-    /// change signers between positions.
+    /// Threshold(1) — any linked combination of trusted signers suffices.
     #[test]
     fn threshold_one_or_model() {
         let mut facts = Facts::new();
@@ -966,20 +1035,19 @@ mod tests {
         assert!(result.verified);
     }
 
-    /// A family may switch OR-branches between positions: the cache backing the
-    /// second family slot is cache_a at one position and cache_b at the next.
+    /// Nested OR may switch branch across positions: k2 corroborates k1 at A, k3
+    /// corroborates k1 at B. Removing {k1} leaves k2 linked to k3 at HA; removing
+    /// {k2, k3} leaves k1's full chain.
     #[test]
     fn nested_or_switches_branch_across_positions() {
         let mut facts = Facts::new();
         facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
-        // A signed by self (K1) and cache_b (K3).
         facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
         facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA)]));
-        facts.add_claim(R_A_1, K3, make_output_map(&[(OUT, HA)]));
-        // B signed by self (K1) and cache_a (K2).
+        facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA)]));
         facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
         facts.add_claim(R_B_1, K1, make_output_map(&[(OUT, HB)]));
-        facts.add_claim(R_B_1, K2, make_output_map(&[(OUT, HB)]));
+        facts.add_claim(R_B_1, K3, make_output_map(&[(OUT, HB)]));
 
         let tm = TrustModel::Threshold(
             2,
@@ -993,13 +1061,12 @@ mod tests {
         assert!(result.verified);
     }
 
-    /// Mixed-arity OR funneling is rejected: with threshold(1, [k1, threshold(2,
-    /// [k2, k3])]), a graph where B is covered only by {k2, k3} (width 2) and A only
-    /// by k1 (width 1) does not verify — the two-signer corroboration at B would
-    /// funnel through k1's single signature at A. Family width is uniform along a
-    /// dependency path.
+    /// Mixed-arity OR composes naturally: k1 alone is trusted by the model, and
+    /// {k2, k3} together are trusted. With k1 at A and {k2, k3} at B, removing
+    /// untrusted {k2} leaves k1 linked to k3 at HA, and removing {k3} leaves k1
+    /// linked to k2 at HA.
     #[test]
-    fn mixed_arity_or_funneling_rejected() {
+    fn mixed_arity_or_composes_across_positions() {
         let mut facts = Facts::new();
         facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
         facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
@@ -1017,24 +1084,20 @@ mod tests {
         );
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.verified);
     }
 
-    /// Family width is chosen per dependency path: the path through A verifies at
-    /// width 1 (via k1), the path through B at width 2 (via {k2, k3}). Different
-    /// paths may use different widths and OR-branches.
+    /// Different dependency branches may be covered by different OR branches:
+    /// A by k1, B by {k2, k3}, C by everyone.
     #[test]
-    fn family_width_chosen_per_dependency_path() {
+    fn mixed_arity_or_across_dependency_branches() {
         let mut facts = Facts::new();
         facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
-        // A covered only by k1.
         facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
         facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA)]));
-        // B covered only by k2+k3.
         facts.add_rdrv(R_B_1, B, [((F1, OUT), HF)].into());
         facts.add_claim(R_B_1, K2, make_output_map(&[(OUT, HB)]));
         facts.add_claim(R_B_1, K3, make_output_map(&[(OUT, HB)]));
-        // C depends on both; everyone signs it.
         facts.add_rdrv(R_C_1, C, [((A, OUT), HA), ((B, OUT), HB)].into());
         facts.add_claim(R_C_1, K1, make_output_map(&[(OUT, HC)]));
         facts.add_claim(R_C_1, K2, make_output_map(&[(OUT, HC)]));
@@ -1059,7 +1122,6 @@ mod tests {
         let mut facts = Facts::new();
         facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
         facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
-        // k1 and k2 disagree on $dev but agree on $out
         facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA), (DEV, HDEV1)]));
         facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA), (DEV, HDEV2)]));
 
@@ -1082,7 +1144,6 @@ mod tests {
         facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA), (DEV, HDEV1)]));
         facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA), (DEV, HDEV2)]));
 
-        // Downstream resolves both outputs of A, picking k1's view of $dev.
         facts.add_rdrv(R_B_1, B, [((A, OUT), HA), ((A, DEV), HDEV1)].into());
         facts.add_claim(R_B_1, K1, make_output_map(&[(OUT, HB)]));
         facts.add_claim(R_B_1, K2, make_output_map(&[(OUT, HB)]));
@@ -1090,10 +1151,8 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        // Only k1's A-signing matches the (out=HA, dev=HDEV1) requirement; a width-2
-        // family cannot find two distinct signers at A.
         assert!(!result.verified);
-        assert!(unservable_at(&result, A));
+        assert!(missing_at(&result, A));
     }
 
     /// DAG with sharing: FOD feeds into both A and a sibling B that converge at C.
@@ -1117,20 +1176,35 @@ mod tests {
         assert!(result.verified);
     }
 
+    /// Non-FOD leaf derivation (no derivation inputs): must still be signed by
+    /// enough trusted keys.
+    #[test]
+    fn non_fod_leaf_requires_trusted_signers() {
+        let mut facts = Facts::new();
+        facts.add_rdrv(R_A_1, A, HashMap::new());
+        facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA)]));
+
+        let tm = threshold(2, &[K1, K2]);
+        let mut v = Verifier::new(&facts, &tm);
+        assert!(!v.verify(A, make_subset(&[(OUT, HA)])).verified);
+
+        facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA)]));
+        let mut v = Verifier::new(&facts, &tm);
+        assert!(v.verify(A, make_subset(&[(OUT, HA)])).verified);
+    }
+
     /// Legacy key at the top level: trust the cache fully, no upstream linking required.
     #[test]
     fn legacy_key_skips_upstream() {
         let mut facts = Facts::new();
-        // No FOD. No A-side signing. Just a cache claim at B.
-        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into()); // A's resolution is "claimed" but A is unsigned
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
         facts.add_claim(R_B_1, K_CACHE, make_output_map(&[(OUT, HB)]));
 
-        // Trust the legacy cache key OR a stricter normal model.
         let tm = TrustModel::Threshold(
             1,
             vec![
                 TrustModel::KeyLegacy(K_CACHE),
-                TrustModel::Key(K1), // not satisfied here
+                TrustModel::Key(K1),
             ],
         );
         let mut v = Verifier::new(&facts, &tm);
@@ -1139,13 +1213,35 @@ mod tests {
             result.verified,
             "legacy cache key bypasses upstream verification"
         );
-        // Evidence is only at B; A was not visited because the legacy path ends here.
         assert!(!result.evidence.contains_key(&A));
     }
 
+    /// Legitimate hybrid build: K_CACHE signs upstream A->HA (legacy), and both
+    /// k1 and k2 build B(HA)->HB. Removing k1 leaves {K_CACHE, k2}; removing k2
+    /// leaves {K_CACHE, k1}. Both link at HA and terminate at K_CACHE.
+    #[test]
+    fn legacy_cache_upstream_with_threshold_downstream() {
+        let mut facts = Facts::new();
+        facts.add_rdrv(R_A_1, A, HashMap::new());
+        facts.add_claim(R_A_1, K_CACHE, make_output_map(&[(OUT, HA)]));
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
+        facts.add_claim(R_B_1, K1, make_output_map(&[(OUT, HB)]));
+        facts.add_claim(R_B_1, K2, make_output_map(&[(OUT, HB)]));
+
+        let tm = TrustModel::Threshold(
+            1,
+            vec![
+                TrustModel::KeyLegacy(K_CACHE),
+                threshold(2, &[K1, K2]),
+            ],
+        );
+        let mut v = Verifier::new(&facts, &tm);
+        assert!(v.verify(B, make_subset(&[(OUT, HB)])).verified);
+    }
+
     /// A migrating signer's key is both a legacy leaf and a `Key` leaf. Its
-    /// claim still terminates via the legacy leaf, and it never counts twice
-    /// toward the stricter sub-model.
+    /// claim still terminates via the legacy leaf, and once the legacy leaf is
+    /// removed it cannot meet threshold 2 alone.
     #[test]
     fn key_both_legacy_and_regular() {
         let tm = TrustModel::Threshold(
@@ -1163,17 +1259,16 @@ mod tests {
         let mut v = Verifier::new(&facts, &tm);
         assert!(v.verify(B, make_subset(&[(OUT, HB)])).verified);
 
-        // Without the legacy leaf, K_CACHE alone can't meet threshold 2.
         let strict = TrustModel::Threshold(1, vec![threshold(2, &[K_CACHE, K1])]);
         let mut v = Verifier::new(&facts, &strict);
         assert!(!v.verify(B, make_subset(&[(OUT, HB)])).verified);
     }
 
-    /// One signature by a key in both a legacy and a regular leaf serves at
-    /// most one path per position. Here K_CACHE alone signs A, so it cannot
-    /// carry the width-2 family that K1 and K2 start at B.
+    /// Migrating signer at A (trusted via top-level KeyLegacy) with {k1, k2} at B:
+    /// removing untrusted k1 leaves {K_CACHE, k2}, and removing k2 leaves
+    /// {K_CACHE, k1}. Both ground B -> A.
     #[test]
-    fn key_both_legacy_and_regular_no_double_use() {
+    fn key_both_legacy_and_regular_upstream() {
         let mut facts = Facts::new();
         facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
         facts.add_rdrv(R_A_1, A, [((F1, OUT), HF)].into());
@@ -1190,20 +1285,16 @@ mod tests {
             ],
         );
         let mut v = Verifier::new(&facts, &tm);
-        let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
-        assert!(unservable_at(&result, A));
+        assert!(v.verify(B, make_subset(&[(OUT, HB)])).verified);
     }
 
     /// `KeyLegacy` is rejected if it appears outside a top-level Threshold(1, ...).
     #[test]
     fn legacy_rejected_inside_nested_model() {
-        // Threshold of 2 with a legacy child — not allowed.
         let tm =
             TrustModel::Threshold(2, vec![TrustModel::KeyLegacy(K_CACHE), TrustModel::Key(K1)]);
         assert!(tm.validate().is_err());
 
-        // Legacy nested inside an inner threshold — also not allowed.
         let tm = TrustModel::Threshold(
             1,
             vec![TrustModel::Threshold(
@@ -1214,14 +1305,12 @@ mod tests {
         assert!(tm.validate().is_err());
     }
 
-    /// A key may appear in at most one leaf of each kind. Duplicates would let
-    /// a single signature light several leaves at once (self-corroboration).
+    /// A key may appear in at most one leaf of each kind.
     #[test]
     fn duplicate_key_in_model_rejected() {
         let tm = TrustModel::Threshold(2, vec![TrustModel::Key(K1), TrustModel::Key(K1)]);
         assert!(tm.validate().is_err());
 
-        // Duplicate across nesting levels is also rejected.
         let tm = TrustModel::Threshold(
             2,
             vec![
@@ -1248,19 +1337,27 @@ mod tests {
         assert!(tm.validate().is_err());
     }
 
-    /// Target with no signed claims fails — no witness family exists at the root.
+    /// Pathological mid-range thresholds that blow past MAX_HONEST_SETS are
+    /// rejected during validation rather than hanging at verify time.
+    #[test]
+    fn combinatorial_honest_set_explosion_rejected() {
+        let keys: Vec<KeyId> = (0..20).map(KeyId).collect();
+        let tm = threshold(10, &keys);
+        assert!(tm.validate().is_err());
+    }
+
+    /// Target with no signed claims fails at the root.
     #[test]
     fn target_without_signed_claims_fails() {
         let mut facts = Facts::new();
         facts.add_fod(F1, make_output_map(&[(OUT, HF)]));
-        // B's rdrv exists but no claim is signed for it.
         facts.add_rdrv(R_B_1, B, [((F1, OUT), HF)].into());
 
         let tm = threshold(1, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
         assert!(!result.verified);
-        assert!(unservable_at(&result, B));
+        assert!(missing_at(&result, B));
     }
 
     /// Target IS a FOD: trivially verified without any signed evidence.

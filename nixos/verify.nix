@@ -43,13 +43,17 @@ let
   # `nixos-rebuild` rather than `laut verify`. Cross builds skip the check,
   # since cfg.package can't run on the build platform.
   canCheck = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
+  configData =
+    {
+      inherit caches;
+      trust_model = toSpec cfg.trustModel;
+    }
+    // lib.optionalAttrs cfg.requireLog { require_log = true; }
+    // lib.optionalAttrs (cfg.trustedRoot != null) { trusted_root = toString cfg.trustedRoot; };
   configFile =
     pkgs.runCommand "laut-verify.json"
       {
-        json = builtins.toJSON {
-          inherit caches;
-          trust_model = toSpec cfg.trustModel;
-        };
+        json = builtins.toJSON configData;
         passAsFile = [ "json" ];
       }
       ''
@@ -90,16 +94,16 @@ in
         {
           threshold = 2;
           of = [
-            { key = "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="; }
+            { key = "builderA:ecdsa-p384:<base64-spki>"; }
             { key = "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M="; }
           ];
         }
       '';
       description = ''
-        Trust model: a `{ key = "name:base64"; }` leaf, a
-        `{ key_legacy = "name:base64"; }` leaf (only as a direct child of a
-        top-level `threshold = 1`), a `{ generated = true; }` leaf (the key
-        `services.laut.sign` generated on this host), or
+        Trust model: a `{ key = "..."; }` leaf (tagged ECDSA P-384, SPKI PEM,
+        or Nix Ed25519), a `{ key_legacy = "..."; }` leaf (only as a direct
+        child of a top-level `threshold = 1`), a `{ generated = true; }` leaf
+        (the key `services.laut.sign` generated on this host), or
         `{ threshold = n; of = [ ... ]; }`. Each key may appear in at most
         one `key` and one `key_legacy` leaf, under the same name.
 
@@ -109,6 +113,25 @@ in
 
         Written together with `caches` to `/etc/laut/verify.json`, which
         `laut verify` reads by default.
+      '';
+    };
+
+    requireLog = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Require every admitted bundle to carry a verified Rekor v2 inclusion
+        proof authenticated against `trustedRoot`.
+      '';
+    };
+
+    trustedRoot = mkOption {
+      type = types.nullOr (types.either types.path types.str);
+      default = null;
+      example = "/etc/sigstore/trusted-root.json";
+      description = ''
+        Path to a local Sigstore TrustedRoot v0.1 JSON file authenticating
+        trusted Rekor v2 transparency logs.
       '';
     };
   };
@@ -121,7 +144,11 @@ in
       }
       {
         assertion = !(hasGenerated cfg.trustModel) || (signEnabled && signCfg.secretKeyFile == null);
-        message = "services.laut.verify.trustModel: a `generated` leaf needs `services.laut.sign` enabled on this host without `secretKeyFile`. For a provided key, use `{ key = \"name:base64-public-key\"; }`.";
+        message = "services.laut.verify.trustModel: a `generated` leaf needs `services.laut.sign` enabled on this host without `secretKeyFile`. For a provided key, use `{ key = \"...\"; }`.";
+      }
+      {
+        assertion = !cfg.requireLog || cfg.trustedRoot != null;
+        message = "services.laut.verify: `requireLog = true` requires `trustedRoot` to be set.";
       }
     ];
 

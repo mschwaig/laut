@@ -17,10 +17,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Sign a derivation and write the JWS to stdout.
+    /// Sign a derivation and write the Sigstore v0.3 bundle to stdout.
     Sign(SignArgs),
-    /// Sign a derivation, record the JWS in the local trace DB, and
-    /// optionally upload it to an HTTP cache.
+    /// Sign a derivation, optionally submit it to Rekor v2, record the bundle
+    /// in the local trace DB, and optionally upload it to an HTTP cache.
     #[command(name = "sign-and-upload")]
     SignAndUpload(SignAndUploadArgs),
     /// Generate a signing key named `local` at PATH (and its public half at
@@ -37,7 +37,8 @@ pub struct SignArgs {
     /// Path to the derivation (.drv) being signed.
     pub drv_path: PathBuf,
 
-    /// Path to the secret key file.
+    /// Path to the secret key file (PKCS#8/SEC1 PEM for ECDSA P-384 or
+    /// Ed25519, or legacy Nix `name:base64` Ed25519 format).
     #[arg(long)]
     pub secret_key_file: PathBuf,
 
@@ -46,11 +47,21 @@ pub struct SignArgs {
     #[arg(long, env = "OUT_PATHS")]
     pub out_paths: String,
 
-    /// Embed the resolved ATerm preimage in the signed JWS debug block.
-    /// Test/dev only — production signers should keep this off so preimages
-    /// never leak into shared caches.
+    /// Embed the resolved ATerm preimage in the signed `laut-debug-preimage`
+    /// byproduct. Test/dev only — production signers should keep this off so
+    /// preimages never leak into shared caches.
     #[arg(long)]
     pub include_preimage: bool,
+
+    /// Submit the signed DSSE metadata to this Rekor v2 transparency log and
+    /// attach the verified inclusion proof and checkpoint to the bundle.
+    #[arg(long, requires = "trusted_root", value_parser = laut_sign::http_cache::parse_http_cache_url)]
+    pub rekor: Option<String>,
+
+    /// Path to a local Sigstore TrustedRoot v0.1 JSON file authenticating the
+    /// Rekor v2 log.
+    #[arg(long, requires = "rekor")]
+    pub trusted_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -58,16 +69,17 @@ pub struct SignAndUploadArgs {
     /// Path to the derivation (.drv) being signed.
     pub drv_path: PathBuf,
 
-    /// Path to the secret key file.
+    /// Path to the secret key file (PKCS#8/SEC1 PEM for ECDSA P-384 or
+    /// Ed25519, or legacy Nix `name:base64` Ed25519 format).
     #[arg(long)]
     pub secret_key_file: PathBuf,
 
-    /// Local trace DB to record the signed trace in. A failure to record
+    /// Local trace DB to record the signed bundle in. A failure to record
     /// only warns.
     #[arg(long, default_value = laut_sign::trace_db::SYSTEM_DB)]
     pub db: PathBuf,
 
-    /// HTTP cache to also upload the signed trace to (e.g. http://cache:9000).
+    /// HTTP cache to also upload the signed bundle to (e.g. http://cache:9000).
     #[arg(long = "to", value_parser = laut_sign::http_cache::parse_http_cache_url)]
     pub to: Option<String>,
 
@@ -75,15 +87,30 @@ pub struct SignAndUploadArgs {
     #[arg(long, env = "OUT_PATHS")]
     pub out_paths: String,
 
-    /// Embed the resolved ATerm preimage in the signed JWS debug block.
+    /// Embed the resolved ATerm preimage in the signed `laut-debug-preimage`
+    /// byproduct.
     #[arg(long)]
     pub include_preimage: bool,
+
+    /// Submit the signed DSSE metadata to this Rekor v2 transparency log and
+    /// attach the verified inclusion proof and checkpoint before publishing.
+    #[arg(long, requires = "trusted_root", value_parser = laut_sign::http_cache::parse_http_cache_url)]
+    pub rekor: Option<String>,
+
+    /// Path to a local Sigstore TrustedRoot v0.1 JSON file authenticating the
+    /// Rekor v2 log.
+    #[arg(long, requires = "rekor")]
+    pub trusted_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 pub struct GenerateKeyArgs {
     /// Where to write the secret key.
     pub path: PathBuf,
+
+    /// Key algorithm to generate (`ecdsa-p384` or `ed25519`).
+    #[arg(long, default_value = "ecdsa-p384")]
+    pub algorithm: laut_sign::keyfiles::KeyAlgorithm,
 }
 
 #[cfg(feature = "verify")]
@@ -101,7 +128,7 @@ pub struct VerifyArgs {
 
     /// This host's trace DB (what `laut sign-and-upload` writes), read in
     /// addition to the caches. Skipped if missing, and with a warning if
-    /// unreadable. Signatures fetched from caches are kept in
+    /// unreadable. Verified bundles fetched from caches are kept in
     /// `$XDG_CACHE_HOME/laut/traces.sqlite` when it is writable.
     #[arg(long, default_value = laut_sign::trace_db::SYSTEM_DB)]
     pub db: PathBuf,
@@ -111,16 +138,26 @@ pub struct VerifyArgs {
     #[arg(long = "cache", value_parser = laut_sign::cache::parse_cache_url)]
     pub cache: Vec<laut_sign::cache::CacheTransport>,
 
-    /// JSON config with `caches` and `trust_model`, e.g.:
-    ///   {"caches": ["https://cache"], "trust_model": {"threshold": 2, "of": [{"key": "name:base64"}, ...]}}
+    /// JSON config with `caches`, `trust_model`, and optional log policy
+    /// (`require_log`, `trusted_root`).
     /// The NixOS module writes it from `services.laut.verify`.
     #[arg(long, env = "LAUT_CONFIG", default_value = laut_verify::config::DEFAULT_PATH)]
     pub config: PathBuf,
 
+    /// Require every admitted bundle to carry a valid Rekor v2 inclusion proof
+    /// verified offline against `--trusted-root` (or `trusted_root` in config).
+    #[arg(long)]
+    pub require_log: bool,
+
+    /// Path to a local Sigstore TrustedRoot v0.1 JSON file authenticating
+    /// trusted Rekor v2 logs. Overrides `trusted_root` in the config file.
+    #[arg(long)]
+    pub trusted_root: Option<PathBuf>,
+
     /// Cache URL to scan for signer-side debug preimages. When a
     /// resolved-input-hash lookup misses, runs difft against any preimage
     /// with a matching drv-name. Requires the cache to expose a
-    /// `GET /traces/` listing endpoint; production caches will refuse.
+    /// `GET /traces/nix-ca-rdrv/` listing endpoint; production caches refuse.
     #[arg(long)]
     pub debug_preimage_corpus: Option<String>,
 

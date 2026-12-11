@@ -208,8 +208,15 @@ impl<B: Backend> Orchestrator<B> {
             .collect();
 
         let trusted = &self.trusted_keys;
-        let accept =
-            |s: &str| signature_verify::verify_resolved_trace_signature(input_hash, s, trusted);
+        let log_requirement = self.log_requirement.as_ref();
+        let accept = |s: &str| {
+            signature_verify::verify_resolved_trace_signature(
+                input_hash,
+                s,
+                trusted,
+                log_requirement,
+            )
+        };
         let mut valid: Vec<_> = local.iter().filter_map(|s| accept(s)).collect();
         let mut kept = Vec::new();
         for signature in &remote {

@@ -15,4 +15,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 data-encoding = { workspace = true }
+ed25519-dalek = { workspace = true }
+p384 = { workspace = true }
 tempfile = { workspace = true }
