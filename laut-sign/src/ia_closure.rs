@@ -189,7 +189,7 @@ impl Walker {
             castore_entry_base64,
             nar_hash,
             nar_size,
-        } = rewrite_to_ca_pass2(Path::new(out_path), &rewrites)?;
+        } = rewrite_to_ca_pass2(Path::new(out_path), &rewrites, &self_ia_hash)?;
         Ok(RootResult {
             synthetic_ca_path,
             castore_entry_base64,
@@ -348,7 +348,7 @@ mod tests {
                 (self_hash.clone(), expected.to_string()),
                 ("0".repeat(32), leaf_hash.clone()),
             ]);
-            let result = rewrite_to_ca_pass2(file.path(), &rewrites).unwrap();
+            let result = rewrite_to_ca_pass2(file.path(), &rewrites, &self_hash).unwrap();
             assert_eq!(result.nar_size, size);
             assert_eq!(
                 data_encoding::HEXLOWER.encode(result.nar_hash.digest_as_bytes()),

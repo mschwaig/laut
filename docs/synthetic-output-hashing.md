@@ -10,7 +10,7 @@ and the castore entry for the same rewritten tree. It says nothing about what
 another build would produce. In particular a compiler may have embedded part
 of a temporary path in an instruction. Those bytes are ordinary data.
 
-The [resolved derivation digest](slsa-provenance-v1.md) is a separate consumer
+The [resolved derivation digest](synthetic-input-hashing.md) is a separate consumer
 of these identities. This argument does not establish ATerm normalization,
 the completeness of a particular derivation reader, or signature authenticity.
 
@@ -50,17 +50,19 @@ The output's own location in its parent directory is not a child basename.
 For `p`, let `D(p)` be the **set** of matched paths other than `p`. Multiplicity
 and occurrence order are irrelevant to the set, but every occurrence still
 matters to the bytes. A dependency found only in a child name contributes to
-`D(p)`. The proposed rule preserves the name itself: renaming can introduce
-collisions and change directory ordering. This choice requires review; see
-the [filename experiment](ia-rewrite.md#filename-only-counterexample-currently-fails).
+`D(p)`. Preserve external hashes in names. For self references, the modulo
+hash commits to positions throughout the NAR, including child names. These
+positions must therefore also receive the final self hash. See the
+[conversion matrix](ia-rewrite.md#conversion-matrix).
 
-Use **only file bytes and symlink targets** as substitution sites. Compute
+Use **only file bytes and symlink targets** for external substitution. Compute
 matches on the original fields, then replace all non-self matches `h(q)` by
 `h(P(q))`, where `P` is the path assigned below. Do not rescan replacements.
-Call the resulting tree `U`. Record the locations of self matches in the
-original substitutable fields. A self hash embedded in a child name raises
-a separate question about modulo hashing versus renaming. Such trees are
-outside this draft; do not extrapolate the external-name rule to them.
+Call the resulting tree `U`. Record the locations of self matches in all
+three kinds of original fields, including child names. Require that final
+self substitution preserves strict byte ordering among siblings. A collision
+or order reversal has no valid result: sorting again would move the positions
+to which the modulo hash committed.
 
 ## Canonical bytes
 
@@ -121,7 +123,8 @@ leaves, and one plus the maximum dependency height otherwise. Boundaries are
 fixed; leaves need no other assigned paths. Inductively every external
 replacement and every member of `R` is fixed at smaller height. All replacements
 preserve length, so framing and offsets stay fixed. Masking removes the need to
-know the final self hash before computing it. Thus both passes have unique
+know the final self hash before computing it. The ordering check is then a
+deterministic predicate on the assigned hash. Thus successful passes have unique
 results at this height, independent of traversal order or memoization. This is
 determinism, not injectivity or collision resistance.
 
@@ -140,6 +143,18 @@ self match (including across a replacement boundary). A scanner over the whole
 NAR must account for names and framing. Neither the pinned snix code nor Nix's
 converter is assumed correct by definition. Matching test results are finite
 evidence for the obligations, not a proof of either program.
+
+**Streaming invariant for equal-width substitutions.** After each fill with
+`n` bytes, let `e` be the exclusive end of the last accepted match (zero if
+none). Emit through `max(e, n - 31, 0)` for 32-byte needles, or all bytes at
+EOF. No future match can start before `e` under left-to-right non-overlapping
+semantics. Every start before `n - 31` already has 32 available bytes. The
+retained suffix therefore contains every still-possible start and no rewritten
+bytes. Induction on fills gives the same substitutions as a single scan,
+provided the matcher itself implements those semantics. Partial consumers
+must drain the emitted prefix before the suffix is scanned again. Holding
+back exactly 31 bytes *after rewriting* violates the invariant: the final 31
+replacement bytes plus the next input byte can form a new needle.
 
 ## Independently framed regular-file vectors
 
@@ -166,3 +181,25 @@ The [Rust regression](../laut-sign/src/ia_closure.rs) checks the path and
 final NAR vectors with `cargo test -p laut-sign independent_regular_file_vectors`.
 It uses temporary files and a precomputed leaf memo entry; the [closure
 experiment](ia-rewrite.md) exercises the complete walker on real store paths.
+
+### Directory vector: one empty file named after its output
+
+For the `self-filename` case the only child is a non-executable empty file
+named `<32-byte IA hash>-self-filename`. Frame the following sequence with
+`F` above; `child` is the raw basename, not a whole path:
+
+```text
+"nix-archive-1" "(" "type" "directory" "entry" "(" "name" child "node"
+"(" "type" "regular" "contents" "" ")" ")" ")"
+```
+
+The first seven frames occupy 128 bytes. The child's length field is 8
+bytes, so mask bytes `[136,168)` of the 320-byte NAR and append `|136`.
+The digest is `ec9801715913259cf15ef8e12ca9ea3ec0bc8a4ed2fc1c7f64f79e18578ddd37`.
+With type `source:self` and name `self-filename` the hash part is
+`q29wr3a1207pn83ch3ri260wxb7qcf33`. Put these digits into the masked span
+and hash the NAR **without** the suffix. The answer is
+`dac7b9d6ba5f4120bbaf3a6e984f00449593fbe3cf902fd90ed52fbc06455a39`.
+`hello-rewrite.py --conversion` checks these independent constants as well
+as Nix's materialized result. The old second pass instead hashed the old
+child name despite computing the correct store path in the first pass.

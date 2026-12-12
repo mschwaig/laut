@@ -11,8 +11,8 @@ version = "0.4.0"
 edition = "2024"
 
 [workspace.dependencies]
-nix-compat = { git = "https://github.com/mschwaig/snix", branch = "fanfic", package = "nix-compat" }
-laut-compat = { git = "https://github.com/mschwaig/snix", branch = "fanfic", package = "laut-compat" }
+nix-compat = { git = "https://github.com/mschwaig/snix", rev = "ff15027680d49d827c336bf5a4036741bb51393f", package = "nix-compat" }
+laut-compat = { git = "https://github.com/mschwaig/snix", rev = "ff15027680d49d827c336bf5a4036741bb51393f", package = "laut-compat" }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 ed25519-dalek = { version = "2", features = ["digest", "pkcs8", "pem"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }

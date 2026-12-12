@@ -69,7 +69,58 @@ produce different bytes. Also, Nix's whole-closure conversion can readdress
 source and fixed-output paths that laut deliberately preserves. Do not treat
 it as an unconditional oracle for graphs with such runtime boundaries.
 
-## Filename-only counterexample (currently fails)
+## Conversion matrix
+
+```sh
+nix shell nixpkgs#python3 -c python3 vm-tests/hello-rewrite.py --conversion
+```
+
+These seven tiny IA builds compare the model with `nix store
+make-content-addressed` at `40ab933` with the self-position patch. The two
+bare cases check **predicted differences**, not equality. They verify the
+converter's actual bytes and registered references, and compare laut's NAR
+hash with `nix hash path` on a separately constructed file or symlink.
+
+| Occurrence | Nix conversion | Synthetic model |
+|---|---|---|
+| External hash only in child basename | Keep name, commit to converted dependency | Same |
+| Self hash in file name | Replace hash | Same |
+| Self hash in directory name and nested file data | Replace both | Same |
+| Absolute dependency path in file | Replace path | Same |
+| Absolute dependency path in link target | Replace path | Same |
+| Bare dependency hash in file | Keep bytes, change reference | Replace hash, change reference |
+| Bare dependency hash in link target | Keep bytes, change reference | Replace hash, change reference |
+
+This follows from three different operations in the pinned Nix sources:
+
+1. [Registration](https://github.com/mschwaig/nix/blob/40ab933003b7f0bc9fd9270fd95aca2d2dc34c24/src/libstore/path-references.cc#L48)
+   scans candidate hashes in the NAR. Its directory entries include names.
+2. [Conversion](https://github.com/mschwaig/nix/blob/40ab933003b7f0bc9fd9270fd95aca2d2dc34c24/src/libstore/make-content-addressed.cc#L23)
+   reads registered references and rewrites **absolute paths** for external
+   dependencies. It remaps the reference set even if no path matched. An
+   absolute path cannot occur inside one child name because `/` is forbidden.
+3. Conversion masks and replaces the **bare self hash** throughout the NAR.
+   [Native CA builds](https://github.com/mschwaig/nix/blob/40ab933003b7f0bc9fd9270fd95aca2d2dc34c24/src/libstore/unix/build/derivation-builder.cc#L1358)
+   also hash modulo self positions and apply the final self rewrite to a dump.
+
+The converter therefore cannot be a universal oracle for our hash-based
+external substitution. The bare cases are informative even though the
+dependency remains in both reference sets. Changing laut to full-path matching
+would change the draft contract; these cases alone do not justify that.
+
+For the bare fixtures the original hash is `n19bdr730l2p2dj0m31i3c6h5585q1gv`.
+Both fingerprints include exactly the same reference,
+`/nix/store/jvsvzcn0hn8c41k39p3qgwas6wbmmjfz-filename-leaf`. Framing the
+original versus converted 32 ASCII bytes as the complete file contents or
+symlink target using the [NAR rules](synthetic-output-hashing.md#canonical-bytes)
+gives the following independently calculated hash parts, matching each tool:
+
+| Output name | Original bytes (Nix conversion) | Converted bytes (laut) |
+|---|---|---|
+| `bare-file` | `f373yk15pamyw6a2cy51j6ja4lw0na0m` | `zcqvm9n7gdsj41wgjxdmv9xqip7047dy` |
+| `bare-link` | `4bj0xkgbnd1xcm1slpnicnsv97s906ms` | `67fw9xqz49pnvrrii5w4gh2x3kc9xd57` |
+
+## Filename-only regression
 
 ```sh
 nix shell nixpkgs#python3 -c python3 vm-tests/hello-rewrite.py --filename
@@ -80,29 +131,28 @@ file. Nix registers the dependency and its conversion records the rewritten
 leaf as a reference, even though the filename itself stays unchanged.
 `diffoscope` found only host filesystem metadata differences. Both NARs have
 320 bytes and SHA-256 `c59f6497f0976be783669085a4a58c00238518b10f8ef7f94f578844377b8c27`.
-Laut's scan of blobs and symlink targets misses the directory entry name.
+The old snix scan of blobs and symlink targets missed the directory entry name.
 The resulting store hash is `cw5vh4jygay60kcg0hfkrm4cq0n9vn2g` instead of
 `jry2l1qrjck9idf4m9ii98271z3rv7jf`. The control feeds the same bytes to
 `ca_identity_probe` with and without the one rewritten reference; the former
 reproduces Nix and the latter reproduces laut. Keep this check strict.
 
-### Isolated snix experiment
+### snix corrections on the PR #38 experiment branch
 
-The [candidate patch](../nix/experiment-snix-child-names.patch) against
-`mschwaig/snix` at `95cd1ba7515d409edaf0dfb249f6cdf327f4c209` scans raw
-child basenames at positive traversal depth. It does not rename entries or
-include the external name of the output root. It is not applied by the flake.
-In a disposable checkout with `nix-compat` and `laut-compat` pointing at the
-patched local crates, the filename check passed. The five hello and eight
-seeded identities were byte-for-byte unchanged in the JSON reports. A focused
-control exercised non-UTF-8 names for files, symlinks and directories, and
-excluded the root. This does not settle self hashes in child names.
+The [pinned correction](https://github.com/mschwaig/snix/commit/ff15027680d49d827c336bf5a4036741bb51393f)
+scans child basenames as raw bytes, excluding the external root name. Pass 1
+already masked self in the entire NAR. Pass 2 now substitutes self in child
+names when constructing the final tree. Renames that would reorder siblings
+or duplicate a name are rejected. Tests include non-UTF-8 names and nested
+directories. The [streaming fix](https://github.com/mschwaig/snix/commit/9146e01f7)
+also prevents a replacement's suffix from forming a second match with the
+next input chunk. All 99 medium records replayed unchanged; the five hello
+and eight seeded identities remained byte-for-byte identical in the reports.
 
-To repeat, apply the patch with `git apply` in a checkout of that revision.
-In a disposable laut checkout, replace the two workspace Git dependencies
-with paths to `snix/nix-compat` and `snix/laut-compat` inside that checkout.
-Build both examples without `--locked` there. From the original laut tree run
-the two Python commands above with `--probe /path/to/disposable-laut/target/debug/examples/ia_replay`.
+This research branch has not assigned a new build-type version. The corrections
+can affect claims beyond those samples. Before deployment, review admission of
+older claims per the versioning policy above, including dependencies for which
+a verifier does not have the bytes to recompute an identity.
 
 ## Medium checkpoint replay
 

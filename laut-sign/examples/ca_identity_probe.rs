@@ -36,8 +36,8 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<Value, Box<dyn Erro
         &self_hash,
         &references,
     )?;
-    let rewrites = HashMap::from([(self_hash, nixbase32::encode(ca.digest()))]);
-    let rewritten = rewrite_to_ca_pass2(path, &rewrites)?;
+    let rewrites = HashMap::from([(self_hash.clone(), nixbase32::encode(ca.digest()))]);
+    let rewritten = rewrite_to_ca_pass2(path, &rewrites, &self_hash)?;
     let native_castore_entry = create_castore_entry(path)?;
 
     Ok(json!({
