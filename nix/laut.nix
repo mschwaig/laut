@@ -10,10 +10,10 @@
   with-tests ? false,
 }:
 let
-  snix-hash = "sha256-YXP9NEuBk8TZXLXp1nn208NyV5iqqBUYjblQG6Eyh1U=";
+  snix-hash = "sha256-cKJIqSId8jGhkDqvNo1SHRUrnVXDYQhTSZhmK0ieQPk=";
   snix = fetchgit {
     url = "https://github.com/mschwaig/snix";
-    rev = "ff15027680d49d827c336bf5a4036741bb51393f";
+    rev = "0c2bbdcd6da0c2756b326f3890d85655fba9212a";
     hash = snix-hash;
   };
 

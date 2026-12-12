@@ -75,8 +75,8 @@ it as an unconditional oracle for graphs with such runtime boundaries.
 nix shell nixpkgs#python3 -c python3 vm-tests/hello-rewrite.py --conversion
 ```
 
-These seven tiny IA builds compare the model with `nix store
-make-content-addressed` at `40ab933` with the self-position patch. The two
+These eight tiny IA builds compare the model with `nix store
+make-content-addressed` at `40ab933` with the self-position patch. The three
 bare cases check **predicted differences**, not equality. They verify the
 converter's actual bytes and registered references, and compare laut's NAR
 hash with `nix hash path` on a separately constructed file or symlink.
@@ -90,6 +90,7 @@ hash with `nix hash path` on a separately constructed file or symlink.
 | Absolute dependency path in link target | Replace path | Same |
 | Bare dependency hash in file | Keep bytes, change reference | Replace hash, change reference |
 | Bare dependency hash in link target | Keep bytes, change reference | Replace hash, change reference |
+| Bare dependency hash followed by 31 bytes of self | Keep bytes, change reference | Substitute once, no self edge |
 
 This follows from three different operations in the pinned Nix sources:
 
@@ -119,6 +120,41 @@ gives the following independently calculated hash parts, matching each tool:
 |---|---|---|
 | `bare-file` | `f373yk15pamyw6a2cy51j6ja4lw0na0m` | `zcqvm9n7gdsj41wgjxdmv9xqip7047dy` |
 | `bare-link` | `4bj0xkgbnd1xcm1slpnicnsv97s906ms` | `67fw9xqz49pnvrrii5w4gh2x3kc9xd57` |
+
+### A self match created by substitution
+
+The `crossing` case evaluates seed variants until the IA output hash starts
+with `z`, the last digit of the converted leaf hash. It builds only the first
+match. The entire non-executable regular file consists of the leaf's bare IA
+hash followed by **all but the first digit** of the output's own IA hash:
+
+```text
+original:    n19bdr730l2p2dj0m31i3c6h5585q1gv25wxa5r1qn5rzzmqjjd9rd6n7vdh5ha
+substituted: jvsvzcn0hn8c41k39p3qgwas6wbmmjfz25wxa5r1qn5rzzmqjjd9rd6n7vdh5ha
+                                            ^ first digit of a newly formed self match
+```
+
+The IA root hash `z25wxa5r1qn5rzzmqjjd9rd6n7vdh5ha` is absent from the
+original file. A match appears at payload offset 31 **only after** substitution.
+This requires agreement of a single character, not a store hash collision.
+
+The 63 bytes start at NAR offset 96. Independent regular-file framing gives
+176 bytes including padding. All three computations below use the converted
+leaf in the reference set and the same output name `crossing`.
+
+| Calculation | Path hash | Final NAR SHA-256 prefix |
+|---|---|---|
+| Nix conversion, preserves bare hash | `33g8glcsx55jd1cgg1x2pvgf5jj69mgq` | `939b2db69d2a` |
+| Old laut, rescan after substitution | `nkj70k4847477jvppq1qh5zk6l16hd29` | `d25d739c28e4` |
+| Original-site model and corrected laut | `7k7xwxfh7jb010wxkil9lp78drmr257d` | `d25d739c28e4` |
+
+The middle path is reproduced by masking `[127,159)`, appending `|127`,
+and adding `:self` to the type. Its second pass never made that substitution:
+it matched the original bytes. Comparing final NARs alone would miss the bug.
+The regression checks both expected path hashes and hashes a separately
+constructed model file. `only_original_self_matches_are_masked` also checks
+directly introduced and boundary-spanning matches with and without genuine
+self occurrences, using fixed answers independent of Nix.
 
 ## Filename-only regression
 

@@ -358,6 +358,63 @@ mod tests {
     }
 
     #[test]
+    fn only_original_self_matches_are_masked() {
+        // Deliberately inject dependency assignments: these are substitution
+        // vectors, not claims that a build produced a 160-bit collision.
+        let own = "a".repeat(32);
+        let dep = "b".repeat(32);
+        let crossing = format!("c{}", "a".repeat(31));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // Literal, non-executable NARs; the first payload byte is at 96.
+        // Expected suffixes are empty, |128, empty and |130 respectively.
+        for (replacement, tail, expected_path, expected_nar) in [
+            (
+                &own,
+                String::new(),
+                "rshm5di9q90wmrq5rm4x30pym3cs7917",
+                "916c93807c9607e561fa2db4c76c99e80b09588175334cde3803959c756184fb",
+            ),
+            (
+                &own,
+                own.clone(),
+                "1sbcjxfryrprq1aasdd7f47lkmzzphdb",
+                "5d1b1ae91dc018321dccc0527e366577b568f70aeccd6954f161878a66f902de",
+            ),
+            (
+                &crossing,
+                "a".into(),
+                "wr9rcv7mxng21dx7s63fngk93spniz39",
+                "c62bc1ca181064f45251e2cf27a3020214e415175ac1471fe0b909e817cf1d6c",
+            ),
+            (
+                &crossing,
+                format!("a:{own}"),
+                "7mv59chhi0sx8sgp6936rbqnn1in1r9r",
+                "fa570ae32a68556b4ab1271c70e828e9dba527da80e9fc5071732e3bb8b9b4e3",
+            ),
+        ] {
+            std::fs::write(file.path(), format!("{dep}{tail}")).unwrap();
+            let mut rewrites = HashMap::from([(dep.clone(), replacement.clone())]);
+            let path = rewrite_to_ca_pass1(
+                file.path(),
+                "result",
+                &rewrites,
+                &own,
+                &[format!("/nix/store/{replacement}-dep")],
+            )
+            .unwrap();
+            let assigned = nixbase32::encode(path.digest());
+            assert_eq!(assigned, expected_path);
+            rewrites.insert(own.clone(), assigned);
+            let result = rewrite_to_ca_pass2(file.path(), &rewrites, &own).unwrap();
+            assert_eq!(
+                data_encoding::HEXLOWER.encode(result.nar_hash.digest_as_bytes()),
+                expected_nar
+            );
+        }
+    }
+
+    #[test]
     fn references_are_sorted_after_substitution_not_by_original_ia_hash() {
         let dep = "/nix/store/00000000000000000000000000000000-dep";
         let synthetic = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-dep";

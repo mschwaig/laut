@@ -20,6 +20,17 @@ def check_bare(case, dest, output, rewrites, info, result):
     new = Path(rewrites[leaf]).name[:32]
     native = dest / 'nix/store' / Path(rewrites[output]).name
     model = dest / 'expected'
+    if case == 'crossing':
+        own = Path(output).name[:32]
+        old += own[1:]
+        new += own[1:]
+        if own in old or new[31:] != own:
+            raise ValueError('fixture must introduce self only after dependency substitution')
+        # Independently framed NARs in docs/ia-rewrite.md. Checking only the
+        # NAR digest misses the bug: pass 2 already produced these bytes.
+        if (rewrites[output] != '/nix/store/33g8glcsx55jd1cgg1x2pvgf5jj69mgq-crossing' or
+                result['path'] != '/nix/store/7k7xwxfh7jb010wxkil9lp78drmr257d-crossing'):
+            raise ValueError(f'unexpected crossing paths: {rewrites[output]}, {result["path"]}')
     if case == 'bare-link':
         observed = os.readlink(native)
         model.symlink_to(new)
@@ -41,7 +52,7 @@ def compare(nix, probe, drv, output, dest, case):
         raise ValueError('incomplete native rewrite')
     info = json.loads(run(nix, '--store', dest, 'path-info', '-r', '--json',
                           '--json-format', '1', rewrites[output]))
-    bare = case.startswith('bare-')
+    bare = case.startswith('bare-') or case == 'crossing'
     args = [] if bare else [dest / 'nix/store']
     outputs = json.loads(run(probe, drv, *args, input='\n'.join(closure)))
     if set(info) != set(rewrites.values()) or set(outputs) != set(closure):
@@ -108,7 +119,8 @@ if __name__ == '__main__':
         if args.filename:
             cases = ['filename']
         if args.conversion:
-            cases = ['filename', 'self-filename', 'self-directory', 'full-file', 'full-link', 'bare-file', 'bare-link']
+            cases = ['filename', 'self-filename', 'self-directory', 'full-file', 'full-link',
+                     'bare-file', 'bare-link', 'crossing']
         for case in cases:
             if case == 'hello':
                 expr = prefix + 'pkgs.hello'

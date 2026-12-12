@@ -6,6 +6,11 @@ let
     hash=''${dep:11:32}
     ${script}
   '';
+  # Choose a derivation (not a build) whose first hash character matches
+  # the last character of the converted leaf hash. Only that one is built.
+  crossing = seed: pkgs.runCommand "crossing" { inherit seed; } (external ''
+    printf '%s%s' "$hash" "''${out:12:31}" > "$out"
+  '');
   cases = {
     filename = "mkdir $out; touch $out/$(basename ${leaf})";
     self-filename = "mkdir $out; touch $out/$(basename $out)";
@@ -18,4 +23,7 @@ let
     bare-file = external ''printf '%s' "$hash" > "$out"'';
     bare-link = external ''ln -s "$hash" "$out"'';
   };
-in pkgs.runCommand (if case == "filename" then "filename-root" else case) {} cases.${case}
+in if case == "crossing" then
+  pkgs.lib.findFirst (drv: builtins.substring 11 1 drv.outPath == "z")
+    (throw "no crossing fixture for this nixpkgs pin") (builtins.genList crossing 256)
+else pkgs.runCommand (if case == "filename" then "filename-root" else case) {} cases.${case}

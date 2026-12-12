@@ -58,8 +58,10 @@ positions must therefore also receive the final self hash. See the
 Use **only file bytes and symlink targets** for external substitution. Compute
 matches on the original fields, then replace all non-self matches `h(q)` by
 `h(P(q))`, where `P` is the path assigned below. Do not rescan replacements.
-Call the resulting tree `U`. Record the locations of self matches in all
-three kinds of original fields, including child names. Require that final
+Call the resulting tree `U`. Record self matches from that same selection
+in original file and target fields. In child names, the only substitution
+rule is self, so select its sites on the original name independently of the
+discovery of external references. Require that final
 self substitution preserves strict byte ordering among siblings. A collision
 or order reversal has no valid result: sorting again would move the positions
 to which the modulo hash committed.
@@ -134,15 +136,32 @@ zero bytes is not an instruction to substitute. Compare vectors A–C below.
 This reconstruction assumes the list is available separately; it does not
 claim that SHA-256 can be inverted or that an arbitrary suffix is self-delimiting.
 
+**Two-pass consistency.** Fix one immutable input tree and one resolution.
+For a file or target, mark the original disjoint 32-byte matches. Restricting
+the candidate set to discovered references plus self cannot change that
+selection: the first winning match remains available, removing other candidates
+cannot create an earlier one, and the same argument applies after each match.
+For a name both passes use just the self rule. Replacements have equal width,
+so the two transformations preserve every length and every padding field.
+Provided the sibling order check succeeds, the final NAR and the masked NAR
+therefore agree everywhere except at the marked self sites. At those sites
+one contains the assigned hash and the other contains zeros. This is a statement
+about **original sites**, not about finding the same byte strings in the result.
+
+In [snix pass 1](https://github.com/mschwaig/snix/commit/0c2bbdcd6) the NAR
+writer records the ranges of names, targets and whole file contents while
+serializing the original tree. The matcher applies external replacements and
+self masking together within each range, recording absolute offsets. Pass 2
+matches the original filesystem fields during ingestion instead, inserting the
+final self hash. This also avoids representing a masked symlink target with
+NUL bytes in castore. Rescanning after external substitution was **not**
+equivalent: see the [63-byte counterexample](ia-rewrite.md#a-self-match-created-by-substitution).
+
 **Implementation obligations.** Show that candidate construction agrees at
-both ends, scanning finds exactly these field-local matches, streaming rewrites
-equal simultaneous substitution, and serialization and fingerprinting equal
-the rules above. In particular, scanning a masked or already rewritten stream
-instead of using recorded sites requires showing it cannot introduce a false
-self match (including across a replacement boundary). A scanner over the whole
-NAR must account for names and framing. Neither the pinned snix code nor Nix's
-converter is assumed correct by definition. Matching test results are finite
-evidence for the obligations, not a proof of either program.
+both ends, scanning and rewriting implement the same field-local selection,
+and serialization and fingerprinting equal the rules above. Neither the pinned
+snix code nor Nix's converter is assumed correct by definition. Matching test
+results are finite evidence for the obligations, not a proof of either program.
 
 **Streaming invariant for equal-width substitutions.** After each fill with
 `n` bytes, let `e` be the exclusive end of the last accepted match (zero if
@@ -155,6 +174,12 @@ provided the matcher itself implements those semantics. Partial consumers
 must drain the emitted prefix before the suffix is scanned again. Holding
 back exactly 31 bytes *after rewriting* violates the invariant: the final 31
 replacement bytes plus the next input byte can form a new needle.
+The same bound applies to discovery without rewriting. For example, with
+needles `a` repeated 32 times and `a` repeated 31 times followed by `b`, the
+input `a` repeated 32 times followed by `b` contains only the first selected
+match. Restarting discovery inside it after a 32-byte read would add a second,
+overlapping reference. The [scanner correction](https://github.com/mschwaig/snix/commit/f36659749)
+retains only the unmatched suffix, regardless of how the input is chunked.
 
 ## Independently framed regular-file vectors
 
