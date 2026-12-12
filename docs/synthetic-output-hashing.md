@@ -1,0 +1,168 @@
+# Synthetic IA output identity: draft specification
+
+**Question.** Given an IA output tree and its declared reference universe,
+what identity should a signer and a verifier compute from those same bytes?
+This draft specifies a function, not a call to Nix or snix. It is a candidate
+contract for review, not a change to which signed claims are admitted.
+
+The result is a synthetic store path, the SHA-256 and size of a rewritten NAR,
+and the castore entry for the same rewritten tree. It says nothing about what
+another build would produce. In particular a compiler may have embedded part
+of a temporary path in an instruction. Those bytes are ordinary data.
+
+The [resolved derivation digest](slsa-provenance-v1.md) is a separate consumer
+of these identities. This argument does not establish ATerm normalization,
+the completeness of a particular derivation reader, or signature authenticity.
+
+## Inputs and domain
+
+* A store path is `/nix/store/` followed by a 32-byte ASCII hash, `-`, and a
+  valid store name. Write `h(p)` for the 32 bytes, not the whole path.
+* The candidate set consists of declared source paths and concrete output
+  paths in the recursive IA derivation inventory, including the requested
+  outputs. The same hash must not designate two different candidate paths.
+* A fixed-output path or a source without an ordinary producer is a boundary:
+  its assigned path is itself. A known ordinary output remains ordinary even
+  if another derivation lists it as a source. An unused candidate contributes
+  no reference. No build-time dependency is a runtime reference merely because
+  it was used in a build.
+* For each reachable ordinary path `p`, take one immutable tree `T(p)`.
+  A regular file has bytes and one executable bit (owner execute); a symlink
+  has raw target bytes and is never followed; a directory maps raw component
+  names to children. No root basename, mtime, ownership, or inode numbers are
+  part of the tree. Hard links are represented by their contents at each name.
+
+The domain here is finite. After removing self edges, the discovered graph
+must be acyclic. Mutual references, ambiguous hash-to-path mappings, missing
+reachable trees, and unsupported filesystem nodes have no result in this
+draft. Implementations should report them, not invent identities. This is a
+precondition of the argument, not a claim that current code detects them all.
+
+## Reference discovery and substitution are separate
+
+Inspect **each** regular file's bytes, symlink target, and child basename
+independently. Match candidate hashes at arbitrary byte offsets; neither a
+`/nix/store/` prefix nor a delimiter is required. Consume matches left to
+right, advancing 32 bytes on a match and one otherwise. Never join unrelated
+fields. Splitting one field across I/O buffers must not change its matches.
+The output's own location in its parent directory is not a child basename.
+
+For `p`, let `D(p)` be the **set** of matched paths other than `p`. Multiplicity
+and occurrence order are irrelevant to the set, but every occurrence still
+matters to the bytes. A dependency found only in a child name contributes to
+`D(p)`. The proposed rule preserves the name itself: renaming can introduce
+collisions and change directory ordering. This choice requires review; see
+the [filename experiment](ia-rewrite.md#filename-only-counterexample-currently-fails).
+
+Use **only file bytes and symlink targets** as substitution sites. Compute
+matches on the original fields, then replace all non-self matches `h(q)` by
+`h(P(q))`, where `P` is the path assigned below. Do not rescan replacements.
+Call the resulting tree `U`. Record the locations of self matches in the
+original substitutable fields. A self hash embedded in a child name raises
+a separate question about modulo hashing versus renaming. Such trees are
+outside this draft; do not extrapolate the external-name rule to them.
+
+## Canonical bytes
+
+`F(b)` is the unsigned 64-bit little-endian byte length of `b`, then `b`, then
+the minimum number of zero bytes to reach an 8-byte boundary. In the grammar
+below **each quoted token and each variable byte string is framed** with `F`.
+Spaces and line breaks between tokens are not serialized. Brackets mean an
+optional group and `*` means repetition.
+
+```text
+NAR       = "nix-archive-1" node
+regular   = "(" "type" "regular" ["executable" ""] "contents" bytes ")"
+symlink   = "(" "type" "symlink" "target" targetBytes ")"
+directory = "(" "type" "directory" ("entry" "(" "name" name "node" node ")")* ")"
+node      = regular | symlink | directory
+```
+
+Include the optional group exactly when executable. Order children by unsigned
+lexicographic comparison of raw names. No compression is involved.
+
+## Pass 1: assign the path
+
+Visit dependencies before consumers. For an ordinary `p`:
+
+1. Form `R = sorted(unique(P(q) for q in D(p)))` using the **final absolute
+   path bytes**. Sorting before substitution is not equivalent.
+2. Let `B = NAR(U)`. Translate the recorded self matches to increasing,
+   zero-based byte offsets `i` in `B`, including all framing. Replace each
+   corresponding 32-byte span by 32 binary zeros, obtaining `M`.
+3. `d = SHA256(M || concat("|" || decimal(i)))`. Each offset is unsigned
+   ASCII decimal with no leading zeroes. There is no suffix for an empty list.
+4. Form `type = "source" || concat(":" || r for r in R)` and append `":self"`
+   iff the offset list is nonempty. Hash the following unframed bytes without
+   a terminating newline or NUL:
+
+   ```text
+   type || ":sha256:" || lowercase_hex(d) || ":/nix/store:" || name(p)
+   ```
+
+5. Fold this SHA-256 digest `H` into 20 initially zero bytes `c` by XORing
+   `H[j]` into `c[j mod 20]` for `j = 0..31`. Interpret `c` as a little-endian
+   unsigned integer. Print its 32 base-32 digits most significant first, with
+   alphabet `0123456789abcdfghijklmnpqrsvwxyz`, including leading zeroes.
+   `P(p)` is the original store path with these digits as its hash.
+
+## Pass 2: describe the final tree
+
+Replace the recorded self spans in `U` by `h(P(p))`, producing `V`. Return
+`P(p)`, `SHA256(NAR(V))`, the byte length of `NAR(V)`, and the castore entry
+obtained by ordinary ingestion of `V` with an empty root name. Castore encoding
+is an external primitive here; its correctness needs separate evidence.
+Neither the masked digest nor its offset suffix is the reported NAR hash.
+
+## What follows, and what still needs checking
+
+**Uniqueness and termination.** Assign height zero to boundaries and ordinary
+leaves, and one plus the maximum dependency height otherwise. Boundaries are
+fixed; leaves need no other assigned paths. Inductively every external
+replacement and every member of `R` is fixed at smaller height. All replacements
+preserve length, so framing and offsets stay fixed. Masking removes the need to
+know the final self hash before computing it. Thus both passes have unique
+results at this height, independent of traversal order or memoization. This is
+determinism, not injectivity or collision resistance.
+
+**What a masked hash commits to.** Given `M` and the offset list, inserting
+the final hash at those offsets reconstructs the final NAR. A genuine run of
+zero bytes is not an instruction to substitute. Compare vectors A–C below.
+This reconstruction assumes the list is available separately; it does not
+claim that SHA-256 can be inverted or that an arbitrary suffix is self-delimiting.
+
+**Implementation obligations.** Show that candidate construction agrees at
+both ends, scanning finds exactly these field-local matches, streaming rewrites
+equal simultaneous substitution, and serialization and fingerprinting equal
+the rules above. In particular, scanning a masked or already rewritten stream
+instead of using recorded sites requires showing it cannot introduce a false
+self match (including across a replacement boundary). A scanner over the whole
+NAR must account for names and framing. Neither the pinned snix code nor Nix's
+converter is assumed correct by definition. Matching test results are finite
+evidence for the obligations, not a proof of either program.
+
+## Independently framed regular-file vectors
+
+`[x]32` below means 32 copies of ASCII `x`; `Z` means 32 binary zero bytes.
+Use non-executable files. The NAR starts with five framed tokens through
+`"contents"` (88 bytes), then the 8-byte content length. The payload therefore
+starts at offset 96. Append padding and `F(")")`. These vectors were computed
+from that framing with SHA-256 and integer arithmetic, without Nix or snix.
+
+Let the root be `/nix/store/[2]32-result`, the leaf `/nix/store/[0]32-dep`,
+and the source `/nix/store/[1]32-script`. In D separate the three fields with
+one ASCII space each. The leaf sorts before the source initially but after it
+in `R`.
+
+| Name | Original payload | Offset suffix | NAR bytes | Assigned hash |
+|---|---|---|---:|---|
+| dep | `leaf` | empty | 120 | `gaj0y7w1fjq8ijd41f0n0j9zcxhvar50` |
+| result A | `[2]32 Z [2]32` (no spaces) | `\|96\|160` | 208 | `gvsy5mhxwj6g7qacnf8b37npz7ycwa6p` |
+| result B | `[2]32 [2]32 Z` (no spaces) | `\|96\|128` | 208 | `dz9g5mkpl04w07chwyh6222n04lkbapi` |
+| result C | `ZZZ` | empty | 208 | `jmn5r544k1mhbhg88qzb7dq67ngmc75g` |
+| result D | `leafPath sourcePath [2]32` | `\|195` | 248 | `3fc5v3w2bnlsg72v42jj90s6scxggsj7` |
+
+The [Rust regression](../laut-sign/src/ia_closure.rs) checks the path and
+final NAR vectors with `cargo test -p laut-sign independent_regular_file_vectors`.
+It uses temporary files and a precomputed leaf memo entry; the [closure
+experiment](ia-rewrite.md) exercises the complete walker on real store paths.

@@ -1,5 +1,8 @@
 # Checking synthetic output hashing against the same IA bytes
 
+The [draft output specification](synthetic-output-hashing.md) defines the
+candidate rules independently and lists their implementation obligations.
+
 PR #38 base: `af732f6`. The port includes the Nix self-reference position
 patch (`0c66b21`) in `.#nix-seeded` only, and the shared source-aware laut
 walker (`dc47dd5`). The PR's trust model, trace DB and normal Nix package
@@ -82,6 +85,24 @@ The resulting store hash is `cw5vh4jygay60kcg0hfkrm4cq0n9vn2g` instead of
 `jry2l1qrjck9idf4m9ii98271z3rv7jf`. The control feeds the same bytes to
 `ca_identity_probe` with and without the one rewritten reference; the former
 reproduces Nix and the latter reproduces laut. Keep this check strict.
+
+### Isolated snix experiment
+
+The [candidate patch](../nix/experiment-snix-child-names.patch) against
+`mschwaig/snix` at `95cd1ba7515d409edaf0dfb249f6cdf327f4c209` scans raw
+child basenames at positive traversal depth. It does not rename entries or
+include the external name of the output root. It is not applied by the flake.
+In a disposable checkout with `nix-compat` and `laut-compat` pointing at the
+patched local crates, the filename check passed. The five hello and eight
+seeded identities were byte-for-byte unchanged in the JSON reports. A focused
+control exercised non-UTF-8 names for files, symlinks and directories, and
+excluded the root. This does not settle self hashes in child names.
+
+To repeat, apply the patch with `git apply` in a checkout of that revision.
+In a disposable laut checkout, replace the two workspace Git dependencies
+with paths to `snix/nix-compat` and `snix/laut-compat` inside that checkout.
+Build both examples without `--locked` there. From the original laut tree run
+the two Python commands above with `--probe /path/to/disposable-laut/target/debug/examples/ia_replay`.
 
 ## Medium checkpoint replay
 
