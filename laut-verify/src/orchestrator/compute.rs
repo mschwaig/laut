@@ -232,6 +232,72 @@ impl<B: Backend> Orchestrator<B> {
         self.sig_memo.insert(input_hash.to_owned(), valid.clone());
         Ok(valid)
     }
+
+    /// Compute `hashDerivationModulo` (64-char lowercase hex) for an IA
+    /// derivation using the backend's ATerm store.
+    pub(super) fn compute_ia_drv_modulo(&self, drv_path: &str) -> Result<String, Error> {
+        laut_sign::derivation::compute_ia_drv_modulo_hash(drv_path, |p| {
+            self.backend.derivation_aterm(p)
+        })
+        .map_err(|e| Error::ConstructiveTrace(e.to_string()))
+    }
+
+    /// Fetch and verify direct IA (`ia/v1`) bundles keyed by `drv_modulo_hash`
+    /// under `laut/nix-ia-drv-modulo/<drv_modulo_hash>`, admitting ONLY signers
+    /// configured as `KeyLegacy` in the trust model.
+    pub(super) fn fetch_and_verify_ia_direct_signatures(
+        &mut self,
+        drv_modulo_hash: &str,
+    ) -> Result<Vec<(Value, String)>, Error> {
+        if self.legacy_trusted_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let memo_key = format!("ia-direct:{drv_modulo_hash}");
+        if let Some(cached) = self.sig_memo.get(&memo_key) {
+            return Ok(cached.clone());
+        }
+
+        let mut local = BTreeSet::new();
+        for db in self.read_dbs.iter().chain([&self.user_db]) {
+            local.extend(db.signatures(drv_modulo_hash)?);
+        }
+        let remote: BTreeSet<String> = self
+            .caches
+            .iter()
+            .flat_map(|cache| {
+                signature_verify::fetch_remote_signatures_for_scheme(
+                    cache,
+                    laut_sign::attestation::NIX_IA_DRV_MODULO,
+                    drv_modulo_hash,
+                )
+            })
+            .filter(|s| !local.contains(s))
+            .collect();
+
+        let legacy_trusted = &self.legacy_trusted_keys;
+        let log_requirement = self.log_requirement.as_ref();
+        let accept = |s: &str| {
+            signature_verify::verify_ia_direct_trace_signature(
+                drv_modulo_hash,
+                s,
+                legacy_trusted,
+                log_requirement,
+            )
+        };
+        let mut valid: Vec<_> = local.iter().filter_map(|s| accept(s)).collect();
+        let mut kept = Vec::new();
+        for signature in &remote {
+            if let Some(accepted) = accept(signature) {
+                valid.push(accepted);
+                kept.push(signature.as_str());
+            }
+        }
+        if let Err(e) = self.user_db.insert(drv_modulo_hash, kept) {
+            eprintln!("warning: not caching ia/v1 signatures for {drv_modulo_hash}: {e}");
+        }
+        self.sig_memo.insert(memo_key, valid.clone());
+        Ok(valid)
+    }
 }
 
 /// Flatten a resolution map into the `dep_drv_path -> {output_name -> content_hash}`

@@ -18,7 +18,7 @@ Cargo workspace at the repo root, three members:
   work lives in `laut-sign` and `laut-verify`.
 - `laut-sign/` — sign-side orchestration + everything both sides need:
   derivation-path computation, content hashing, the constructive-trace
-  resolved-input-hash routine, cache URLs and the `traces/<scheme>/` JSONL
+  resolved-input-hash routine, cache URLs and the `laut/<scheme>/` JSONL
   layout (HTTP upload), the local trace DB, SLSA/in-toto Sigstore Bundle v2.0
   & v0.3 assembly (`attestation.rs`), Rekor v2 (`serve-identity` & `serve`)
   submission & offline verification (`transparency.rs`), algorithm-typed
@@ -85,6 +85,7 @@ nix build .#checks.x86_64-linux.small-sigstore-sign
 nix build .#checks.x86_64-linux.small-sigstore-verify
 nix build .#checks.x86_64-linux.debug-probe
 nix build .#checks.x86_64-linux.local-ca  # one host, zero-config sign + verify (ML-DSA-65 / v2.0)
+nix build .#checks.x86_64-linux.ia-direct-interop  # bidirectional Nix <-> laut ia/v1 ML-DSA-65 v2.0 interop
 ```
 
 The `debug-probe` test exercises `laut verify --debug-preimage-corpus` by
@@ -115,7 +116,8 @@ laut sign-and-upload [--to HTTP_CACHE_URL] [--rekor URL --trusted-root PATH] [--
 ```
 
 `--to` uploads the Sigstore bundle (v2.0 for ML-DSA, v0.3 for classical keys,
-as JSON Lines under `traces/nix-ca-rdrv/<input-hash>`) to an HTTP cache. With
+as JSON Lines under `laut/nix-ca-rdrv/<input-hash>`, or
+`laut/nix-ia-drv-modulo/<hash>` with `--ia-direct`) to an HTTP cache. With
 `--rekor` and `--trusted-root`, the bundle is submitted to Rekor v2
 (`serve-identity` for ML-DSA-44 v2.0, `serve` for classical v0.3) and its
 verified inclusion proof + checkpoint are attached before upload. It is then
@@ -159,7 +161,7 @@ When a `ct_input_hash` lookup misses, the probe scans the corpus URL for
 signer-side debug preimages with a matching `drv_name` and renders a
 `difft` structural diff between the local and the signer's preimage. The
 corpus URL accepts `http(s)://` (requires the cache to expose
-`GET /traces/`, which most production caches refuse) or `file://`.
+`GET /laut/`, which most production caches refuse) or `file://`.
 
 ## Architecture notes
 
@@ -184,7 +186,7 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 - **Storage**: verify reads local sqlite trace DBs
   (`laut-sign/src/trace_db.rs`) before remote caches. The post-build hook
   writes the host DB. `laut verify` keeps verified signatures fetched from
-  remote caches in a per-user DB. Remote caches use a `traces/<input-hash>`
+  remote caches in a per-user DB. Remote caches use a `laut/<scheme>/<hash>`
   path layout, over HTTP (`ureq`) or in a read-only `file://` directory
   (`laut-sign/src/cache.rs`). Tests seed an in-memory trace DB. The
   `Backend` trait in `laut-verify/src/backend.rs` only abstracts `nix`

@@ -94,7 +94,7 @@ impl InMemoryCorpusIndex {
 #[derive(Debug, thiserror::Error)]
 pub enum CorpusError {
     #[error(
-        "cache at {url:?} does not support listing /traces/ (HTTP {status}); --debug-preimage-corpus needs a cache with a listing endpoint, like the test cache server"
+        "cache at {url:?} does not support listing /laut/ (HTTP {status}); --debug-preimage-corpus needs a cache with a listing endpoint, like the test cache server"
     )]
     ListingNotSupported { url: String, status: u16 },
     #[error("cache at {url:?} returned a listing that is not a JSON array of objects: {detail}")]
@@ -127,15 +127,15 @@ pub enum CorpusError {
     },
 }
 
-/// Build an `InMemoryCorpusIndex` by listing the cache's `/traces/` directory
-/// and pulling the debug block out of each JWS we find. Permissive: entries
+/// Build an `InMemoryCorpusIndex` by listing the cache's `/laut/` directory
+/// and pulling the debug block out of each bundle we find. Permissive: entries
 /// whose signatures don't verify (or have no debug block at all) are simply
 /// not indexed. The flag-gated invariant is "preimages are only ever
 /// generated when the signer opts in", so absence is expected.
 ///
 /// Dispatches on the same URL schemes as remote signature fetches:
-/// `http(s)://` requires a JSON listing endpoint at `/traces/`; `file://`
-/// reads `<path>/traces/` from disk.
+/// `http(s)://` requires a JSON listing endpoint at `/laut/`; `file://`
+/// reads `<path>/laut/` from disk.
 pub fn build_corpus_from_cache(cache_url: &str) -> Result<InMemoryCorpusIndex, CorpusError> {
     match cache::parse_cache_url(cache_url)? {
         CacheTransport::Http(url) => build_from_http(&url),

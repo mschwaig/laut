@@ -34,6 +34,16 @@ pub enum TrustModel {
 }
 
 impl TrustModel {
+    /// Keys that appear in a `KeyLegacy` leaf of this trust model.
+    pub fn legacy_keys(&self) -> HashSet<KeyId> {
+        let mut tagged = Vec::new();
+        self.collect_leaves(&mut tagged);
+        tagged
+            .into_iter()
+            .filter_map(|(k, is_legacy)| is_legacy.then_some(k))
+            .collect()
+    }
+
     /// Leaves in tree order as `(key, is_legacy)`.
     fn collect_leaves(&self, out: &mut Vec<(KeyId, bool)>) {
         match self {

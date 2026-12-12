@@ -262,10 +262,11 @@ other derivation.
 
 ## Legacy signers
 
-A *legacy signer* produces a *nix legacy signature*, which is conceptually a
-provenance log entry keyed by an *unresolved input hash* rather than a
-*resolved input hash*. The legacy signer takes responsibility for how the
-derivation's dependencies were resolved.
+A *legacy signer* produces either a classic *nix legacy signature* or a direct
+input-addressed laut signature (`ia/v1`, keyed by `nix-ia-drv-modulo` — an
+*unresolved input hash* modulo FODs rather than a *resolved input hash*). In
+both cases, the legacy signer takes responsibility for how the derivation's
+dependencies were resolved.
 
 In a grounded build, an entry signed by a legacy signer ends the check at that
 udrv: its upstream dependencies do not need to be grounded.

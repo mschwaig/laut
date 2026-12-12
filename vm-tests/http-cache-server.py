@@ -46,11 +46,11 @@ class PUTHandler(SimpleHTTPRequestHandler):
             self.send_header('ETag', f'"{etag}"')
 
     def do_GET(self):
-        # Only list the trace namespace root and scheme leaves. This is
+        # Only list the laut namespace root and scheme leaves. This is
         # debug-only; production caches typically refuse directory listings.
         route = urlsplit(self.path).path
         listing = re.fullmatch(
-            r'/traces(?:/([A-Za-z0-9][A-Za-z0-9._-]*))?/?', route
+            r'/laut(?:/([A-Za-z0-9][A-Za-z0-9._-]*))?/?', route
         )
         if listing:
             self._serve_listing(

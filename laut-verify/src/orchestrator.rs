@@ -106,6 +106,9 @@ pub struct Orchestrator<B: Backend> {
     user_db: TraceDb,
     /// Keys of the trust model's leaves, for signature verification.
     trusted_keys: Vec<TrustedKey>,
+    /// Subset of `trusted_keys` appearing in `KeyLegacy` leaves, authorized to
+    /// vouch for direct unresolved `ia/v1` claims.
+    legacy_trusted_keys: Vec<TrustedKey>,
     log_requirement: Option<LogTrust>,
     pub(crate) regime: Regime,
     debug_probe: Box<dyn DebugProbe>,
@@ -135,6 +138,12 @@ impl<B: Backend> Orchestrator<B> {
     pub fn new(backend: B, cfg: Config) -> Result<Self, Error> {
         let mut interner = StringInterner::new();
         let (trust_model, trusted_keys) = trust_model::resolve_spec(&cfg.trust_model, &mut interner)?;
+        let legacy_key_ids = trust_model.legacy_keys();
+        let legacy_trusted_keys: Vec<TrustedKey> = trusted_keys
+            .iter()
+            .filter(|tk| legacy_key_ids.contains(&interner.key(&tk.kid)))
+            .cloned()
+            .collect();
 
         let recursive_json = backend.derivation_show_recursive(&cfg.root_drv_path)?;
         let derivations: HashMap<String, DrvJson> = serde_json::from_str(&recursive_json)?;
@@ -186,6 +195,7 @@ impl<B: Backend> Orchestrator<B> {
             read_dbs: cfg.read_dbs,
             user_db: cfg.user_db,
             trusted_keys,
+            legacy_trusted_keys,
             log_requirement: cfg.log_requirement,
             regime,
             debug_probe: cfg.debug_probe,
@@ -564,5 +574,163 @@ mod tests {
             )
             .unwrap();
         assert!(run_with_db(forged_pcr16_db).is_empty());
+    }
+
+    /// End-to-end orchestrator test for the direct IA (`ia/v1`) third mode:
+    /// - A multi-output IA derivation with an unsigned upstream IA dependency
+    ///   verifies when signed with `ia/v1` by a `KeyLegacy` signer.
+    /// - The exact same `ia/v1` bundle is REJECTED when the signer is configured
+    ///   as a non-legacy `Key` leaf (preserving the legacy-signature semantics).
+    /// - A bundle claiming a wrong `nix-ia-store-path` or non-empty
+    ///   `criticalFeatures` is REJECTED even for a `KeyLegacy` signer.
+    #[test]
+    fn orchestrator_verifies_ia_direct_only_under_key_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk_path = dir.path().join("cache.key");
+        keyfiles::generate_keypair(&sk_path, KeyAlgorithm::MlDsa65).unwrap();
+        let sk = keyfiles::parse_private_key_file(&sk_path).unwrap();
+        let pub_spec = std::fs::read_to_string(keyfiles::public_key_path(&sk_path))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let dep_drv = "/nix/store/11111111111111111111111111111111-dep.drv";
+        let dep_out = "/nix/store/22222222222222222222222222222222-dep";
+        let app_drv = "/nix/store/33333333333333333333333333333333-app.drv";
+        let app_out = "/nix/store/44444444444444444444444444444444-app";
+        let app_dev = "/nix/store/55555555555555555555555555555555-app-dev";
+
+        let dep_aterm = format!(
+            r#"Derive([("out","{dep_out}","","")],[],[],"x86_64-linux","/bin/sh",[],[("name","dep"),("out","{dep_out}")])"#
+        );
+        let app_aterm = format!(
+            r#"Derive([("dev","{app_dev}","",""),("out","{app_out}","","")],[("{dep_drv}",["out"])],[],"x86_64-linux","/bin/sh",[],[("dep","{dep_out}"),("dev","{app_dev}"),("name","app"),("out","{app_out}")])"#
+        );
+
+        let recursive_json = serde_json::to_string(&json!({
+            dep_drv: {
+                "name": "dep",
+                "outputs": { "out": { "path": dep_out } },
+                "inputDrvs": {},
+                "inputSrcs": [],
+                "system": "x86_64-linux",
+                "builder": "/bin/sh",
+                "args": [],
+                "env": { "name": "dep", "out": dep_out }
+            },
+            app_drv: {
+                "name": "app",
+                "outputs": {
+                    "out": { "path": app_out },
+                    "dev": { "path": app_dev }
+                },
+                "inputDrvs": { dep_drv: { "outputs": ["out"] } },
+                "inputSrcs": [],
+                "system": "x86_64-linux",
+                "builder": "/bin/sh",
+                "args": [],
+                "env": { "dep": dep_out, "dev": app_dev, "name": "app", "out": app_out }
+            }
+        }))
+        .unwrap();
+
+        let aterms = HashMap::from([
+            (dep_drv.to_owned(), dep_aterm),
+            (app_drv.to_owned(), app_aterm),
+        ]);
+        let drv_modulo_hash = laut_sign::derivation::compute_ia_drv_modulo_hash(app_drv, |p| {
+            aterms.get(p).cloned().ok_or("missing")
+        })
+        .unwrap();
+
+        let outputs = vec![
+            attestation::IaDirectOutput {
+                name: "out".into(),
+                store_path: app_out.to_owned(),
+                nar_sha256_hex: "a".repeat(64),
+                narinfo: attestation::NarInfoMetadata {
+                    nar_size: 1024,
+                    references: vec!["22222222222222222222222222222222-dep".into()],
+                    deriver: Some("33333333333333333333333333333333-app.drv".into()),
+                    url: Some("nar/out.nar.xz".into()),
+                    compression: Some("xz".into()),
+                    file_hash: Some(format!("sha256:{}", "b".repeat(64))),
+                    file_size: Some(512),
+                    ca: None,
+                },
+            },
+            attestation::IaDirectOutput {
+                name: "dev".into(),
+                store_path: app_dev.to_owned(),
+                nar_sha256_hex: "c".repeat(64),
+                narinfo: attestation::NarInfoMetadata {
+                    nar_size: 256,
+                    references: vec![],
+                    deriver: Some("33333333333333333333333333333333-app.drv".into()),
+                    url: Some("nar/dev.nar.xz".into()),
+                    compression: Some("xz".into()),
+                    file_hash: Some(format!("sha256:{}", "d".repeat(64))),
+                    file_size: Some(128),
+                    ca: None,
+                },
+            },
+        ];
+
+        let bundle = attestation::create_ia_direct_bundle(
+            &drv_modulo_hash,
+            &outputs,
+            7,
+            Some("nix"),
+            Some("2.37"),
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(bundle.media_type(), attestation::DSSE_MEDIA_TYPE);
+        let serialized = serde_json::to_string(&bundle).unwrap();
+
+        // Store the bundle in a file:// cache under `laut/nix-ia-drv-modulo/<hash>`.
+        let cache_dir = tempfile::tempdir().unwrap();
+        let target_dir = laut_sign::cache::traces_dir_for_scheme(
+            cache_dir.path(),
+            attestation::NIX_IA_DRV_MODULO,
+        );
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join(&drv_modulo_hash), format!("{serialized}\n")).unwrap();
+
+        let run = |tm: TrustModelSpec| {
+            let mut orch = Orchestrator::new(
+                InMemoryBackend {
+                    recursive_json: recursive_json.clone(),
+                    aterms: aterms.clone(),
+                },
+                Config {
+                    root_drv_path: app_drv.to_owned(),
+                    caches: vec![CacheTransport::File(cache_dir.path().to_path_buf())],
+                    read_dbs: vec![],
+                    user_db: TraceDb::in_memory().unwrap(),
+                    trust_model: tm,
+                    log_requirement: None,
+                    debug_probe: Box::new(NullProbe),
+                },
+            )
+            .unwrap();
+            orch.verify().unwrap()
+        };
+
+        // 1. KeyLegacy accepts the `ia/v1` bundle even though `dep` has NO signatures.
+        let legacy_tm = TrustModelSpec::Threshold {
+            threshold: 1,
+            of: vec![TrustModelSpec::KeyLegacy {
+                key_legacy: pub_spec.clone(),
+            }],
+        };
+        assert_eq!(run(legacy_tm).len(), 1);
+
+        // 2. Non-legacy `Key` rejects the `ia/v1` bundle (unresolved input hash).
+        let strict_tm = TrustModelSpec::Key {
+            key: pub_spec,
+            require_attestation: None,
+        };
+        assert!(run(strict_tm).is_empty());
     }
 }

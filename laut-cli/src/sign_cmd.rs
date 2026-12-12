@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use laut_sign::keyfiles;
-use laut_sign::sign::{self, SignConfig};
+use laut_sign::sign::{self, IaSignMode, SignConfig};
 use laut_sign::transparency::{self, LogConfig, LogTrust};
 
 use crate::cli::{GenerateKeyArgs, SignAndUploadArgs, SignArgs};
@@ -31,6 +31,11 @@ pub fn run_sign(args: SignArgs) -> Result<ExitCode, Error> {
         secret_key_file: args.secret_key_file,
         include_preimage: args.include_preimage,
         rekor,
+        ia_mode: if args.ia_direct {
+            IaSignMode::Direct
+        } else {
+            IaSignMode::Synthetic
+        },
     };
     match sign::sign(&cfg)? {
         Some((_input_hash, bundle_json)) => {
@@ -49,6 +54,11 @@ pub fn run_sign_and_upload(args: SignAndUploadArgs) -> Result<ExitCode, Error> {
         secret_key_file: args.secret_key_file,
         include_preimage: args.include_preimage,
         rekor,
+        ia_mode: if args.ia_direct {
+            IaSignMode::Direct
+        } else {
+            IaSignMode::Synthetic
+        },
     };
     sign::sign_and_upload(&cfg, &args.db, args.to.as_deref())?;
     Ok(ExitCode::SUCCESS)

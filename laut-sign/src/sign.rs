@@ -10,8 +10,9 @@ use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::{StorePath, hash_placeholder};
 use rand::RngCore;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::attestation;
+use crate::attestation::{self, IaDirectOutput, NarInfoMetadata};
 use crate::constructive_trace;
 use crate::content_hash;
 use crate::derivation;
@@ -58,6 +59,19 @@ pub enum Error {
     ConstructiveTrace(#[from] constructive_trace::Error),
 }
 
+/// Which signature mode to produce for input-addressed derivations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IaSignMode {
+    /// Existing synthetic-CA compatibility mode (`synthetic-ia/v1`, keyed by
+    /// `nix-ca-rdrv`).
+    #[default]
+    Synthetic,
+    /// Direct unresolved IA mode (`ia/v1`, keyed by `nix-ia-drv-modulo` with
+    /// signed `.narinfo` metadata), acting as a drop-in replacement for legacy
+    /// Nix signatures.
+    Direct,
+}
+
 pub struct SignConfig {
     pub drv_path: String,
     pub out_paths: Vec<String>,
@@ -70,12 +84,33 @@ pub struct SignConfig {
     /// When set, submit the signed DSSE metadata to this Rekor v2 log and
     /// verify its returned inclusion proof and checkpoint before publishing.
     pub rekor: Option<transparency::LogConfig>,
+    /// How to sign input-addressed derivations (`Synthetic` vs `Direct`).
+    pub ia_mode: IaSignMode,
+}
+
+/// Output of signing one derivation.
+pub struct SignedTrace {
+    /// Input digest scheme (`nix-ca-rdrv` or `nix-ia-drv-modulo`).
+    pub input_scheme: &'static str,
+    /// Lookup hash under `laut/<input_scheme>/<input_hash>`.
+    pub input_hash: String,
+    /// Compact single-line Sigstore Bundle JSON (v2.0 for ML-DSA, v0.3 for classical keys).
+    pub bundle_json: String,
+    /// Uncompressed NAR blobs `(relative_url, bytes)` produced in `IaSignMode::Direct`
+    /// so `sign_and_upload` can upload them alongside the bundle when `--to` is set.
+    pub nar_uploads: Vec<(String, Vec<u8>)>,
 }
 
 /// Build and sign a trace bundle (serialized as single-line JSON). Returns
 /// `None` when the post-build hook fires on an unresolved CA derivation or on
 /// a FOD — those are out-of-scope, not errors.
 pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
+    Ok(sign_detailed(cfg)?.map(|s| (s.input_hash, s.bundle_json)))
+}
+
+/// Like [`sign`], returning the full [`SignedTrace`] (including scheme and any
+/// NAR blobs to upload for `ia/v1`).
+pub fn sign_detailed(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
     let drv_show_raw = nix_cmd::derivation_show(&cfg.drv_path)?;
 
     let drvs: BTreeMap<String, DrvJson> = serde_json::from_str(&drv_show_raw)?;
@@ -97,6 +132,10 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
         return Ok(None);
     }
     let from_ia = !is_content_addressed;
+
+    if from_ia && cfg.ia_mode == IaSignMode::Direct {
+        return Ok(Some(sign_ia_direct(cfg, drv)?));
+    }
     let drv_name = drv.name.clone();
     let output_names: Vec<String> = drv.outputs.keys().cloned().collect();
 
@@ -194,7 +233,99 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
         attestation::Bundle::sign(&statement, &signing_key)?
     };
 
-    Ok(Some((input_hash, serde_json::to_string(&bundle)?)))
+    Ok(Some(SignedTrace {
+        input_scheme: attestation::NIX_RESOLVED_INPUT,
+        input_hash,
+        bundle_json: serde_json::to_string(&bundle)?,
+        nar_uploads: Vec::new(),
+    }))
+}
+
+/// Direct IA branch (`ia/v1`): compute `hashDerivationModulo` for `drv_path`,
+/// collect `.narinfo`-equivalent metadata and uncompressed NAR bytes for every
+/// output of the derivation, and sign a single `ia/v1` Sigstore Bundle (v2.0
+/// for ML-DSA keys, v0.3 for classical keys) covering all outputs.
+fn sign_ia_direct(cfg: &SignConfig, drv: &DrvJson) -> Result<SignedTrace, Error> {
+    let drv_modulo_hash =
+        derivation::compute_ia_drv_modulo_hash(&cfg.drv_path, nix_cmd::derivation_aterm)?;
+
+    let mut outputs = Vec::with_capacity(drv.outputs.len());
+    let mut nar_uploads = Vec::with_capacity(drv.outputs.len());
+    let drv_basename = cfg
+        .drv_path
+        .strip_prefix("/nix/store/")
+        .unwrap_or(&cfg.drv_path)
+        .to_owned();
+
+    // Sign all outputs declared on the derivation (matching `cfg.out_paths`
+    // if given, or using the known IA output paths from the derivation itself
+    // when invoked outside a post-build hook).
+    for (name, out_ref) in &drv.outputs {
+        let store_path = out_ref
+            .path
+            .clone()
+            .ok_or_else(|| Error::UnassignedOutput { path: name.clone() })?;
+        if !cfg.out_paths.is_empty() && !cfg.out_paths.iter().any(|p| p == &store_path) {
+            continue;
+        }
+        let meta = nix_cmd::query_path_meta(&store_path)?;
+        let nar_bytes = nix_cmd::dump_nar(&store_path)?;
+        let nar_digest: [u8; 32] = Sha256::digest(&nar_bytes).into();
+        let nar_sha256_hex = data_encoding::HEXLOWER.encode(&nar_digest);
+        let nar_nix32 = nix_compat::nixbase32::encode(&nar_digest);
+        let rel_url = format!("nar/{nar_nix32}.nar");
+        let file_size = nar_bytes.len() as u64;
+
+        outputs.push(IaDirectOutput {
+            name: name.clone(),
+            store_path,
+            nar_sha256_hex: nar_sha256_hex.clone(),
+            narinfo: NarInfoMetadata {
+                nar_size: meta.nar_size,
+                references: meta.references,
+                deriver: meta.deriver.or_else(|| Some(drv_basename.clone())),
+                url: Some(rel_url.clone()),
+                compression: Some("none".into()),
+                file_hash: Some(format!("sha256:{nar_sha256_hex}")),
+                file_size: Some(file_size),
+                ca: None,
+            },
+        });
+        nar_uploads.push((rel_url, nar_bytes));
+    }
+
+    let mut buf = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    let invocation_id = u128::from_be_bytes(buf);
+
+    let (flavor, version) = std::env::var("NIX_CONFIG")
+        .ok()
+        .map(|s| nix_version::extract_nix_version_from_nix_config(&s))
+        .unwrap_or((None, None));
+
+    let signing_key = keyfiles::parse_private_key_file(&cfg.secret_key_file)?;
+    let builder_id = attestation::builder_id(&signing_key.verifying_key())?;
+    let statement = attestation::build_ia_direct_statement(
+        &drv_modulo_hash,
+        &outputs,
+        invocation_id,
+        flavor.as_deref(),
+        version.as_deref(),
+        &builder_id,
+    )?;
+
+    let bundle = if let Some(rekor) = &cfg.rekor {
+        transparency::sign_and_submit(&statement, &signing_key, rekor)?
+    } else {
+        attestation::Bundle::sign(&statement, &signing_key)?
+    };
+
+    Ok(SignedTrace {
+        input_scheme: attestation::NIX_IA_DRV_MODULO,
+        input_hash: drv_modulo_hash,
+        bundle_json: serde_json::to_string(&bundle)?,
+        nar_uploads,
+    })
 }
 
 /// IA branch of [`sign`]: walks the runtime closure of every requested out-path,
@@ -339,21 +470,35 @@ fn sign_ia_outputs(
     Ok((input_hash, Value::Object(castore_outputs), debug_data))
 }
 
-/// Sign, upload the trace to the HTTP cache `to` (a canonical base URL, see
-/// [`http_cache::parse_http_cache_url`]) if given, and record it in the local
-/// trace `db`. Recording is best effort: any user can block the DB by holding
-/// a read open, and a failing post-build hook stops the nix build loop.
-/// Silently no-ops on the same "out of scope" cases as [`sign`].
+/// Sign, upload any NARs and the trace bundle to the HTTP cache `to` (a
+/// canonical base URL, see [`http_cache::parse_http_cache_url`]) if given, and
+/// record it in the local trace `db`. Recording is best effort: any user can
+/// block the DB by holding a read open, and a failing post-build hook stops
+/// the nix build loop. Silently no-ops on the same "out of scope" cases as
+/// [`sign`].
 pub fn sign_and_upload(cfg: &SignConfig, db: &Path, to: Option<&str>) -> Result<(), Error> {
-    let Some((input_hash, bundle_json)) = sign(cfg)? else {
+    let Some(signed) = sign_detailed(cfg)? else {
         return Ok(());
     };
     if let Some(url) = to {
-        http_cache::upload_signature(url, &input_hash, &bundle_json)?;
+        // Upload NAR blobs before publishing the signed bundle so the cache
+        // never advertises an output whose NAR is not yet present.
+        for (rel_url, nar_bytes) in &signed.nar_uploads {
+            http_cache::upload_nar(url, rel_url, nar_bytes)?;
+        }
+        http_cache::upload_signature_for_scheme(
+            url,
+            signed.input_scheme,
+            &signed.input_hash,
+            &signed.bundle_json,
+        )?;
     }
-    if let Err(e) = TraceDb::open(db).and_then(|db| db.insert(&input_hash, [bundle_json.as_str()])) {
+    if let Err(e) = TraceDb::open(db)
+        .and_then(|db| db.insert(&signed.input_hash, [signed.bundle_json.as_str()]))
+    {
         eprintln!(
-            "warning: trace for {input_hash} not recorded in {}: {e}",
+            "warning: trace for {} not recorded in {}: {e}",
+            signed.input_hash,
             db.display()
         );
     }

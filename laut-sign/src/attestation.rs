@@ -31,16 +31,20 @@ use crate::keyfiles::{LautSigningKey, LautVerifyingKey};
 
 pub const BUNDLE_V2_TYPE: &str = "application/vnd.dev.sigstore.bundle.v2.0+json";
 pub const BUNDLE_V03_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+pub const DSSE_MEDIA_TYPE: &str = "application/vnd.in-toto.dsse+json";
 pub const BUNDLE_TYPE: &str = BUNDLE_V2_TYPE;
 pub const PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 pub const STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
 // Versioned GitHub-namespaced build types for now; if adopted upstream these
-// can move to `https://laut.nixos.org/slsa/build-types/{ca,synthetic-ia}/v1`.
+// can move to `https://laut.nixos.org/slsa/build-types/{ca,synthetic-ia,ia}/v1`.
 pub const CA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/ca/v1";
 pub const IA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/synthetic-ia/v1";
+pub const IA_DIRECT_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/ia/v1";
 pub const NIX_RESOLVED_INPUT: &str = "nix-ca-rdrv";
+pub const NIX_IA_DRV_MODULO: &str = "nix-ia-drv-modulo";
 pub const NIX_CA_STORE_PATH: &str = "nix-ca-store-path";
+pub const NIX_IA_STORE_PATH: &str = "nix-ia-store-path";
 pub const NIX_NAR_SHA256: &str = "nix-nar-sha256";
 pub const SNIX_CASTORE_ENTRY: &str = "snix-castore-entry";
 pub const NITRO_ATTESTATION_BYPRODUCT: &str = "aws-nitro-nsm-attestation";
@@ -57,6 +61,38 @@ pub const IDLEAF_VERSION: u8 = 0x01;
 pub const RECEIPT_TYPE_MLDSA44: u8 = 0x06;
 /// Header line for C2SP `tlog-proof@v1`.
 pub const TLOG_PROOF_V1_HEADER: &str = "c2sp.org/tlog-proof@v1";
+
+/// Signed `.narinfo`-equivalent per-output metadata embedded under
+/// `subject[i].annotations.nix_narinfo` in `ia/v1` statements so Nix can
+/// substitute outputs in one round-trip without fetching `.narinfo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NarInfoMetadata {
+    pub nar_size: u64,
+    pub references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deriver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<String>,
+}
+
+/// One output of a direct input-addressed derivation (`ia/v1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IaDirectOutput {
+    pub name: String,
+    pub store_path: String,
+    /// Lowercase 64-char hex SHA-256 of the uncompressed NAR bytes.
+    pub nar_sha256_hex: String,
+    pub narinfo: NarInfoMetadata,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -169,12 +205,38 @@ pub struct EnvelopeSignature {
 }
 
 // ---------------------------------------------------------------------------
-// Unified container dispatched by `mediaType`
+// Plain DSSE v1.0 (direct post-quantum ML-DSA signatures without a log proof)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DsseEnvelope {
+    pub payload_type: String,
+    pub payload: String,
+    pub signatures: Vec<EnvelopeSignature>,
+}
+
+// ---------------------------------------------------------------------------
+// Unified container dispatched by `mediaType` (or bare DSSE v1 shape)
+// ---------------------------------------------------------------------------
+
+/// Non-authoritative key-routing hint extracted from an outer envelope before
+/// decoding the inner statement payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRoutingHint {
+    /// No structured SPKI SHA-256 hint was present (or legacy v0.3 free-form
+    /// hint); caller should try all configured keys.
+    Absent,
+    /// Matched to keys whose `SHA-256(spkiDer)` equals this digest.
+    SpkiSha256([u8; 32]),
+    /// A non-empty hint was present but did not parse as a valid SPKI SHA-256.
+    Unmatched,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Bundle {
+    Dsse(DsseEnvelope),
     V2(BundleV2),
     V03(BundleV03),
 }
@@ -323,30 +385,34 @@ pub fn key_hint(key: &LautVerifyingKey) -> Result<String, Error> {
     Ok(key.ssh_key_hint()?)
 }
 
+/// Format a DSSE `keyid` hint (`sha256:<64-lowercase-hex-spki-sha256>`).
+pub fn dsse_key_id(key: &LautVerifyingKey) -> Result<String, Error> {
+    Ok(format!("sha256:{}", key.spki_fingerprint()?))
+}
+
 impl Bundle {
-    /// Sign `statement` into a direct (unlogged) bundle matching `key`'s
+    /// Sign `statement` into a direct (unlogged) envelope matching `key`'s
     /// algorithm family:
-    /// - `MlDsa65` / `MlDsa44` -> Sigstore Bundle v2.0 (`verificationMaterial.publicKey`)
+    /// - `MlDsa65` / `MlDsa44` -> plain DSSE v1.0 (`payloadType`, `payload`, `signatures`)
     /// - `EcdsaP384` / `Ed25519Ph` -> Sigstore Bundle v0.3 (`dsseEnvelope`)
+    ///
+    /// Logged post-quantum bundles (`--rekor`) are produced by
+    /// `transparency::sign_and_submit` as Sigstore Bundle v2.0.
     pub fn sign(statement: &Value, key: &LautSigningKey) -> Result<Self, Error> {
         let verifying = key.verifying_key();
         validate_statement(statement, &verifying)?;
         let payload = serde_json::to_vec(statement)?;
         let pae_bytes = pae(PAYLOAD_TYPE, &payload);
         if key.is_post_quantum() {
-            let sig_bytes = key.sign_mldsa(&v2_direct_signing_bytes(&pae_bytes))?;
-            Ok(Self::V2(BundleV2 {
-                media_type: BUNDLE_V2_TYPE.into(),
-                verification_material: VerificationMaterialV2::PublicKey(PublicKeyV2 {
-                    timestamps: None,
-                    signature: SignatureV2 {
-                        signature: encode(sig_bytes),
-                    },
-                }),
-                payload: PayloadV2 {
-                    payload_type: PAYLOAD_TYPE.into(),
-                    payload: encode(payload),
-                },
+            let sig_bytes = key.sign_mldsa(&pae_bytes)?;
+            let keyid = dsse_key_id(&verifying)?;
+            Ok(Self::Dsse(DsseEnvelope {
+                payload_type: PAYLOAD_TYPE.into(),
+                payload: encode(payload),
+                signatures: vec![EnvelopeSignature {
+                    keyid,
+                    sig: encode(sig_bytes),
+                }],
             }))
         } else {
             let sig_bytes = key.sign_pae(&pae_bytes)?;
@@ -372,22 +438,53 @@ impl Bundle {
 
     pub fn media_type(&self) -> &str {
         match self {
+            Self::Dsse(_) => DSSE_MEDIA_TYPE,
             Self::V2(b) => &b.media_type,
             Self::V03(b) => &b.media_type,
+        }
+    }
+
+    /// Non-authoritative key-routing hint extracted from the outer envelope.
+    pub fn key_routing_hint(&self) -> KeyRoutingHint {
+        match self {
+            Self::Dsse(env) => {
+                let Some(first) = env.signatures.first() else {
+                    return KeyRoutingHint::Unmatched;
+                };
+                if first.keyid.is_empty() {
+                    return KeyRoutingHint::Absent;
+                }
+                let Some(hex_fp) = first.keyid.strip_prefix("sha256:") else {
+                    return KeyRoutingHint::Unmatched;
+                };
+                if !is_lowercase_sha256_hex(hex_fp) {
+                    return KeyRoutingHint::Unmatched;
+                }
+                match data_encoding::HEXLOWER.decode(hex_fp.as_bytes()) {
+                    Ok(raw) if raw.len() == 32 => {
+                        let arr: [u8; 32] = raw.try_into().expect("checked length");
+                        KeyRoutingHint::SpkiSha256(arr)
+                    }
+                    _ => KeyRoutingHint::Unmatched,
+                }
+            }
+            Self::V2(_) | Self::V03(_) => KeyRoutingHint::Absent,
         }
     }
 
     /// Raw serialized statement payload bytes (unauthenticated until [`Self::verify`]).
     pub fn payload_bytes(&self) -> Result<Vec<u8>, Error> {
         match self {
+            Self::Dsse(env) => decode(&env.payload),
             Self::V2(b) => decode(&b.payload.payload),
             Self::V03(b) => decode(&b.dsse_envelope.payload),
         }
     }
 
-    /// DSSE Pre-Authentication Encoding bytes for either bundle version.
+    /// DSSE Pre-Authentication Encoding bytes for any envelope format.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, Error> {
         match self {
+            Self::Dsse(env) => Ok(pae(&env.payload_type, &decode(&env.payload)?)),
             Self::V2(b) => Ok(pae(&b.payload.payload_type, &decode(&b.payload.payload)?)),
             Self::V03(b) => Ok(pae(
                 &b.dsse_envelope.payload_type,
@@ -399,6 +496,14 @@ impl Bundle {
     /// Raw signature bytes carried by this bundle.
     pub fn signature(&self) -> Result<Vec<u8>, Error> {
         match self {
+            Self::Dsse(env) => {
+                if env.signatures.len() != 1 {
+                    return Err(Error::Invalid(
+                        "a DSSE envelope must have exactly one signature",
+                    ));
+                }
+                decode(&env.signatures[0].sig)
+            }
             Self::V2(b) => match &b.verification_material {
                 VerificationMaterialV2::PublicKey(pk) => decode(&pk.signature.signature),
                 VerificationMaterialV2::TransparencyLogProof(tlp) => {
@@ -421,10 +526,36 @@ impl Bundle {
     /// accept critical features before using it as build evidence.
     pub fn verify(&self, key: &LautVerifyingKey) -> Result<Value, Error> {
         match self {
+            Self::Dsse(env) => verify_dsse(env, key),
             Self::V2(b) => verify_v2(b, key),
             Self::V03(b) => verify_v03(b, key),
         }
     }
+}
+
+fn verify_dsse(env: &DsseEnvelope, key: &LautVerifyingKey) -> Result<Value, Error> {
+    if !key.is_post_quantum() {
+        return Err(Error::Invalid(
+            "plain DSSE envelopes require a post-quantum ML-DSA key",
+        ));
+    }
+    if env.payload_type != PAYLOAD_TYPE {
+        return Err(Error::Invalid("unexpected DSSE payload type"));
+    }
+    if env.signatures.len() != 1 {
+        return Err(Error::Invalid(
+            "a DSSE envelope must have exactly one signature",
+        ));
+    }
+    let payload = decode(&env.payload)?;
+    if payload.is_empty() {
+        return Err(Error::Invalid("empty DSSE payload"));
+    }
+    let sig_bytes = decode(&env.signatures[0].sig)?;
+    key.verify_mldsa(&pae(PAYLOAD_TYPE, &payload), &sig_bytes)?;
+    let statement = parse_json(&payload)?;
+    validate_statement(&statement, key)?;
+    Ok(statement)
 }
 
 fn verify_v2(b: &BundleV2, key: &LautVerifyingKey) -> Result<Value, Error> {
@@ -562,23 +693,27 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value, Error> {
     Ok(serde_json::from_slice::<Unique>(bytes)?.0)
 }
 
-/// Parse a Sigstore Bundle JSON line, dispatching on `mediaType`.
+/// Parse a JSONL envelope line, dispatching on `mediaType` (Sigstore Bundle
+/// v2.0 / v0.3) or bare DSSE v1.0 shape (no `mediaType`).
 pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Error> {
     if bytes.len() as u64 > MAX_OBJECT_BYTES {
         return Err(Error::Invalid("bundle too large"));
     }
     let value = parse_json(bytes)?;
-    match value.get("mediaType").and_then(Value::as_str) {
-        Some(BUNDLE_V2_TYPE) => Ok(Bundle::V2(serde_json::from_value(value)?)),
-        Some(BUNDLE_V03_TYPE | "application/vnd.dev.sigstore.bundle+json;version=0.3") => {
-            Ok(Bundle::V03(serde_json::from_value(value)?))
-        }
-        _ => Err(Error::Invalid("unsupported bundle mediaType")),
+    if let Some(mt) = value.get("mediaType") {
+        return match mt.as_str() {
+            Some(BUNDLE_V2_TYPE) => Ok(Bundle::V2(serde_json::from_value(value)?)),
+            Some(BUNDLE_V03_TYPE | "application/vnd.dev.sigstore.bundle+json;version=0.3") => {
+                Ok(Bundle::V03(serde_json::from_value(value)?))
+            }
+            _ => Err(Error::Invalid("unsupported bundle mediaType")),
+        };
     }
+    Ok(Bundle::Dsse(serde_json::from_value(value)?))
 }
 
-/// Select the complete-request identity supported by the Nix cache and reasoner.
-/// Other schemes remain valid wire representations, but cannot serve this lookup.
+/// Select the complete-request identity supported by the Nix cache and reasoner
+/// for CA and synthetic-IA build types.
 pub fn nix_input_hash(statement: &Value) -> Option<&str> {
     let hash = statement
         .pointer("/predicate/buildDefinition/externalParameters/resolvedInput/digest")?
@@ -591,11 +726,41 @@ pub fn nix_input_hash(statement: &Value) -> Option<&str> {
     (bytes.len() == 20 && nix_compat::nixbase32::encode(&bytes) == hash).then_some(hash)
 }
 
-/// Select an output identity usable for Nix dependency substitution and consensus.
+/// Select the 64-char lowercase hex `nix-ia-drv-modulo` input identity for
+/// direct input-addressed (`ia/v1`) statements.
+pub fn nix_ia_drv_modulo(statement: &Value) -> Option<&str> {
+    let hash = statement
+        .pointer("/predicate/buildDefinition/externalParameters/resolvedInput/digest")?
+        .get(NIX_IA_DRV_MODULO)?
+        .as_str()?;
+    is_lowercase_sha256_hex(hash).then_some(hash)
+}
+
+/// Select an output identity usable for Nix dependency substitution and consensus
+/// in CA / synthetic-IA modes.
 pub fn nix_output_path(subject: &Value) -> Option<&str> {
     let path = subject.get("digest")?.get(NIX_CA_STORE_PATH)?.as_str()?;
     crate::store_path::extract_store_hash(path).ok()?;
     Some(path)
+}
+
+/// Select an output store path from a direct IA (`ia/v1`) subject.
+pub fn nix_ia_output_path(subject: &Value) -> Option<&str> {
+    let path = subject.get("digest")?.get(NIX_IA_STORE_PATH)?.as_str()?;
+    crate::store_path::extract_store_hash(path).ok()?;
+    Some(path)
+}
+
+/// Select a 64-char lowercase hex SHA-256 NAR digest from a subject.
+pub fn nix_nar_sha256(subject: &Value) -> Option<&str> {
+    let hash = subject.get("digest")?.get(NIX_NAR_SHA256)?.as_str()?;
+    is_lowercase_sha256_hex(hash).then_some(hash)
+}
+
+fn is_lowercase_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn build_type(statement: &Value) -> Option<&str> {
@@ -608,6 +773,10 @@ pub fn from_ia(statement: &Value) -> bool {
     build_type(statement) == Some(IA_BUILD_TYPE)
 }
 
+pub fn is_ia_direct(statement: &Value) -> bool {
+    build_type(statement) == Some(IA_DIRECT_BUILD_TYPE)
+}
+
 /// Validate the envelope-agnostic in-toto/SLSA statement structure without
 /// binding `builder.id` to a specific managed signing key or imposing a
 /// consumer's feature policy.
@@ -617,7 +786,8 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
         return Err(invalid());
     }
     let build = &s["predicate"]["buildDefinition"];
-    if build["buildType"] != CA_BUILD_TYPE && build["buildType"] != IA_BUILD_TYPE {
+    let bt = build["buildType"].as_str().ok_or_else(invalid)?;
+    if bt != CA_BUILD_TYPE && bt != IA_BUILD_TYPE && bt != IA_DIRECT_BUILD_TYPE {
         return Err(invalid());
     }
     let params = build["externalParameters"]
@@ -1005,6 +1175,91 @@ pub fn create_trace_bundle(
     Bundle::sign(&statement, key)
 }
 
+/// Build an unsigned direct input-addressed (`ia/v1`) in-toto Statement v1 /
+/// SLSA Provenance v1 covering all outputs of a derivation in a single claim,
+/// keyed by `nix-ia-drv-modulo` (`hashDerivationModulo`) with signed
+/// `.narinfo` metadata under `subject[i].annotations.nix_narinfo`.
+pub fn build_ia_direct_statement(
+    drv_modulo_hash_hex: &str,
+    outputs: &[IaDirectOutput],
+    invocation: u128,
+    flavor: Option<&str>,
+    version: Option<&str>,
+    builder_id_str: &str,
+) -> Result<Value, Error> {
+    if !is_lowercase_sha256_hex(drv_modulo_hash_hex) {
+        return Err(Error::Invalid("nix-ia-drv-modulo must be 64 lowercase hex chars"));
+    }
+    if outputs.is_empty() {
+        return Err(Error::Invalid("ia/v1 statement requires at least one output"));
+    }
+    let mut subjects = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        if !is_lowercase_sha256_hex(&output.nar_sha256_hex) {
+            return Err(Error::Invalid("nix-nar-sha256 must be 64 lowercase hex chars"));
+        }
+        crate::store_path::extract_store_hash(&output.store_path)
+            .map_err(|_| Error::Invalid("nix-ia-store-path must be a valid /nix/store path"))?;
+        subjects.push(json!({
+            "name": output.name,
+            "digest": {
+                NIX_IA_STORE_PATH: output.store_path,
+                NIX_NAR_SHA256: output.nar_sha256_hex,
+            },
+            "annotations": {
+                "nix_narinfo": serde_json::to_value(&output.narinfo)?,
+            },
+        }));
+    }
+    let mut versions = serde_json::Map::new();
+    if let Some(f) = flavor {
+        versions.insert("nixFlavor".into(), f.into());
+    }
+    if let Some(v) = version {
+        versions.insert("nixVersion".into(), v.into());
+    }
+    Ok(json!({
+        "_type": STATEMENT_TYPE,
+        "subject": subjects,
+        "predicateType": PREDICATE_TYPE,
+        "predicate": {
+            "buildDefinition": {
+                "buildType": IA_DIRECT_BUILD_TYPE,
+                "externalParameters": {
+                    "resolvedInput": {"digest": {NIX_IA_DRV_MODULO: drv_modulo_hash_hex}},
+                    "criticalFeatures": [],
+                },
+            },
+            "runDetails": {
+                "builder": {"id": builder_id_str, "version": versions},
+                "metadata": {"invocationId": format!("{invocation:032x}")},
+            },
+        },
+    }))
+}
+
+/// Build and sign a direct input-addressed (`ia/v1`) Sigstore Bundle (v2.0 for
+/// ML-DSA keys, v0.3 for classical keys).
+pub fn create_ia_direct_bundle(
+    drv_modulo_hash_hex: &str,
+    outputs: &[IaDirectOutput],
+    invocation: u128,
+    flavor: Option<&str>,
+    version: Option<&str>,
+    key: &LautSigningKey,
+) -> Result<Bundle, Error> {
+    let bid = builder_id(&key.verifying_key())?;
+    let statement = build_ia_direct_statement(
+        drv_modulo_hash_hex,
+        outputs,
+        invocation,
+        flavor,
+        version,
+        &bid,
+    )?;
+    Bundle::sign(&statement, key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,7 +1310,7 @@ mod tests {
             ed25519_fixture(),
         ] {
             let expected_media = if key.is_post_quantum() {
-                BUNDLE_V2_TYPE
+                DSSE_MEDIA_TYPE
             } else {
                 BUNDLE_V03_TYPE
             };
@@ -1095,6 +1350,9 @@ mod tests {
             // Exact payload bytes are signed; pretty-printing breaks verification.
             let mut altered = parsed.clone();
             match &mut altered {
+                Bundle::Dsse(env) => {
+                    env.payload = encode(serde_json::to_vec_pretty(&statement).unwrap());
+                }
                 Bundle::V2(b) => {
                     b.payload.payload = encode(serde_json::to_vec_pretty(&statement).unwrap());
                 }
@@ -1137,12 +1395,36 @@ mod tests {
 
     #[test]
     fn bundle_v2_schema_domain_separation_and_ambiguous_containers() {
+        // Direct ML-DSA-65 uses plain DSSE v1 with sha256:<spki-fp> keyid.
         let (key65, bundle65) = mldsa65_fixture();
-        let raw = serde_json::to_value(&bundle65).unwrap();
-        assert_eq!(raw["mediaType"], BUNDLE_V2_TYPE);
-        assert!(raw["verificationMaterial"]["publicKey"]["signature"]["signature"].is_string());
-        assert_eq!(raw["payload"]["payloadType"], PAYLOAD_TYPE);
-        assert!(raw.get("dsseEnvelope").is_none());
+        let raw_dsse = serde_json::to_value(&bundle65).unwrap();
+        assert!(raw_dsse.get("mediaType").is_none());
+        assert_eq!(raw_dsse["payloadType"], PAYLOAD_TYPE);
+        assert_eq!(
+            raw_dsse["signatures"][0]["keyid"],
+            dsse_key_id(&key65.verifying_key()).unwrap()
+        );
+        assert_eq!(
+            bundle65.key_routing_hint(),
+            KeyRoutingHint::SpkiSha256(key65.verifying_key().spki_sha256().unwrap())
+        );
+
+        // Construct a Bundle v2.0 publicKey fixture directly to exercise v2.0 schema rules.
+        let payload_bytes = bundle65.payload_bytes().unwrap();
+        let pae65 = pae(PAYLOAD_TYPE, &payload_bytes);
+        let v2_sig65 = key65.sign_mldsa(&v2_direct_signing_bytes(&pae65)).unwrap();
+        let raw = json!({
+            "mediaType": BUNDLE_V2_TYPE,
+            "verificationMaterial": {
+                "publicKey": {
+                    "signature": {"signature": encode(&v2_sig65)}
+                }
+            },
+            "payload": {
+                "payloadType": PAYLOAD_TYPE,
+                "payload": encode(&payload_bytes),
+            }
+        });
 
         // Optional RFC 3161 timestamps in v2 publicKey round-trip untouched.
         let mut with_ts = raw.clone();
@@ -1171,43 +1453,63 @@ mod tests {
         assert!(parse_bundle(&serde_json::to_vec(&unknown).unwrap()).is_err());
 
         // Domain separation: an ML-DSA-44 signature over c2sp.org/idleaf-tlog
-        // cannot verify as a direct sigstore.dev/v1 publicKey bundle!
+        // cannot verify as a direct plain DSSE v1 envelope OR as a direct v2.0 publicKey bundle!
         let (key44, bundle44) = mldsa44_fixture();
+        let payload44 = bundle44.payload_bytes().unwrap();
         let pae_bytes = bundle44.signing_bytes().unwrap();
         let msg: [u8; 32] = Sha256::digest(&pae_bytes).into();
         let raw_pub = key44.verifying_key().raw_mldsa44_bytes().unwrap();
         let prefix = idleaf_prefix_mldsa44(&raw_pub, &msg, None);
         let logged_sig = key44.sign_mldsa(&idleaf_signing_bytes(&prefix)).unwrap();
 
-        let mut downgraded = bundle44.clone();
-        if let Bundle::V2(ref mut v2) = downgraded {
-            v2.verification_material = VerificationMaterialV2::PublicKey(PublicKeyV2 {
+        let mut dsse_downgraded = bundle44.clone();
+        if let Bundle::Dsse(ref mut env) = dsse_downgraded {
+            env.signatures[0].sig = encode(&logged_sig);
+        }
+        assert!(
+            dsse_downgraded.verify(&key44.verifying_key()).is_err(),
+            "logged idleaf-tlog signature must not verify as direct DSSE v1"
+        );
+
+        let v2_downgraded = Bundle::V2(BundleV2 {
+            media_type: BUNDLE_V2_TYPE.into(),
+            verification_material: VerificationMaterialV2::PublicKey(PublicKeyV2 {
                 timestamps: None,
                 signature: SignatureV2 {
                     signature: encode(&logged_sig),
                 },
-            });
-        }
+            }),
+            payload: PayloadV2 {
+                payload_type: PAYLOAD_TYPE.into(),
+                payload: encode(&payload44),
+            },
+        });
         assert!(
-            downgraded.verify(&key44.verifying_key()).is_err(),
+            v2_downgraded.verify(&key44.verifying_key()).is_err(),
             "logged idleaf-tlog signature must not verify as direct sigstore.dev/v1"
         );
 
-        // And a direct signature cannot verify as a logged transparencyLogProof bundle!
+        // And a direct DSSE signature cannot verify as a logged transparencyLogProof bundle!
         let direct_sig = bundle44.signature().unwrap();
         let fake_proof = format!("{TLOG_PROOF_V1_HEADER}\nindex 0\n\norigin\n1\nAAAA\n\n— origin AAAA\n");
-        if let Bundle::V2(ref mut v2) = downgraded {
-            v2.verification_material =
-                VerificationMaterialV2::TransparencyLogProof(TransparencyLogProofV2 {
+        let v2_fake_logged = Bundle::V2(BundleV2 {
+            media_type: BUNDLE_V2_TYPE.into(),
+            verification_material: VerificationMaterialV2::TransparencyLogProof(
+                TransparencyLogProofV2 {
                     proof: encode(fake_proof.as_bytes()),
                     signature: SignatureV2 {
                         signature: encode(&direct_sig),
                     },
-                });
-        }
+                },
+            ),
+            payload: PayloadV2 {
+                payload_type: PAYLOAD_TYPE.into(),
+                payload: encode(&payload44),
+            },
+        });
         assert!(
-            downgraded.verify(&key44.verifying_key()).is_err(),
-            "direct sigstore.dev/v1 signature must not verify as logged idleaf-tlog"
+            v2_fake_logged.verify(&key44.verifying_key()).is_err(),
+            "direct DSSE signature must not verify as logged idleaf-tlog"
         );
     }
 
@@ -1342,10 +1644,10 @@ mod tests {
                     .unwrap()
                     .remove("criticalFeatures");
                 let mut tampered = signed;
-                let Bundle::V2(ref mut v2) = tampered else {
+                let Bundle::Dsse(ref mut env) = tampered else {
                     unreachable!()
                 };
-                v2.payload.payload = encode(serde_json::to_vec(&stripped).unwrap());
+                env.payload = encode(serde_json::to_vec(&stripped).unwrap());
                 assert!(tampered.verify(&key.verifying_key()).is_err());
             }
         }
@@ -1361,20 +1663,13 @@ mod tests {
                 features.clone();
             assert!(Bundle::sign(&statement, &key).is_err(), "{features}");
             let mut malformed = bundle.clone();
-            let Bundle::V2(ref mut v2) = malformed else {
+            let Bundle::Dsse(ref mut env) = malformed else {
                 unreachable!()
             };
             let bytes = serde_json::to_vec(&statement).unwrap();
-            v2.payload.payload = encode(&bytes);
-            let sig = key
-                .sign_mldsa(&v2_direct_signing_bytes(&pae(PAYLOAD_TYPE, &bytes)))
-                .unwrap();
-            v2.verification_material = VerificationMaterialV2::PublicKey(PublicKeyV2 {
-                timestamps: None,
-                signature: SignatureV2 {
-                    signature: encode(sig),
-                },
-            });
+            env.payload = encode(&bytes);
+            let sig = key.sign_mldsa(&pae(PAYLOAD_TYPE, &bytes)).unwrap();
+            env.signatures[0].sig = encode(sig);
             assert!(matches!(
                 malformed.verify(&key.verifying_key()),
                 Err(Error::Invalid(_))
@@ -1614,7 +1909,7 @@ mod tests {
         assert!(attach_nitro_attestation(&mut statement, cose).is_err());
 
         let bundle = Bundle::sign(&statement, &key).unwrap();
-        assert_eq!(bundle.media_type(), BUNDLE_V2_TYPE);
+        assert_eq!(bundle.media_type(), DSSE_MEDIA_TYPE);
         let verified = bundle.verify(&key.verifying_key()).unwrap();
         assert_eq!(
             extract_nitro_attestation(&verified).unwrap().as_deref(),
@@ -1633,5 +1928,87 @@ mod tests {
             .unwrap()
             .push(second);
         assert!(extract_nitro_attestation(&dup).is_err());
+    }
+
+    #[test]
+    fn ia_direct_bundle_round_trip_with_narinfo_for_all_algorithms() {
+        let drv_modulo = "a".repeat(64);
+        let nar_hex_out = "b".repeat(64);
+        let nar_hex_dev = "c".repeat(64);
+        let out_path = format!("/nix/store/{}-pkg", "0".repeat(32));
+        let dev_path = format!("/nix/store/{}-pkg-dev", "1".repeat(32));
+        let outputs = vec![
+            IaDirectOutput {
+                name: "out".into(),
+                store_path: out_path.clone(),
+                nar_sha256_hex: nar_hex_out.clone(),
+                narinfo: NarInfoMetadata {
+                    nar_size: 4096,
+                    references: vec![format!("{}-pkg", "0".repeat(32))],
+                    deriver: Some(format!("{}-pkg.drv", "2".repeat(32))),
+                    url: Some("nar/0000.nar.xz".into()),
+                    compression: Some("xz".into()),
+                    file_hash: Some(format!("sha256:{}", "d".repeat(64))),
+                    file_size: Some(1024),
+                    ca: None,
+                },
+            },
+            IaDirectOutput {
+                name: "dev".into(),
+                store_path: dev_path.clone(),
+                nar_sha256_hex: nar_hex_dev.clone(),
+                narinfo: NarInfoMetadata {
+                    nar_size: 512,
+                    references: vec![],
+                    deriver: Some(format!("{}-pkg.drv", "2".repeat(32))),
+                    url: Some("nar/1111.nar.xz".into()),
+                    compression: Some("xz".into()),
+                    file_hash: Some(format!("sha256:{}", "e".repeat(64))),
+                    file_size: Some(256),
+                    ca: None,
+                },
+            },
+        ];
+
+        for (key, expected_media_type) in [
+            (mldsa65_from_seed([0x65; 32]), DSSE_MEDIA_TYPE),
+            (mldsa44_from_seed([0x44; 32]), DSSE_MEDIA_TYPE),
+            (
+                LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng)),
+                BUNDLE_V03_TYPE,
+            ),
+            (
+                LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[9; 32])),
+                BUNDLE_V03_TYPE,
+            ),
+        ] {
+            let bundle = create_ia_direct_bundle(
+                &drv_modulo,
+                &outputs,
+                99,
+                Some("nix"),
+                Some("2.37"),
+                &key,
+            )
+            .unwrap();
+            assert_eq!(bundle.media_type(), expected_media_type);
+            let stmt = bundle.verify(&key.verifying_key()).unwrap();
+            assert!(is_ia_direct(&stmt));
+            assert!(!from_ia(&stmt));
+            assert_eq!(nix_ia_drv_modulo(&stmt), Some(drv_modulo.as_str()));
+            assert_eq!(nix_input_hash(&stmt), None);
+            assert_eq!(nix_ia_output_path(&stmt["subject"][0]), Some(out_path.as_str()));
+            assert_eq!(nix_nar_sha256(&stmt["subject"][0]), Some(nar_hex_out.as_str()));
+            assert_eq!(nix_ia_output_path(&stmt["subject"][1]), Some(dev_path.as_str()));
+            assert_eq!(
+                stmt["subject"][0]["annotations"]["nix_narinfo"]["url"],
+                "nar/0000.nar.xz"
+            );
+            assert_eq!(
+                stmt["subject"][0]["annotations"]["nix_narinfo"]["narSize"],
+                4096
+            );
+            assert!(claim_commitment(&stmt).is_ok());
+        }
     }
 }

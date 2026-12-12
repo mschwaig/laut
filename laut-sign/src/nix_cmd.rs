@@ -171,6 +171,76 @@ pub fn output_hash_from_disk(out_path: &str) -> Result<String, Error> {
     Ok(raw.trim().to_owned())
 }
 
+/// Basic store path metadata needed to populate signed `nix_narinfo`
+/// annotations in `ia/v1` bundles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorePathMeta {
+    pub nar_size: u64,
+    /// Sorted store-path basenames (`<hash>-<name>`), matching `.narinfo` `References`.
+    pub references: Vec<String>,
+    /// Store-path basename (`<hash>-<name>.drv`) when known.
+    pub deriver: Option<String>,
+}
+
+/// Query NAR size, references, and deriver for a valid local store path via
+/// `nix-store --query` (works across Nix versions without experimental flags).
+pub fn query_path_meta(out_path: &str) -> Result<StorePathMeta, Error> {
+    let size_raw = run_utf8(
+        "nix-store",
+        &["--query", "--size", out_path],
+        "nix-store --query --size",
+    )?;
+    let nar_size: u64 = size_raw.trim().parse().map_err(|e| Error::Derivation {
+        path: out_path.to_owned(),
+        reason: format!("invalid --size output {size_raw:?}: {e}"),
+    })?;
+
+    let refs_raw = run_utf8(
+        "nix-store",
+        &["--query", "--references", out_path],
+        "nix-store --query --references",
+    )?;
+    let mut references: Vec<String> = refs_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|p| {
+            p.strip_prefix("/nix/store/")
+                .unwrap_or(p)
+                .to_owned()
+        })
+        .collect();
+    references.sort();
+
+    let deriver_raw = run_utf8(
+        "nix-store",
+        &["--query", "--deriver", out_path],
+        "nix-store --query --deriver",
+    )?;
+    let trimmed_drv = deriver_raw.trim();
+    let deriver = if trimmed_drv.is_empty() || trimmed_drv == "unknown-deriver" {
+        None
+    } else {
+        Some(
+            trimmed_drv
+                .strip_prefix("/nix/store/")
+                .unwrap_or(trimmed_drv)
+                .to_owned(),
+        )
+    };
+
+    Ok(StorePathMeta {
+        nar_size,
+        references,
+        deriver,
+    })
+}
+
+/// Serialize a local store path as an uncompressed NAR via `nix-store --dump`.
+pub fn dump_nar(out_path: &str) -> Result<Vec<u8>, Error> {
+    run("nix-store", &["--dump", out_path])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

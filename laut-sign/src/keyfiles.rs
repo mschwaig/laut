@@ -249,6 +249,11 @@ impl LautVerifyingKey {
         }
     }
 
+    /// Raw 32-byte SHA-256 of DER SubjectPublicKeyInfo.
+    pub fn spki_sha256(&self) -> Result<[u8; 32], Error> {
+        Ok(Sha256::digest(self.spki_der()?).into())
+    }
+
     /// Lowercase hex SHA-256 of DER SubjectPublicKeyInfo.
     pub fn spki_fingerprint(&self) -> Result<String, Error> {
         Ok(thumbprint::spki_fingerprint(&self.spki_der()?))

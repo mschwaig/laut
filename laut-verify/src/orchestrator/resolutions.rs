@@ -49,7 +49,53 @@ impl<B: Backend> Orchestrator<B> {
             return Ok(result);
         }
 
-        // Recurse first; if any dep can't be resolved, this udrv is unresolvable.
+        self.add_unresolved_to_facts(udrv);
+
+        // In IA mode, check for direct unresolved `ia/v1` signatures signed by
+        // `KeyLegacy` keys before recursing into upstream dependencies: a
+        // legacy signature grounds this derivation on its own even when
+        // upstream derivations have no `synthetic-ia/v1` traces.
+        if matches!(self.regime, Regime::Ia) && !self.legacy_trusted_keys.is_empty() {
+            if let Ok(drv_modulo_hash) = self.compute_ia_drv_modulo(&udrv.drv_path) {
+                let ia_sigs = self.fetch_and_verify_ia_direct_signatures(&drv_modulo_hash)?;
+                if !ia_sigs.is_empty() {
+                    let legacy_rdrv = format!("ia-direct:{drv_modulo_hash}");
+                    self.add_resolved_to_facts(udrv, &legacy_rdrv, &BTreeMap::new());
+                    for (payload, kid) in ia_sigs {
+                        let subjects = payload["subject"].as_array().expect("validated subjects");
+                        let mut outputs: BTreeMap<UnresolvedOutput, String> = BTreeMap::new();
+                        let mut consistent = true;
+                        for subject in subjects {
+                            let output_name =
+                                subject["name"].as_str().expect("validated output name");
+                            let path = laut_sign::attestation::nix_ia_output_path(subject)
+                                .expect("validated nix-ia-store-path");
+                            let nar_sha256 = laut_sign::attestation::nix_nar_sha256(subject)
+                                .expect("validated nix-nar-sha256");
+                            let Some(udrv_output) = udrv.outputs.get(output_name) else {
+                                consistent = false;
+                                break;
+                            };
+                            if udrv_output.unresolved_path != path {
+                                consistent = false;
+                                break;
+                            }
+                            outputs.insert(
+                                udrv_output.clone(),
+                                format!("{path} (nar:sha256:{nar_sha256})"),
+                            );
+                        }
+                        if consistent && !outputs.is_empty() {
+                            self.add_claim_to_facts(&legacy_rdrv, &kid, &outputs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recurse first; if any dep can't be resolved, this udrv has no
+        // resolved (`ca/v1` / `synthetic-ia/v1`) resolutions (though any
+        // `ia/v1` legacy claims recorded above remain in `self.facts`).
         let mut dep_resolutions: Vec<(Arc<UnresolvedDerivation>, Vec<TrustlesslyResolvedDerivation>)> =
             Vec::with_capacity(udrv.inputs.len());
         for input in &udrv.inputs {
@@ -61,8 +107,6 @@ impl<B: Backend> Orchestrator<B> {
             }
             dep_resolutions.push((input.derivation.clone(), child));
         }
-
-        self.add_unresolved_to_facts(udrv);
 
         let mut plausible: Vec<TrustlesslyResolvedDerivation> = Vec::new();
         let mut seen_resolution_hashes: HashSet<String> = HashSet::new();

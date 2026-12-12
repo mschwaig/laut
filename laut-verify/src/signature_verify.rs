@@ -10,24 +10,31 @@ use laut_sign::transparency::LogTrust;
 use crate::nitro::{self, VerificationTime};
 use crate::trust_model::{AttestationPolicy, TrustedKey};
 
-/// The serialized bundles `cache` holds for `input_hash`. A miss, an
-/// unreachable cache, an oversized object, and a malformed document all yield
-/// none, so one bad cache doesn't fail the whole verification.
-pub fn fetch_remote_signatures(cache: &CacheTransport, input_hash: &str) -> Vec<String> {
+/// The serialized bundles `cache` holds for `input_hash` under `input_scheme`.
+/// A miss, an unreachable cache, an oversized object, and a malformed document
+/// all yield none, so one bad cache doesn't fail the whole verification.
+pub fn fetch_remote_signatures_for_scheme(
+    cache: &CacheTransport,
+    input_scheme: &str,
+    input_hash: &str,
+) -> Vec<String> {
     let body = match cache {
-        CacheTransport::Http(base_url) => fetch_http_traces(base_url, input_hash),
-        CacheTransport::File(dir) => cache::read_file_traces(dir, input_hash).ok().flatten(),
+        CacheTransport::Http(base_url) => fetch_http_traces(base_url, input_scheme, input_hash),
+        CacheTransport::File(dir) => cache::read_file_traces_for_scheme(dir, input_scheme, input_hash)
+            .ok()
+            .flatten(),
     };
     body.map(|b| cache::parse_signatures(&b)).unwrap_or_default()
 }
 
+/// The serialized bundles `cache` holds for `input_hash` under `nix-ca-rdrv`.
+pub fn fetch_remote_signatures(cache: &CacheTransport, input_hash: &str) -> Vec<String> {
+    fetch_remote_signatures_for_scheme(cache, attestation::NIX_RESOLVED_INPUT, input_hash)
+}
+
 /// `base_url` is canonical (see `CacheTransport::Http`).
-fn fetch_http_traces(base_url: &str, input_hash: &str) -> Option<Vec<u8>> {
-    let url = format!(
-        "{}/{}",
-        base_url,
-        cache::trace_path(attestation::NIX_RESOLVED_INPUT, input_hash)
-    );
+fn fetch_http_traces(base_url: &str, input_scheme: &str, input_hash: &str) -> Option<Vec<u8>> {
+    let url = format!("{}/{}", base_url, cache::trace_path(input_scheme, input_hash));
     let resp = ureq::get(&url).call().ok()?;
     let mut buf = Vec::new();
     resp.into_reader()
@@ -40,12 +47,30 @@ fn fetch_http_traces(base_url: &str, input_hash: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Verify a serialized Sigstore v0.3 bundle against the configured trusted
-/// keys, enforce critical-feature and Nix-identity admission, and (if
-/// required) verify its Rekor v2 transparency-log inclusion proof.
+/// Filter `trusted_keys` using the envelope's non-authoritative key-routing
+/// hint (O(1) lookup when a structured SPKI SHA-256 hint is present; tries all
+/// keys when omitted).
+fn candidate_keys<'a>(
+    bundle: &attestation::Bundle,
+    trusted_keys: &'a [TrustedKey],
+) -> Vec<&'a TrustedKey> {
+    match bundle.key_routing_hint() {
+        attestation::KeyRoutingHint::Absent => trusted_keys.iter().collect(),
+        attestation::KeyRoutingHint::Unmatched => Vec::new(),
+        attestation::KeyRoutingHint::SpkiSha256(hint) => trusted_keys
+            .iter()
+            .filter(|tk| tk.key.spki_sha256().ok() == Some(hint))
+            .collect(),
+    }
+}
+
+/// Verify a serialized bundle (plain DSSE v1, Sigstore v2.0, or Sigstore v0.3)
+/// against the configured trusted keys, enforce critical-feature and
+/// Nix-identity admission, and (if required) verify its Rekor v2
+/// transparency-log inclusion proof.
 ///
 /// The returned identity is supplied by the caller's trust configuration,
-/// never by unsigned DSSE hints or by a log's admission policy.
+/// never by unsigned hints or by a log's admission policy.
 pub fn verify_resolved_trace_signature(
     input_hash: &str,
     serialized: &str,
@@ -53,7 +78,7 @@ pub fn verify_resolved_trace_signature(
     log_requirement: Option<&LogTrust>,
 ) -> Option<(serde_json::Value, String)> {
     let bundle = parse_bundle(serialized.as_bytes()).ok()?;
-    for trusted in trusted_keys {
+    for trusted in candidate_keys(&bundle, trusted_keys) {
         let Ok(statement) = bundle.verify(&trusted.key) else {
             continue;
         };
@@ -63,6 +88,9 @@ pub fn verify_resolved_trace_signature(
             .as_array()
             .is_some_and(|features| !features.is_empty())
         {
+            return None;
+        }
+        if attestation::is_ia_direct(&statement) {
             return None;
         }
         if attestation::nix_input_hash(&statement) != Some(input_hash) {
@@ -83,6 +111,57 @@ pub fn verify_resolved_trace_signature(
         }
         if let Some(policy) = &trusted.attestation {
             verify_hardware_attestation(&statement, input_hash, policy)?;
+        }
+        return Some((statement, trusted.kid.clone()));
+    }
+    None
+}
+
+/// Verify a serialized Sigstore bundle (v2.0 or v0.3) for a direct
+/// input-addressed (`ia/v1`) derivation keyed by `drv_modulo_hash`
+/// (`nix-ia-drv-modulo`).
+///
+/// Callers must pass only `KeyLegacy`-authorized keys: `ia/v1` commits to an
+/// unresolved derivation hash and therefore carries legacy-flavor semantics.
+pub fn verify_ia_direct_trace_signature(
+    drv_modulo_hash: &str,
+    serialized: &str,
+    legacy_trusted_keys: &[TrustedKey],
+    log_requirement: Option<&LogTrust>,
+) -> Option<(serde_json::Value, String)> {
+    let bundle = parse_bundle(serialized.as_bytes()).ok()?;
+    for trusted in candidate_keys(&bundle, legacy_trusted_keys) {
+        let Ok(statement) = bundle.verify(&trusted.key) else {
+            continue;
+        };
+        if statement["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"]
+            .as_array()
+            .is_some_and(|features| !features.is_empty())
+        {
+            return None;
+        }
+        if !attestation::is_ia_direct(&statement) {
+            return None;
+        }
+        if attestation::nix_ia_drv_modulo(&statement) != Some(drv_modulo_hash) {
+            return None;
+        }
+        if statement["subject"]
+            .as_array()
+            .expect("validated subjects")
+            .iter()
+            .any(|subject| {
+                attestation::nix_ia_output_path(subject).is_none()
+                    || attestation::nix_nar_sha256(subject).is_none()
+            })
+        {
+            return None;
+        }
+        if log_requirement.is_some_and(|trust| trust.verify(&bundle, &trusted.key).is_err()) {
+            return None;
+        }
+        if let Some(policy) = &trusted.attestation {
+            verify_hardware_attestation(&statement, drv_modulo_hash, policy)?;
         }
         return Some((statement, trusted.kid.clone()));
     }
@@ -172,6 +251,9 @@ mod tests {
                     .is_none()
             );
             match &mut bundle {
+                attestation::Bundle::Dsse(env) => {
+                    env.signatures[0].sig = attestation::encode([0; 64]);
+                }
                 attestation::Bundle::V2(v2) => {
                     v2.verification_material =
                         attestation::VerificationMaterialV2::PublicKey(attestation::PublicKeyV2 {
@@ -195,6 +277,75 @@ mod tests {
                 .is_none()
             );
         }
+
+        // Plain DSSE keyid routing: omitted keyid falls back, unknown keyid
+        // skips, and spoofing a trusted key's keyid still fails crypto verification.
+        let hash = "0".repeat(32);
+        let k1 = laut_sign::keyfiles::mldsa65_from_seed([0x65; 32]);
+        let k2 = laut_sign::keyfiles::mldsa65_from_seed([0x66; 32]);
+        let trusted1 = trusted_entry("k1", &k1);
+        let dsse1 = attestation::create_trace_bundle(
+            &hash,
+            None,
+            &json!({"out": {"path": format!("/nix/store/{hash}-test"), "hash": format!("sha256:{}", "0".repeat(52))}}),
+            &json!({"out": "CgA"}),
+            42,
+            None,
+            None,
+            &k1,
+            false,
+        )
+        .unwrap();
+        let mut omitted = dsse1.clone();
+        if let attestation::Bundle::Dsse(ref mut env) = omitted {
+            env.signatures[0].keyid.clear();
+        }
+        assert!(
+            verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&omitted).unwrap(),
+                &trusted1,
+                None,
+            )
+            .is_some()
+        );
+        let mut wrong_hint = dsse1;
+        if let attestation::Bundle::Dsse(ref mut env) = wrong_hint {
+            env.signatures[0].keyid = attestation::dsse_key_id(&k2.verifying_key()).unwrap();
+        }
+        assert!(
+            verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&wrong_hint).unwrap(),
+                &trusted1,
+                None,
+            )
+            .is_none()
+        );
+        let mut spoofed = attestation::create_trace_bundle(
+            &hash,
+            None,
+            &json!({"out": {"path": format!("/nix/store/{hash}-test"), "hash": format!("sha256:{}", "0".repeat(52))}}),
+            &json!({"out": "CgA"}),
+            42,
+            None,
+            None,
+            &k2,
+            false,
+        )
+        .unwrap();
+        if let attestation::Bundle::Dsse(ref mut env) = spoofed {
+            env.signatures[0].keyid = attestation::dsse_key_id(&k1.verifying_key()).unwrap();
+        }
+        assert!(
+            verify_resolved_trace_signature(
+                &hash,
+                &serde_json::to_string(&spoofed).unwrap(),
+                &trusted1,
+                None,
+            )
+            .is_none()
+        );
     }
 
     #[test]

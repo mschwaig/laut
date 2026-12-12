@@ -131,6 +131,44 @@ dependency paths with synthetic CA paths and own output paths with placeholders
 when computing the input hash. Output subjects describe the rewritten contents,
 not the original IA NAR bytes. CA and synthetic IA evidence are not interchangeable.
 
+### Direct IA (Legacy-Flavor Replacement)
+
+Build type: `https://github.com/mschwaig/laut/slsa/build-types/ia/v1`
+
+Replace legacy Nix per-output Ed25519 `.narinfo` signatures for input-addressed
+derivations with a single per-derivation plain DSSE v1.0 envelope (post-quantum
+ML-DSA-65 by default, with `signatures[0].keyid = "sha256:<spki-fp>"` for O(1)
+verify-before-parse key routing; `laut` also supports logged Sigstore Bundle
+v2.0 ML-DSA-44 and classical v0.3 envelopes in the same JSONL collection)
+fitting into a single substitution round-trip without fetching `.narinfo`:
+
+- **Input identity (`resolvedInput.digest["nix-ia-drv-modulo"]`)**: lowercase
+  64-character hexadecimal SHA-256 of Nix's `hashDerivationModulo(drv,
+  maskOutputs=false)` (`derivation::masked::hashInput` in Nix >= 2.34,
+  `Derivation::hash_derivation_modulo` in `nix-compat`). Although this is an
+  *unresolved* input hash rather than a resolved derivation hash, it matches
+  IA store-path cache invalidation across all outputs of a derivation
+  (invariant to mirror/FOD-deriver changes).
+- **Output subjects (`subject[]`)**: one entry per output of the derivation,
+  carrying:
+  - `digest["nix-ia-store-path"]`: the absolute `/nix/store/<hash>-<name>` IA
+    output store path.
+  - `digest["nix-nar-sha256"]`: lowercase 64-character hex SHA-256 of the
+    uncompressed NAR bytes.
+  - `annotations.nix_narinfo`: signed `.narinfo`-equivalent fields so Nix can
+    substitute the output directly without a second `.narinfo` round-trip:
+    `narSize` (integer), `references` (sorted array of `<hash>-<name>` store
+    path basenames), `url` (cache-relative NAR path, e.g. `nar/<nix32>.nar.xz`),
+    `compression` (Nix compression name, e.g. `xz`, `zstd`, `none`), optional
+    `fileHash` (`sha256:<64-hex>`), optional `fileSize` (integer), optional
+    `deriver` (`<hash>-<name>.drv`), and optional `ca`.
+- **Verification semantics**: because `nix-ia-drv-modulo` does not commit to
+  resolved dependency content hashes, `ia/v1` claims are treated as another
+  flavor of legacy signature in `laut verify`: they are admitted **only** for
+  signers configured as `KeyLegacy` leaves in the trust model (terminating
+  dependency grounding at that derivation) and are never accepted as resolved
+  evidence for regular `Key` leaves.
+
 ### Critical Features and Admission
 
 The full signed field is
@@ -340,14 +378,15 @@ Verification checks:
 
 ## Storage and Logging
 
-Trace collections are indexed at `traces/<scheme>/<hash>`. The current signer
-and verifier use `traces/nix-ca-rdrv/<hash>`, where `hash` is the
-corresponding value in the resolved input's digest map. Each collection is one
-JSON Lines object, one complete bundle per line. Conditional create/replacement
-preserves concurrent contributions.
+Signature collections are indexed inside caches at `laut/<scheme>/<hash>`.
+- CA and synthetic-IA resolved traces use `laut/nix-ca-rdrv/<32-char-nixbase32>`.
+- Direct IA (`ia/v1`) bundles use `laut/nix-ia-drv-modulo/<64-char-hex>`.
+
+Each collection is one JSON Lines object, one complete bundle per line.
+Conditional create/replacement preserves concurrent contributions.
 
 Cache URLs name the cache root. The debug corpus uses that same root and scans
-`traces/nix-ca-rdrv/`, requiring a directory listing for HTTP caches.
+`laut/nix-ca-rdrv/`, requiring a directory listing for HTTP caches.
 
 Direct v2.0 bundles carry `verificationMaterial.publicKey` (no log proof);
 logged v2.0 bundles carry `verificationMaterial.transparencyLogProof` with a

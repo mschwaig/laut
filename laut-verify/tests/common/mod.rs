@@ -19,12 +19,12 @@ pub fn signatures_dir() -> PathBuf {
         .join(attestation::NIX_RESOLVED_INPUT)
 }
 
-/// The fixture corpus lives at `<data>/traces/<scheme>/<hash>`, which already
-/// matches the cache layout `<root>/traces/<scheme>/<hash>` under `<data>`.
-/// Symlink `<root>/traces` to `<data>/traces` so the fixtures stay untouched.
+/// The fixture corpus lives at `<data>/traces/<scheme>/<hash>`; symlink
+/// `<root>/laut` to `<data>/traces` so the runtime cache layout
+/// `<root>/laut/<scheme>/<hash>` is exercised without moving the 157 fixtures.
 pub fn fixture_cache_root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    let traces = dir.path().join("traces");
-    std::os::unix::fs::symlink(data_dir().join("traces"), &traces).expect("symlink fixtures");
+    let laut = dir.path().join(laut_sign::cache::CACHE_PREFIX);
+    std::os::unix::fs::symlink(data_dir().join("traces"), &laut).expect("symlink fixtures");
     dir
 }

@@ -11,6 +11,7 @@
   scope ? pkgs.callPackage ../default.nix { },
   laut ? scope.laut,
   laut-sign-only ? scope.laut-sign-only,
+  nixLaut ? null,
   lib ? pkgs.lib,
   pkgsIA ? import nixpkgs-under-test { inherit system; },
   pkgsCA ? import nixpkgs-under-test {
@@ -109,6 +110,11 @@ in
     local-ca = import ./local.nix fullArgs;
     small-sigstore-sign = smallSigstore.sign;
     small-sigstore-verify = smallSigstore.verify;
+  } // lib.optionalAttrs (nixLaut != null) {
+    ia-direct-interop = import ./ia-direct-interop.nix {
+      inherit pkgs system laut nixLaut;
+    };
+  } // {
 
     # Exercises the hash-divergence debug probe end-to-end: reuses the
     # small-ca-sign cache (preimages on), tampers one trace's preimage with a

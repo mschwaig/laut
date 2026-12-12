@@ -44,9 +44,16 @@ pub struct SignArgs {
     pub secret_key_file: PathBuf,
 
     /// Space-separated list of output paths. Falls back to `$OUT_PATHS`
-    /// (which `nix` sets in the post-build hook).
-    #[arg(long, env = "OUT_PATHS")]
+    /// (which `nix` sets in the post-build hook). In `--ia-direct` mode may
+    /// be left empty to sign all outputs declared on the derivation.
+    #[arg(long, env = "OUT_PATHS", default_value = "")]
     pub out_paths: String,
+
+    /// Sign an input-addressed derivation in direct unresolved `ia/v1` mode
+    /// (keyed by `nix-ia-drv-modulo` with signed `.narinfo` metadata) instead
+    /// of synthetic-CA mode.
+    #[arg(long)]
+    pub ia_direct: bool,
 
     /// Embed the resolved ATerm preimage in the signed `laut-debug-preimage`
     /// byproduct. Test/dev only — production signers should keep this off so
@@ -85,8 +92,15 @@ pub struct SignAndUploadArgs {
     pub to: Option<String>,
 
     /// Space-separated list of output paths. Falls back to `$OUT_PATHS`.
-    #[arg(long, env = "OUT_PATHS")]
+    /// In `--ia-direct` mode may be left empty to sign all declared outputs.
+    #[arg(long, env = "OUT_PATHS", default_value = "")]
     pub out_paths: String,
+
+    /// Sign an input-addressed derivation in direct unresolved `ia/v1` mode
+    /// (keyed by `nix-ia-drv-modulo` with signed `.narinfo` metadata,
+    /// uploading uncompressed NARs alongside the bundle when `--to` is set).
+    #[arg(long)]
+    pub ia_direct: bool,
 
     /// Embed the resolved ATerm preimage in the signed `laut-debug-preimage`
     /// byproduct.
@@ -158,7 +172,7 @@ pub struct VerifyArgs {
     /// Cache URL to scan for signer-side debug preimages. When a
     /// resolved-input-hash lookup misses, runs difft against any preimage
     /// with a matching drv-name. Requires the cache to expose a
-    /// `GET /traces/nix-ca-rdrv/` listing endpoint; production caches refuse.
+    /// `GET /laut/nix-ca-rdrv/` listing endpoint; production caches refuse.
     #[arg(long)]
     pub debug_preimage_corpus: Option<String>,
 

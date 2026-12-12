@@ -14,9 +14,12 @@
       url = "github:nikstur/bombon";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Modified Nix (based on NixOS/nix master 41d1a01) implementing laut's
+    # ia/v1 direct input-addressed Sigstore bundle format.
+    nix-laut.url = "github:mschwaig/nix/laut-ia-signatures";
   };
 
-  outputs = { self, nixpkgs, nixpkgs-under-test, bombon }@inputs:
+  outputs = { self, nixpkgs, nixpkgs-under-test, bombon, nix-laut }@inputs:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -24,6 +27,7 @@
       };
       lib = pkgs.lib;
       nix = pkgs.nix;
+      nixLaut = nix-laut.packages.${system}.nix;
       nix-vsbom = bombon.lib.${system}.buildBom nix {
         includeBuildtimeDependencies = true;
       };
@@ -43,14 +47,14 @@
       scope = pkgs.callPackage ./default.nix { nixpkgs = null; };
     in {
       packages.${system} = {
-        inherit nix nix-vsbom test-drv-json;
+        inherit nix nixLaut nix-vsbom test-drv-json;
         inherit (scope) laut laut-sign-only;
         default = scope.laut;
       };
 
 
       checks.${system} = (import ./vm-tests {
-          inherit pkgs nixpkgs-under-test;
+          inherit pkgs nixpkgs-under-test nixLaut;
           inherit (scope) laut;
         }) // {
           rust-tests = scope.laut.override { with-tests = true; };
