@@ -198,20 +198,19 @@ testLib.runTest {
     for h in laut_files:
         assert re.fullmatch(r"[0-9a-f]{64}", h), h
 
-    # Verify each envelope is plain DSSE v1 (ML-DSA-65) with sha256:<spki-fp>
-    # keyid and app's single envelope carries both `out` and `dev` with signed nix_narinfo.
+    # Verify each bundle is Sigstore Bundle v2.0 (ML-DSA-65) and app's single
+    # bundle carries both `out` and `dev` with signed nix_narinfo.
     found_multi = False
     for h in laut_files:
         lines = cache.succeed(f"cat /var/lib/cache/laut/nix-ia-drv-modulo/{h}").strip().splitlines()
-        assert len(lines) == 1, f"expected 1 ML-DSA-65 DSSE v1 line, got {len(lines)}"
-        env = json.loads(lines[0])
-        assert "mediaType" not in env, env
-        assert env["payloadType"] == "application/vnd.in-toto+json", env["payloadType"]
-        assert len(env["signatures"]) == 1, env["signatures"]
-        assert re.fullmatch(r"sha256:[0-9a-f]{64}", env["signatures"][0]["keyid"]), env["signatures"][0]["keyid"]
-        sig_bytes = base64.b64decode(env["signatures"][0]["sig"])
+        assert len(lines) == 1, f"expected 1 ML-DSA-65 v2.0 bundle line, got {len(lines)}"
+        bundle = json.loads(lines[0])
+        assert bundle["mediaType"] == "application/vnd.dev.sigstore.bundle.v2.0+json", bundle["mediaType"]
+        assert "dsseEnvelope" not in bundle
+        pk = bundle["verificationMaterial"]["publicKey"]
+        sig_bytes = base64.b64decode(pk["signature"]["signature"])
         assert len(sig_bytes) == 3309, f"expected 3309-byte ML-DSA-65 sig, got {len(sig_bytes)}"
-        stmt = json.loads(base64.b64decode(env["payload"]))
+        stmt = json.loads(base64.b64decode(bundle["payload"]["payload"]))
         assert stmt["predicate"]["buildDefinition"]["buildType"] == "https://github.com/mschwaig/laut/slsa/build-types/ia/v1"
         names = {s["name"] for s in stmt["subject"]}
         if names == {"out", "dev"}:
@@ -221,7 +220,7 @@ testLib.runTest {
                 assert ni["url"].startswith("nar/")
                 assert ni["narSize"] > 0
                 assert "compression" in ni
-    assert found_multi, "expected one envelope covering both out and dev of app"
+    assert found_multi, "expected one bundle covering both out and dev of app"
 
     # 1a. New Nix verifier substitutes BOTH app.out and app.dev (plus dep)
     # trusting ONLY nix-mldsa65! Local building is disabled (--max-jobs 0).
@@ -272,8 +271,8 @@ testLib.runTest {
     laut_signed_from_nix_key = builder.succeed(
         f"laut sign --ia-direct --secret-key-file /tmp/nix-mldsa65.key {dep_drv}"
     ).strip()
-    parsed_laut_dsse = json.loads(laut_signed_from_nix_key)
-    assert "mediaType" not in parsed_laut_dsse and parsed_laut_dsse["payloadType"] == "application/vnd.in-toto+json"
+    parsed_laut_v2 = json.loads(laut_signed_from_nix_key)
+    assert parsed_laut_v2["mediaType"] == "application/vnd.dev.sigstore.bundle.v2.0+json"
 
     # =========================================================================
     # Scenario 2: `laut generate-key` (default ML-DSA-65, seed-only PKCS#8 PEM)
@@ -363,16 +362,16 @@ testLib.runTest {
         f"--option trusted-public-keys '{wrong_pub}'"
     )
 
-    # 3b. Tampered DSSE signature must fail on both Nix and laut.
+    # 3b. Tampered v2.0 signature must fail on both Nix and laut.
     for h in laut_files:
         raw_lines = cache.succeed(f"cat /var/lib/cache/laut/nix-ia-drv-modulo/{h}").strip().splitlines()
         out_lines = []
         for raw in raw_lines:
             b = json.loads(raw)
-            if "mediaType" not in b and "signatures" in b:
-                sig = bytearray(base64.b64decode(b["signatures"][0]["sig"]))
+            if b.get("mediaType") == "application/vnd.dev.sigstore.bundle.v2.0+json":
+                sig = bytearray(base64.b64decode(b["verificationMaterial"]["publicKey"]["signature"]["signature"]))
                 sig[0] ^= 0xFF
-                b["signatures"][0]["sig"] = base64.b64encode(bytes(sig)).decode()
+                b["verificationMaterial"]["publicKey"]["signature"]["signature"] = base64.b64encode(bytes(sig)).decode()
             out_lines.append(json.dumps(b, separators=(",", ":")))
         tampered = "\n".join(out_lines) + "\n"
         cache.succeed(f"cat > /var/lib/cache/laut/nix-ia-drv-modulo/{h} <<'EOF'\n{tampered}EOF")

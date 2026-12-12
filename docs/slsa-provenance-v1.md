@@ -136,11 +136,10 @@ not the original IA NAR bytes. CA and synthetic IA evidence are not interchangea
 Build type: `https://github.com/mschwaig/laut/slsa/build-types/ia/v1`
 
 Replace legacy Nix per-output Ed25519 `.narinfo` signatures for input-addressed
-derivations with a single per-derivation plain DSSE v1.0 envelope (post-quantum
-ML-DSA-65 by default, with `signatures[0].keyid = "sha256:<spki-fp>"` for O(1)
-verify-before-parse key routing; `laut` also supports logged Sigstore Bundle
-v2.0 ML-DSA-44 and classical v0.3 envelopes in the same JSONL collection)
-fitting into a single substitution round-trip without fetching `.narinfo`:
+derivations with a single per-derivation Sigstore Bundle v2.0 (post-quantum
+ML-DSA-65 by default; `laut` also supports logged v2.0 ML-DSA-44 and classical
+v0.3 envelopes in the same JSONL collection) fitting into a single substitution
+round-trip without fetching `.narinfo`:
 
 - **Input identity (`resolvedInput.digest["nix-ia-drv-modulo"]`)**: lowercase
   64-character hexadecimal SHA-256 of Nix's `hashDerivationModulo(drv,

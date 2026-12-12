@@ -209,9 +209,6 @@ impl LogTrust {
     /// At least one inclusion proof must verify under an explicitly trusted log.
     pub fn verify(&self, bundle: &Bundle, signer: &LautVerifyingKey) -> Result<(), Error> {
         match bundle {
-            Bundle::Dsse(_) => Err(Error::Invalid(
-                "direct DSSE envelope has no transparency log proof",
-            )),
             Bundle::V2(v2) => {
                 for log in &self.logs {
                     if log.verify_v2_proof(v2, signer).is_ok() {

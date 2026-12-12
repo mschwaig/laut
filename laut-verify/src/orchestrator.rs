@@ -685,7 +685,7 @@ mod tests {
             &sk,
         )
         .unwrap();
-        assert_eq!(bundle.media_type(), attestation::DSSE_MEDIA_TYPE);
+        assert_eq!(bundle.media_type(), attestation::BUNDLE_V2_TYPE);
         let serialized = serde_json::to_string(&bundle).unwrap();
 
         // Store the bundle in a file:// cache under `laut/nix-ia-drv-modulo/<hash>`.

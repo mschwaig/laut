@@ -172,12 +172,12 @@ let
       builder.succeed(f"laut sign {drv} --out-paths '{outputs}' --secret-key-file /tmp/p384.key --rekor http://rekor --trusted-root /etc/sigstore/log-root.json > /tmp/p384-logged.json")
       builder.succeed("laut-interop /etc/sigstore/log-root.json /tmp/p384-logged.json /tmp/p384.key.public logged")
 
-      # Inspect recorded logged Bundle v2.0 + direct plain DSSE v1 lines in the cache.
+      # Inspect recorded Sigstore Bundle v2.0 lines (both logged and direct) in the cache.
       assert cache.succeed("ls -A /var/lib/cache/laut").split() == ["nix-ca-rdrv"]
       lines = [json.loads(line) for line in cache.succeed(f"cat {trace_dir}/*").splitlines() if line.strip()]
-      logged_v2 = [b for b in lines if b.get("mediaType") == "application/vnd.dev.sigstore.bundle.v2.0+json" and "transparencyLogProof" in b.get("verificationMaterial", {})]
-      direct_dsse = [b for b in lines if "mediaType" not in b and "signatures" in b]
-      assert len(logged_v2) == 2 and len(direct_dsse) == 2, (len(logged_v2), len(direct_dsse))
+      logged_v2 = [b for b in lines if "transparencyLogProof" in b["verificationMaterial"]]
+      direct_v2 = [b for b in lines if "publicKey" in b["verificationMaterial"]]
+      assert len(logged_v2) == 2 and len(direct_v2) == 2, (len(logged_v2), len(direct_v2))
 
       recorded = logged_v2[0]
       assert recorded["mediaType"] == "application/vnd.dev.sigstore.bundle.v2.0+json"
@@ -199,7 +199,7 @@ let
       assert proof_text.startswith("c2sp.org/tlog-proof@v1\n"), proof_text[:80]
       wire_bytes = lambda value: len(json.dumps(value, separators=(",", ":")).encode())
       print("sample logged v2.0 ML-DSA-44 bundle bytes (with debug preimage):", wire_bytes(recorded))
-      print("sample direct DSSE v1 ML-DSA-65 envelope bytes (with debug preimage):", wire_bytes(direct_dsse[0]))
+      print("sample direct v2.0 ML-DSA-65 bundle bytes (with debug preimage):", wire_bytes(direct_v2[0]))
 
       # Stopping the identity log must not silently turn logged publication into direct.
       before = cache.succeed(f"sha256sum {trace_dir}/*")
