@@ -94,16 +94,17 @@ in
         {
           threshold = 2;
           of = [
-            { key = "builderA:ecdsa-p384:<base64-spki>"; }
-            { key = "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M="; }
+            { key = "builderA:ml-dsa-65:<base64-spki>"; }
+            { key = "builderB:ml-dsa-44:<base64-spki>"; }
           ];
         }
       '';
       description = ''
-        Trust model: a `{ key = "..."; }` leaf (tagged ECDSA P-384, SPKI PEM,
-        or Nix Ed25519), a `{ key_legacy = "..."; }` leaf (only as a direct
-        child of a top-level `threshold = 1`), a `{ generated = true; }` leaf
-        (the key `services.laut.sign` generated on this host), or
+        Trust model: a `{ key = "..."; }` leaf (RFC 9881 SPKI PEM or tagged
+        `ml-dsa-65` / `ml-dsa-44` / `ecdsa-p384`, or Nix Ed25519), a
+        `{ key_legacy = "..."; }` leaf (only as a direct child of a top-level
+        `threshold = 1`), a `{ generated = true; }` leaf (the key
+        `services.laut.sign` generated on this host), or
         `{ threshold = n; of = [ ... ]; }`. Each key may appear in at most
         one `key` and one `key_legacy` leaf, under the same name.
 

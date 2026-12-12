@@ -16,6 +16,8 @@ serde_json = { workspace = true }
 ed25519-dalek = { workspace = true }
 p256 = { workspace = true }
 p384 = { workspace = true }
+ml-dsa = { workspace = true }
+pkcs8 = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 rusqlite = { workspace = true }

@@ -1,5 +1,21 @@
-//! Managed-key Sigstore bundles and laut's SLSA provenance profile.
-//! See docs/slsa-provenance-v1.md for the wire contract.
+//! Managed-key Sigstore bundles (v2.0 for ML-DSA post-quantum keys and v0.3
+//! for classical ECDSA P-384 / Ed25519ph keys) and laut's SLSA provenance
+//! profile. See docs/slsa-provenance-v1.md for the wire contract.
+//!
+//! Trace collections are JSON Lines streams dispatched by each line's
+//! `mediaType`:
+//! - `application/vnd.dev.sigstore.bundle.v2.0+json` — Sigstore Bundle v2.0
+//!   carrying an embedded in-toto payload and either a direct `publicKey`
+//!   signature (`ML-DSA-65` or `ML-DSA-44`, over `sigstore.dev/v1 || 0x00 ||
+//!   SHA256(SHA256(PAE))`) or a logged `transparencyLogProof` (`ML-DSA-44`,
+//!   `c2sp.org/tlog-proof@v1` + signature over `c2sp.org/idleaf-tlog || 0x00 ||
+//!   leaf_prefix`).
+//! - `application/vnd.dev.sigstore.bundle.v0.3+json` — Sigstore Bundle v0.3
+//!   carrying a DSSE envelope signed by a classical key (`ECDSA P-384` or
+//!   `Ed25519ph`).
+//!
+//! Post-quantum and classical algorithms are strictly separated by bundle
+//! version and never commingled.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -9,11 +25,13 @@ use base64::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha384};
+use sha2::{Digest, Sha256, Sha384};
 
 use crate::keyfiles::{LautSigningKey, LautVerifyingKey};
 
-pub const BUNDLE_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+pub const BUNDLE_V2_TYPE: &str = "application/vnd.dev.sigstore.bundle.v2.0+json";
+pub const BUNDLE_V03_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+pub const BUNDLE_TYPE: &str = BUNDLE_V2_TYPE;
 pub const PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
 pub const STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
@@ -29,6 +47,17 @@ pub const NITRO_ATTESTATION_BYPRODUCT: &str = "aws-nitro-nsm-attestation";
 pub const COSE_SIGN1_MEDIA_TYPE: &str = "application/cose; cose-type=\"cose-sign1\"";
 pub const MAX_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Sigstore Bundle v2.0 direct (unlogged) signature domain separator.
+pub const SIGSTORE_V1_DOMAIN: &[u8] = b"sigstore.dev/v1\x00";
+/// C2SP identity-based transparency log (`c2sp.org/idleaf-tlog`) domain separator.
+pub const IDLEAF_TLOG_DOMAIN: &[u8] = b"c2sp.org/idleaf-tlog\x00";
+/// C2SP `idleaf-tlog` leaf format version byte.
+pub const IDLEAF_VERSION: u8 = 0x01;
+/// C2SP `idleaf-tlog` / `signed-note` signature & receipt type for ML-DSA-44.
+pub const RECEIPT_TYPE_MLDSA44: u8 = 0x06;
+/// Header line for C2SP `tlog-proof@v1`.
+pub const TLOG_PROOF_V1_HEADER: &str = "c2sp.org/tlog-proof@v1";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid attestation: {0}")]
@@ -41,17 +70,74 @@ pub enum Error {
     Key(#[from] crate::keyfiles::Error),
 }
 
+// ---------------------------------------------------------------------------
+// Sigstore Bundle v2.0 (dev.sigstore.bundle.v2)
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Bundle {
+pub struct BundleV2 {
     pub media_type: String,
-    pub verification_material: VerificationMaterial,
+    pub verification_material: VerificationMaterialV2,
+    pub payload: PayloadV2,
+}
+
+/// Proto3 `oneof content` on `dev.sigstore.bundle.v2.VerificationMaterial`.
+/// Externally tagged enum guarantees exactly one branch is present on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum VerificationMaterialV2 {
+    PublicKey(PublicKeyV2),
+    TransparencyLogProof(TransparencyLogProofV2),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicKeyV2 {
+    /// Optional RFC 3161 signed timestamps defined by Bundle v2.0. Preserved
+    /// untouched on round-trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamps: Option<Value>,
+    pub signature: SignatureV2,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransparencyLogProofV2 {
+    /// Standard base64 of the UTF-8 `c2sp.org/tlog-proof@v1` text.
+    pub proof: String,
+    /// Raw ML-DSA-44 signature over the `c2sp.org/idleaf-tlog` leaf prefix.
+    pub signature: SignatureV2,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignatureV2 {
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PayloadV2 {
+    pub payload_type: String,
+    pub payload: String,
+}
+
+// ---------------------------------------------------------------------------
+// Sigstore Bundle v0.3 (dev.sigstore.bundle.v1, classical compatibility)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BundleV03 {
+    pub media_type: String,
+    pub verification_material: VerificationMaterialV03,
     pub dsse_envelope: Envelope,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct VerificationMaterial {
+pub struct VerificationMaterialV03 {
     pub public_key: PublicKeyHint,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tlog_entries: Vec<Value>,
@@ -82,6 +168,17 @@ pub struct EnvelopeSignature {
     pub sig: String,
 }
 
+// ---------------------------------------------------------------------------
+// Unified container dispatched by `mediaType`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum Bundle {
+    V2(BundleV2),
+    V03(BundleV03),
+}
+
 pub fn encode(bytes: impl AsRef<[u8]>) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -96,6 +193,11 @@ pub fn decode(text: &str) -> Result<Vec<u8>, Error> {
     .decode(normalized)?)
 }
 
+/// Strict RFC 4648 standard base64 decoding with padding (required by C2SP).
+pub fn decode_strict_base64(text: &str) -> Result<Vec<u8>, Error> {
+    Ok(base64::engine::general_purpose::STANDARD.decode(text)?)
+}
+
 pub fn pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
     let mut bytes = format!(
         "DSSEv1 {} {} {} ",
@@ -108,83 +210,297 @@ pub fn pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// Direct (unlogged) Sigstore Bundle v2.0 signing input:
+/// `"sigstore.dev/v1" || 0x00 || SHA256(SHA256(pae))`
+pub fn v2_direct_signing_bytes(pae_bytes: &[u8]) -> Vec<u8> {
+    let msg_digest = Sha256::digest(pae_bytes);
+    let double_hash = Sha256::digest(msg_digest);
+    let mut out = Vec::with_capacity(SIGSTORE_V1_DOMAIN.len() + 32);
+    out.extend_from_slice(SIGSTORE_V1_DOMAIN);
+    out.extend_from_slice(&double_hash);
+    out
+}
+
+/// C2SP `idleaf-tlog` v1 leaf prefix preceding `Hash(receipt)` for ML-DSA-44:
+/// `0x01 || SHA256(0x06 || raw_mldsa44_pubkey) || SHA256(message) [|| SHA256(SHA256("context")) || SHA256(context)]`
+pub fn idleaf_prefix_mldsa44(
+    raw_pubkey: &[u8; 1312],
+    message_digest: &[u8; 32],
+    context_digest: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    let mut owner_hasher = Sha256::new();
+    owner_hasher.update([RECEIPT_TYPE_MLDSA44]);
+    owner_hasher.update(raw_pubkey);
+    let leaf_owner_hash = owner_hasher.finalize();
+
+    let msg_hash = Sha256::digest(message_digest);
+
+    let extra_len = if context_digest.is_some() { 64 } else { 0 };
+    let mut prefix = Vec::with_capacity(1 + 32 + 32 + extra_len);
+    prefix.push(IDLEAF_VERSION);
+    prefix.extend_from_slice(&leaf_owner_hash);
+    prefix.extend_from_slice(&msg_hash);
+    if let Some(ctx) = context_digest {
+        let name_hash = Sha256::digest(b"context");
+        let name_double = Sha256::digest(name_hash);
+        let val_double = Sha256::digest(ctx);
+        prefix.extend_from_slice(&name_double);
+        prefix.extend_from_slice(&val_double);
+    }
+    prefix
+}
+
+/// Signed payload for C2SP `idleaf-tlog`:
+/// `"c2sp.org/idleaf-tlog" || 0x00 || leaf_prefix`
+pub fn idleaf_signing_bytes(leaf_prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(IDLEAF_TLOG_DOMAIN.len() + leaf_prefix.len());
+    out.extend_from_slice(IDLEAF_TLOG_DOMAIN);
+    out.extend_from_slice(leaf_prefix);
+    out
+}
+
+/// Complete C2SP `idleaf-tlog` leaf entry hashed into the Merkle tree as
+/// `SHA256(0x00 || leaf_entry)`:
+/// `leaf_prefix || SHA256(receipt_signature)`
+pub fn idleaf_entry(leaf_prefix: &[u8], signature: &[u8]) -> Vec<u8> {
+    let receipt_hash = Sha256::digest(signature);
+    let mut leaf = Vec::with_capacity(leaf_prefix.len() + 32);
+    leaf.extend_from_slice(leaf_prefix);
+    leaf.extend_from_slice(&receipt_hash);
+    leaf
+}
+
+/// Parse the optional `extra` line from a `c2sp.org/tlog-proof@v1` document for
+/// public-key credentials. Accepts either no `extra` line or a single
+/// `context:<64-lowercase-hex>` line; rejects malformed headers or unknown claims.
+pub fn parse_tlog_proof_context(proof_bytes: &[u8]) -> Result<Option<[u8; 32]>, Error> {
+    let text = std::str::from_utf8(proof_bytes)
+        .map_err(|_| Error::Invalid("tlog proof is not valid UTF-8"))?;
+    let (header_block, _checkpoint) = text
+        .split_once("\n\n")
+        .ok_or(Error::Invalid("malformed tlog proof (missing checkpoint separator)"))?;
+    let mut lines = header_block.split('\n');
+    if lines.next() != Some(TLOG_PROOF_V1_HEADER) {
+        return Err(Error::Invalid("unexpected tlog proof header"));
+    }
+    let Some(next) = lines.next() else {
+        return Err(Error::Invalid("truncated tlog proof"));
+    };
+    let Some(extra_b64) = next.strip_prefix("extra ") else {
+        return Ok(None);
+    };
+    let extra_bytes = decode_strict_base64(extra_b64)?;
+    let extra_text = std::str::from_utf8(&extra_bytes)
+        .map_err(|_| Error::Invalid("tlog proof extra data is not valid UTF-8"))?;
+    let mut context: Option<[u8; 32]> = None;
+    for line in extra_text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(hex_val) = line.strip_prefix("context:") else {
+            return Err(Error::Invalid("unexpected claim in public-key tlog proof extra data"));
+        };
+        if context.is_some() || hex_val.len() != 64 {
+            return Err(Error::Invalid("invalid context claim in tlog proof extra data"));
+        }
+        let raw = data_encoding::HEXLOWER
+            .decode(hex_val.as_bytes())
+            .map_err(|_| Error::Invalid("invalid hex context in tlog proof extra data"))?;
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| Error::Invalid("context digest must be 32 bytes"))?;
+        context = Some(arr);
+    }
+    Ok(context)
+}
+
 pub fn builder_id(key: &LautVerifyingKey) -> Result<String, Error> {
     Ok(key.builder_id()?)
 }
 
-/// Match `go-securesystemslib`'s default DSSE key hint. This is only a hint;
-/// consensus and builder IDs still use the full SPKI fingerprint.
-pub fn key_hint(key: &LautVerifyingKey) -> String {
-    key.ssh_key_hint()
+/// Match `go-securesystemslib`'s default DSSE key hint (Sigstore Bundle v0.3 only).
+pub fn key_hint(key: &LautVerifyingKey) -> Result<String, Error> {
+    Ok(key.ssh_key_hint()?)
 }
 
 impl Bundle {
+    /// Sign `statement` into a direct (unlogged) bundle matching `key`'s
+    /// algorithm family:
+    /// - `MlDsa65` / `MlDsa44` -> Sigstore Bundle v2.0 (`verificationMaterial.publicKey`)
+    /// - `EcdsaP384` / `Ed25519Ph` -> Sigstore Bundle v0.3 (`dsseEnvelope`)
     pub fn sign(statement: &Value, key: &LautSigningKey) -> Result<Self, Error> {
         let verifying = key.verifying_key();
         validate_statement(statement, &verifying)?;
         let payload = serde_json::to_vec(statement)?;
-        let sig_bytes = key.sign_pae(&pae(PAYLOAD_TYPE, &payload))?;
-        let hint = key_hint(&verifying);
-        Ok(Self {
-            media_type: BUNDLE_TYPE.into(),
-            verification_material: VerificationMaterial {
-                public_key: PublicKeyHint { hint: hint.clone() },
-                tlog_entries: Vec::new(),
-                timestamp_verification_data: None,
-            },
-            dsse_envelope: Envelope {
-                payload_type: PAYLOAD_TYPE.into(),
-                payload: encode(payload),
-                signatures: vec![EnvelopeSignature {
-                    keyid: hint,
-                    sig: encode(sig_bytes),
-                }],
-            },
-        })
-    }
-
-    pub fn signing_bytes(&self) -> Result<Vec<u8>, Error> {
-        Ok(pae(
-            &self.dsse_envelope.payload_type,
-            &decode(&self.dsse_envelope.payload)?,
-        ))
-    }
-
-    pub fn signature(&self) -> Result<Vec<u8>, Error> {
-        if self.dsse_envelope.signatures.len() != 1 {
-            return Err(Error::Invalid(
-                "a bundle must have exactly one DSSE signature",
-            ));
+        let pae_bytes = pae(PAYLOAD_TYPE, &payload);
+        if key.is_post_quantum() {
+            let sig_bytes = key.sign_mldsa(&v2_direct_signing_bytes(&pae_bytes))?;
+            Ok(Self::V2(BundleV2 {
+                media_type: BUNDLE_V2_TYPE.into(),
+                verification_material: VerificationMaterialV2::PublicKey(PublicKeyV2 {
+                    timestamps: None,
+                    signature: SignatureV2 {
+                        signature: encode(sig_bytes),
+                    },
+                }),
+                payload: PayloadV2 {
+                    payload_type: PAYLOAD_TYPE.into(),
+                    payload: encode(payload),
+                },
+            }))
+        } else {
+            let sig_bytes = key.sign_pae(&pae_bytes)?;
+            let hint = key_hint(&verifying)?;
+            Ok(Self::V03(BundleV03 {
+                media_type: BUNDLE_V03_TYPE.into(),
+                verification_material: VerificationMaterialV03 {
+                    public_key: PublicKeyHint { hint: hint.clone() },
+                    tlog_entries: Vec::new(),
+                    timestamp_verification_data: None,
+                },
+                dsse_envelope: Envelope {
+                    payload_type: PAYLOAD_TYPE.into(),
+                    payload: encode(payload),
+                    signatures: vec![EnvelopeSignature {
+                        keyid: hint,
+                        sig: encode(sig_bytes),
+                    }],
+                },
+            }))
         }
-        decode(&self.dsse_envelope.signatures[0].sig)
+    }
+
+    pub fn media_type(&self) -> &str {
+        match self {
+            Self::V2(b) => &b.media_type,
+            Self::V03(b) => &b.media_type,
+        }
+    }
+
+    /// Raw serialized statement payload bytes (unauthenticated until [`Self::verify`]).
+    pub fn payload_bytes(&self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::V2(b) => decode(&b.payload.payload),
+            Self::V03(b) => decode(&b.dsse_envelope.payload),
+        }
+    }
+
+    /// DSSE Pre-Authentication Encoding bytes for either bundle version.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::V2(b) => Ok(pae(&b.payload.payload_type, &decode(&b.payload.payload)?)),
+            Self::V03(b) => Ok(pae(
+                &b.dsse_envelope.payload_type,
+                &decode(&b.dsse_envelope.payload)?,
+            )),
+        }
+    }
+
+    /// Raw signature bytes carried by this bundle.
+    pub fn signature(&self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::V2(b) => match &b.verification_material {
+                VerificationMaterialV2::PublicKey(pk) => decode(&pk.signature.signature),
+                VerificationMaterialV2::TransparencyLogProof(tlp) => {
+                    decode(&tlp.signature.signature)
+                }
+            },
+            Self::V03(b) => {
+                if b.dsse_envelope.signatures.len() != 1 {
+                    return Err(Error::Invalid(
+                        "a bundle must have exactly one DSSE signature",
+                    ));
+                }
+                decode(&b.dsse_envelope.signatures[0].sig)
+            }
+        }
     }
 
     /// Authenticate the statement and validate its structure. Consumers must
-    /// separately select usable identities and accept critical features before
-    /// using it as build evidence.
+    /// separately select usable identities, enforce required log proofs, and
+    /// accept critical features before using it as build evidence.
     pub fn verify(&self, key: &LautVerifyingKey) -> Result<Value, Error> {
-        if self.media_type != BUNDLE_TYPE
-            && self.media_type != "application/vnd.dev.sigstore.bundle+json;version=0.3"
-        {
-            return Err(Error::Invalid("unsupported bundle version"));
+        match self {
+            Self::V2(b) => verify_v2(b, key),
+            Self::V03(b) => verify_v03(b, key),
         }
-        if self.dsse_envelope.payload_type != PAYLOAD_TYPE {
-            return Err(Error::Invalid("unexpected DSSE payload type"));
-        }
-        let sig_bytes = self.signature()?;
-        // In Sigstore Bundle v0.3, DSSE `keyid` is optional when
-        // `verificationMaterial.publicKey.hint` carries the hint. Reject
-        // conflicting non-empty hints, but allow an omitted/empty `keyid`.
-        let keyid = &self.dsse_envelope.signatures[0].keyid;
-        if !keyid.is_empty() && keyid != &self.verification_material.public_key.hint {
-            return Err(Error::Invalid("inconsistent key hints"));
-        }
-        let payload = decode(&self.dsse_envelope.payload)?;
-        key.verify_pae(&pae(PAYLOAD_TYPE, &payload), &sig_bytes)?;
-        let statement = parse_json(&payload)?;
-        validate_statement(&statement, key)?;
-        Ok(statement)
     }
+}
+
+fn verify_v2(b: &BundleV2, key: &LautVerifyingKey) -> Result<Value, Error> {
+    if !key.is_post_quantum() {
+        return Err(Error::Invalid(
+            "Sigstore Bundle v2.0 requires a post-quantum ML-DSA key",
+        ));
+    }
+    if b.media_type != BUNDLE_V2_TYPE {
+        return Err(Error::Invalid("unsupported bundle v2 mediaType"));
+    }
+    if b.payload.payload_type != PAYLOAD_TYPE {
+        return Err(Error::Invalid("unexpected payload type"));
+    }
+    let payload = decode(&b.payload.payload)?;
+    if payload.is_empty() {
+        return Err(Error::Invalid("empty bundle payload"));
+    }
+    let pae_bytes = pae(PAYLOAD_TYPE, &payload);
+    match &b.verification_material {
+        VerificationMaterialV2::PublicKey(pk) => {
+            let sig_bytes = decode(&pk.signature.signature)?;
+            key.verify_mldsa(&v2_direct_signing_bytes(&pae_bytes), &sig_bytes)?;
+        }
+        VerificationMaterialV2::TransparencyLogProof(tlp) => {
+            let raw_pub = key.raw_mldsa44_bytes().ok_or(Error::Invalid(
+                "logged Sigstore Bundle v2.0 requires an ML-DSA-44 key",
+            ))?;
+            let proof_bytes = decode_strict_base64(&tlp.proof)?;
+            if proof_bytes.is_empty() {
+                return Err(Error::Invalid("empty transparency log proof"));
+            }
+            let ctx = parse_tlog_proof_context(&proof_bytes)?;
+            let message_digest: [u8; 32] = Sha256::digest(&pae_bytes).into();
+            let leaf_prefix = idleaf_prefix_mldsa44(&raw_pub, &message_digest, ctx.as_ref());
+            let sig_bytes = decode(&tlp.signature.signature)?;
+            key.verify_mldsa(&idleaf_signing_bytes(&leaf_prefix), &sig_bytes)?;
+        }
+    }
+    let statement = parse_json(&payload)?;
+    validate_statement(&statement, key)?;
+    Ok(statement)
+}
+
+fn verify_v03(b: &BundleV03, key: &LautVerifyingKey) -> Result<Value, Error> {
+    if key.is_post_quantum() {
+        return Err(Error::Invalid(
+            "ML-DSA keys are not valid for Sigstore Bundle v0.3",
+        ));
+    }
+    if b.media_type != BUNDLE_V03_TYPE
+        && b.media_type != "application/vnd.dev.sigstore.bundle+json;version=0.3"
+    {
+        return Err(Error::Invalid("unsupported bundle version"));
+    }
+    if b.dsse_envelope.payload_type != PAYLOAD_TYPE {
+        return Err(Error::Invalid("unexpected DSSE payload type"));
+    }
+    if b.dsse_envelope.signatures.len() != 1 {
+        return Err(Error::Invalid(
+            "a bundle must have exactly one DSSE signature",
+        ));
+    }
+    let sig_bytes = decode(&b.dsse_envelope.signatures[0].sig)?;
+    // In Sigstore Bundle v0.3, DSSE `keyid` is optional when
+    // `verificationMaterial.publicKey.hint` carries the hint. Reject
+    // conflicting non-empty hints, but allow an omitted/empty `keyid`.
+    let keyid = &b.dsse_envelope.signatures[0].keyid;
+    if !keyid.is_empty() && keyid != &b.verification_material.public_key.hint {
+        return Err(Error::Invalid("inconsistent key hints"));
+    }
+    let payload = decode(&b.dsse_envelope.payload)?;
+    key.verify_pae(&pae(PAYLOAD_TYPE, &payload), &sig_bytes)?;
+    let statement = parse_json(&payload)?;
+    validate_statement(&statement, key)?;
+    Ok(statement)
 }
 
 /// Reject duplicate object keys at all depths, including otherwise opaque metadata.
@@ -246,11 +562,19 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value, Error> {
     Ok(serde_json::from_slice::<Unique>(bytes)?.0)
 }
 
+/// Parse a Sigstore Bundle JSON line, dispatching on `mediaType`.
 pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Error> {
     if bytes.len() as u64 > MAX_OBJECT_BYTES {
         return Err(Error::Invalid("bundle too large"));
     }
-    Ok(serde_json::from_value(parse_json(bytes)?)?)
+    let value = parse_json(bytes)?;
+    match value.get("mediaType").and_then(Value::as_str) {
+        Some(BUNDLE_V2_TYPE) => Ok(Bundle::V2(serde_json::from_value(value)?)),
+        Some(BUNDLE_V03_TYPE | "application/vnd.dev.sigstore.bundle+json;version=0.3") => {
+            Ok(Bundle::V03(serde_json::from_value(value)?))
+        }
+        _ => Err(Error::Invalid("unsupported bundle mediaType")),
+    }
 }
 
 /// Select the complete-request identity supported by the Nix cache and reasoner.
@@ -401,7 +725,10 @@ pub fn claim_commitment(statement: &Value) -> Result<[u8; 48], Error> {
     hasher.update(b"laut:claim:v1\0");
 
     let build = &statement["predicate"]["buildDefinition"];
-    update_str(&mut hasher, build["buildType"].as_str().expect("validated buildType"));
+    update_str(
+        &mut hasher,
+        build["buildType"].as_str().expect("validated buildType"),
+    );
     update_str(
         &mut hasher,
         statement["predicate"]["runDetails"]["builder"]["id"]
@@ -420,10 +747,7 @@ pub fn claim_commitment(statement: &Value) -> Result<[u8; 48], Error> {
     );
 
     let mut features = BTreeSet::new();
-    if let Some(arr) = params
-        .get("criticalFeatures")
-        .and_then(Value::as_array)
-    {
+    if let Some(arr) = params.get("criticalFeatures").and_then(Value::as_array) {
         for f in arr {
             features.insert(f.as_str().expect("validated feature"));
         }
@@ -573,9 +897,9 @@ fn validate_identity_resource(resource: &Value) -> Result<(), Error> {
 
 /// Build an unsigned in-toto Statement v1 / SLSA Provenance v1 JSON value.
 ///
-/// Split out from [`create_trace_bundle`] so hardware-attested signers can
-/// compute [`claim_commitment`], attach attestation evidence via
-/// [`attach_nitro_attestation`], and sign with [`Bundle::sign`].
+/// Split out from [`create_trace_bundle`] so hardware-attested signers and
+/// logged Bundle v2.0 signers can attach byproducts or compute `idleaf-tlog`
+/// commitments before signing.
 #[allow(clippy::too_many_arguments)]
 pub fn build_trace_statement(
     input_hash: &str,
@@ -684,11 +1008,11 @@ pub fn create_trace_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyfiles::{mldsa44_from_seed, mldsa65_from_seed};
     use ed25519_dalek::{Signer, SigningKey as EdSigningKey};
     use p384::ecdsa::SigningKey as P384SigningKey;
 
-    fn ed25519_fixture() -> (LautSigningKey, Bundle) {
-        let key = LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32]));
+    fn make_fixture(key: LautSigningKey) -> (LautSigningKey, Bundle) {
         let bundle = create_trace_bundle(
             &"0".repeat(32),
             None,
@@ -702,35 +1026,52 @@ mod tests {
         )
         .unwrap();
         (key, bundle)
+    }
+
+    fn mldsa65_fixture() -> (LautSigningKey, Bundle) {
+        make_fixture(mldsa65_from_seed([0x65; 32]))
+    }
+
+    fn mldsa44_fixture() -> (LautSigningKey, Bundle) {
+        make_fixture(mldsa44_from_seed([0x44; 32]))
+    }
+
+    fn ed25519_fixture() -> (LautSigningKey, Bundle) {
+        make_fixture(LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32])))
     }
 
     fn p384_fixture() -> (LautSigningKey, Bundle) {
-        let key = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
-        let bundle = create_trace_bundle(
-            &"0".repeat(32),
-            None,
-            &json!({"out": {"path": format!("/nix/store/{}-test", "0".repeat(32)), "hash": format!("sha256:{}", "0".repeat(52))}}),
-            &json!({"out": "CgA"}),
-            42,
-            Some("nix"),
-            Some("2.34"),
-            &key,
-            false,
-        )
-        .unwrap();
-        (key, bundle)
+        make_fixture(LautSigningKey::EcdsaP384(P384SigningKey::random(
+            &mut rand::rngs::OsRng,
+        )))
     }
 
     #[test]
-    fn round_trip_ed25519ph_and_p384() {
-        for (key, bundle) in [ed25519_fixture(), p384_fixture()] {
-            let statement = bundle.verify(&key.verifying_key()).unwrap();
+    fn round_trip_mldsa65_mldsa44_p384_and_ed25519ph() {
+        for (key, bundle) in [
+            mldsa65_fixture(),
+            mldsa44_fixture(),
+            p384_fixture(),
+            ed25519_fixture(),
+        ] {
+            let expected_media = if key.is_post_quantum() {
+                BUNDLE_V2_TYPE
+            } else {
+                BUNDLE_V03_TYPE
+            };
+            assert_eq!(bundle.media_type(), expected_media);
+
+            // Round-trip through JSON serialization and mediaType dispatch.
+            let raw = serde_json::to_vec(&bundle).unwrap();
+            let parsed = parse_bundle(&raw).unwrap();
+            let statement = parsed.verify(&key.verifying_key()).unwrap();
             assert_eq!(
                 nix_input_hash(&statement),
                 Some("00000000000000000000000000000000")
             );
             assert_eq!(
-                statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"],
+                statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]
+                    ["digest"],
                 json!({NIX_RESOLVED_INPUT: "0".repeat(32)})
             );
             assert_eq!(
@@ -750,67 +1091,178 @@ mod tests {
                 })
             );
             assert!(statement["subject"][0].get("mediaType").is_none());
+
             // Exact payload bytes are signed; pretty-printing breaks verification.
-            let mut altered = bundle.clone();
-            altered.dsse_envelope.payload = encode(serde_json::to_vec_pretty(&statement).unwrap());
+            let mut altered = parsed.clone();
+            match &mut altered {
+                Bundle::V2(b) => {
+                    b.payload.payload = encode(serde_json::to_vec_pretty(&statement).unwrap());
+                }
+                Bundle::V03(b) => {
+                    b.dsse_envelope.payload =
+                        encode(serde_json::to_vec_pretty(&statement).unwrap());
+                }
+            }
             assert!(altered.verify(&key.verifying_key()).is_err());
         }
 
         // Pure Ed25519 is rejected under Ed25519ph.
         let (key, bundle) = ed25519_fixture();
-        let LautSigningKey::Ed25519Ph(raw_ed) = &key else { unreachable!() };
+        let LautSigningKey::Ed25519Ph(raw_ed) = &key else {
+            unreachable!()
+        };
         let mut altered = bundle.clone();
-        altered.dsse_envelope.signatures[0].sig =
+        let Bundle::V03(ref mut v03) = altered else {
+            unreachable!()
+        };
+        v03.dsse_envelope.signatures[0].sig =
             encode(raw_ed.sign(&bundle.signing_bytes().unwrap()).to_bytes());
         assert!(
             altered.verify(&key.verifying_key()).is_err(),
             "pure Ed25519 is not Ed25519ph"
         );
 
-        // Cross-algorithm verification fails cleanly.
-        let (ed_key, ed_bundle) = ed25519_fixture();
-        let (p384_key, p384_bundle) = p384_fixture();
-        assert!(ed_bundle.verify(&p384_key.verifying_key()).is_err());
-        assert!(p384_bundle.verify(&ed_key.verifying_key()).is_err());
+        // Cross-algorithm and cross-container (PQ vs classical) verification fails cleanly.
+        let (k65, b65) = mldsa65_fixture();
+        let (k44, b44) = mldsa44_fixture();
+        let (ked, bed) = ed25519_fixture();
+        let (kp384, bp384) = p384_fixture();
+        assert!(b65.verify(&k44.verifying_key()).is_err());
+        assert!(b65.verify(&kp384.verifying_key()).is_err());
+        assert!(b65.verify(&ked.verifying_key()).is_err());
+        assert!(b44.verify(&k65.verifying_key()).is_err());
+        assert!(bp384.verify(&k65.verifying_key()).is_err());
+        assert!(bed.verify(&k44.verifying_key()).is_err());
+    }
+
+    #[test]
+    fn bundle_v2_schema_domain_separation_and_ambiguous_containers() {
+        let (key65, bundle65) = mldsa65_fixture();
+        let raw = serde_json::to_value(&bundle65).unwrap();
+        assert_eq!(raw["mediaType"], BUNDLE_V2_TYPE);
+        assert!(raw["verificationMaterial"]["publicKey"]["signature"]["signature"].is_string());
+        assert_eq!(raw["payload"]["payloadType"], PAYLOAD_TYPE);
+        assert!(raw.get("dsseEnvelope").is_none());
+
+        // Optional RFC 3161 timestamps in v2 publicKey round-trip untouched.
+        let mut with_ts = raw.clone();
+        with_ts["verificationMaterial"]["publicKey"]["timestamps"] = json!({
+            "rfc3161Timestamps": [{"signedTimestamp": "AAAA"}]
+        });
+        let parsed = parse_bundle(&serde_json::to_vec(&with_ts).unwrap()).unwrap();
+        assert!(parsed.verify(&key65.verifying_key()).is_ok());
+
+        // Ambiguous oneof (both publicKey and transparencyLogProof) is rejected.
+        let mut both = raw.clone();
+        both["verificationMaterial"]["transparencyLogProof"] = json!({
+            "proof": "AAAA",
+            "signature": {"signature": "AAAA"}
+        });
+        assert!(parse_bundle(&serde_json::to_vec(&both).unwrap()).is_err());
+
+        // Unsupported certificate branch is rejected.
+        let mut cert = raw.clone();
+        cert["verificationMaterial"] = json!({"certificate": {}});
+        assert!(parse_bundle(&serde_json::to_vec(&cert).unwrap()).is_err());
+
+        // Unknown mediaType is rejected cleanly (enabling forward-compatible JSONL skip).
+        let mut unknown = raw.clone();
+        unknown["mediaType"] = "application/vnd.dev.sigstore.bundle.v99+json".into();
+        assert!(parse_bundle(&serde_json::to_vec(&unknown).unwrap()).is_err());
+
+        // Domain separation: an ML-DSA-44 signature over c2sp.org/idleaf-tlog
+        // cannot verify as a direct sigstore.dev/v1 publicKey bundle!
+        let (key44, bundle44) = mldsa44_fixture();
+        let pae_bytes = bundle44.signing_bytes().unwrap();
+        let msg: [u8; 32] = Sha256::digest(&pae_bytes).into();
+        let raw_pub = key44.verifying_key().raw_mldsa44_bytes().unwrap();
+        let prefix = idleaf_prefix_mldsa44(&raw_pub, &msg, None);
+        let logged_sig = key44.sign_mldsa(&idleaf_signing_bytes(&prefix)).unwrap();
+
+        let mut downgraded = bundle44.clone();
+        if let Bundle::V2(ref mut v2) = downgraded {
+            v2.verification_material = VerificationMaterialV2::PublicKey(PublicKeyV2 {
+                timestamps: None,
+                signature: SignatureV2 {
+                    signature: encode(&logged_sig),
+                },
+            });
+        }
+        assert!(
+            downgraded.verify(&key44.verifying_key()).is_err(),
+            "logged idleaf-tlog signature must not verify as direct sigstore.dev/v1"
+        );
+
+        // And a direct signature cannot verify as a logged transparencyLogProof bundle!
+        let direct_sig = bundle44.signature().unwrap();
+        let fake_proof = format!("{TLOG_PROOF_V1_HEADER}\nindex 0\n\norigin\n1\nAAAA\n\n— origin AAAA\n");
+        if let Bundle::V2(ref mut v2) = downgraded {
+            v2.verification_material =
+                VerificationMaterialV2::TransparencyLogProof(TransparencyLogProofV2 {
+                    proof: encode(fake_proof.as_bytes()),
+                    signature: SignatureV2 {
+                        signature: encode(&direct_sig),
+                    },
+                });
+        }
+        assert!(
+            downgraded.verify(&key44.verifying_key()).is_err(),
+            "direct sigstore.dev/v1 signature must not verify as logged idleaf-tlog"
+        );
     }
 
     #[test]
     fn bundle_v03_timestamp_material_and_empty_keyid_allowed() {
         let (key, mut bundle) = p384_fixture();
-        // Empty DSSE keyid is allowed when publicKey.hint carries the hint.
-        bundle.dsse_envelope.signatures[0].keyid.clear();
+        let Bundle::V03(ref mut v03) = bundle else {
+            unreachable!()
+        };
+        v03.dsse_envelope.signatures[0].keyid.clear();
         assert!(bundle.verify(&key.verifying_key()).is_ok());
 
-        // Optional v0.3 timestampVerificationData parses and round-trips intact.
         let mut raw = serde_json::to_value(&bundle).unwrap();
         raw["verificationMaterial"]["timestampVerificationData"] = json!({
             "rfc3161Timestamps": [{"signedTimestamp": "AAAA"}]
         });
         let parsed = parse_bundle(&serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(parsed.verification_material.timestamp_verification_data.is_some());
+        let Bundle::V03(ref pv03) = parsed else {
+            unreachable!()
+        };
+        assert!(pv03.verification_material.timestamp_verification_data.is_some());
         assert!(parsed.verify(&key.verifying_key()).is_ok());
     }
 
     #[test]
     fn hints_are_not_authorities_and_type_is_authenticated() {
         let (key, mut bundle) = ed25519_fixture();
-        bundle.dsse_envelope.signatures[0].keyid = "another-name".into();
+        let Bundle::V03(ref mut v03) = bundle else {
+            unreachable!()
+        };
+        v03.dsse_envelope.signatures[0].keyid = "another-name".into();
         assert!(bundle.verify(&key.verifying_key()).is_err());
-        bundle.verification_material.public_key.hint = "another-name".into();
+        let Bundle::V03(ref mut v03) = bundle else {
+            unreachable!()
+        };
+        v03.verification_material.public_key.hint = "another-name".into();
         assert!(bundle.verify(&key.verifying_key()).is_ok());
         assert!(
             bundle
-                .verify(&LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[8; 32])).verifying_key())
+                .verify(
+                    &LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[8; 32])).verifying_key()
+                )
                 .is_err()
         );
-        bundle.dsse_envelope.payload_type = "application/json".into();
+        let Bundle::V03(ref mut v03) = bundle else {
+            unreachable!()
+        };
+        v03.dsse_envelope.payload_type = "application/json".into();
         assert!(bundle.verify(&key.verifying_key()).is_err());
     }
 
     #[test]
     fn rejects_ambiguous_or_incomplete_claims() {
         assert!(parse_json(br#"{"x":{"y":1,"y":2}}"#).is_err());
-        let (key, bundle) = ed25519_fixture();
+        let (key, bundle) = mldsa65_fixture();
         let statement = bundle.verify(&key.verifying_key()).unwrap();
         for pointer in [
             "/_type",
@@ -857,16 +1309,18 @@ mod tests {
         container["messageSignature"] = json!({});
         assert!(parse_bundle(&serde_json::to_vec(&container).unwrap()).is_err());
         let mut multi = bundle;
-        multi
-            .dsse_envelope
+        let Bundle::V03(ref mut v03) = multi else {
+            unreachable!()
+        };
+        v03.dsse_envelope
             .signatures
-            .push(multi.dsse_envelope.signatures[0].clone());
+            .push(v03.dsse_envelope.signatures[0].clone());
         assert!(multi.verify(&key.verifying_key()).is_err());
     }
 
     #[test]
     fn critical_features_are_opaque_sets_not_signing_policy() {
-        let (key, bundle) = ed25519_fixture();
+        let (key, bundle) = mldsa65_fixture();
         let mut statement = bundle.verify(&key.verifying_key()).unwrap();
         for features in [
             Value::Null,
@@ -888,7 +1342,10 @@ mod tests {
                     .unwrap()
                     .remove("criticalFeatures");
                 let mut tampered = signed;
-                tampered.dsse_envelope.payload = encode(serde_json::to_vec(&stripped).unwrap());
+                let Bundle::V2(ref mut v2) = tampered else {
+                    unreachable!()
+                };
+                v2.payload.payload = encode(serde_json::to_vec(&stripped).unwrap());
                 assert!(tampered.verify(&key.verifying_key()).is_err());
             }
         }
@@ -904,9 +1361,20 @@ mod tests {
                 features.clone();
             assert!(Bundle::sign(&statement, &key).is_err(), "{features}");
             let mut malformed = bundle.clone();
-            malformed.dsse_envelope.payload = encode(serde_json::to_vec(&statement).unwrap());
-            let sig = key.sign_pae(&malformed.signing_bytes().unwrap()).unwrap();
-            malformed.dsse_envelope.signatures[0].sig = encode(sig);
+            let Bundle::V2(ref mut v2) = malformed else {
+                unreachable!()
+            };
+            let bytes = serde_json::to_vec(&statement).unwrap();
+            v2.payload.payload = encode(&bytes);
+            let sig = key
+                .sign_mldsa(&v2_direct_signing_bytes(&pae(PAYLOAD_TYPE, &bytes)))
+                .unwrap();
+            v2.verification_material = VerificationMaterialV2::PublicKey(PublicKeyV2 {
+                timestamps: None,
+                signature: SignatureV2 {
+                    signature: encode(sig),
+                },
+            });
             assert!(matches!(
                 malformed.verify(&key.verifying_key()),
                 Err(Error::Invalid(_))
@@ -927,7 +1395,7 @@ mod tests {
 
     #[test]
     fn supplementary_evidence_and_representations_round_trip() {
-        let (key, bundle) = ed25519_fixture();
+        let (key, bundle) = mldsa65_fixture();
         let mut statement = bundle.verify(&key.verifying_key()).unwrap();
         statement["example_metadata"] = json!({"arbitrary": [1, null, true]});
         statement["predicate"]["runDetails"]["builder"]["example_host"] =
@@ -948,7 +1416,7 @@ mod tests {
 
     #[test]
     fn identity_resources_do_not_require_any_current_scheme() {
-        let (key, bundle) = ed25519_fixture();
+        let (key, bundle) = mldsa65_fixture();
         let mut statement = bundle.verify(&key.verifying_key()).unwrap();
         statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"] =
             json!({"digest": {"future-request": "request-reference"}});
@@ -976,7 +1444,7 @@ mod tests {
 
     #[test]
     fn identity_resources_require_nonempty_string_digest_sets() {
-        let (key, bundle) = ed25519_fixture();
+        let (key, bundle) = mldsa65_fixture();
         let statement = bundle.verify(&key.verifying_key()).unwrap();
         for pointer in [
             "/predicate/buildDefinition/externalParameters/resolvedInput",
@@ -1028,26 +1496,22 @@ mod tests {
 
     #[test]
     fn validate_statement_structure_is_decoupled_from_managed_key() {
-        let (key, bundle) = p384_fixture();
+        let (key, bundle) = mldsa65_fixture();
         let mut statement = bundle.verify(&key.verifying_key()).unwrap();
-        // Custom non-key-derived builder.id passes structural validation, but
-        // managed-key validation rejects the mismatch.
         statement["predicate"]["runDetails"]["builder"]["id"] =
             "urn:laut:builder:aws-nitro:pcr0:deadbeef".into();
         assert!(validate_statement_structure(&statement).is_ok());
         assert!(validate_statement(&statement, &key.verifying_key()).is_err());
 
-        // Empty builder.id still fails structural validation.
         statement["predicate"]["runDetails"]["builder"]["id"] = "".into();
         assert!(validate_statement_structure(&statement).is_err());
     }
 
     #[test]
     fn claim_commitment_is_canonical_and_excludes_byproducts() {
-        let (key_a, bundle_a) = p384_fixture();
-        let (key_b, _) = p384_fixture();
+        let (key_a, bundle_a) = mldsa65_fixture();
+        let (key_b, _) = mldsa65_fixture();
         let mut base = bundle_a.verify(&key_a.verifying_key()).unwrap();
-        // Two outputs + two critical features so we can test order invariance.
         base["subject"] = json!([
             {
                 "name": "out",
@@ -1069,8 +1533,6 @@ mod tests {
 
         let c_base = claim_commitment(&base).unwrap();
 
-        // Reordering subjects, criticalFeatures, changing invocationId, and
-        // attaching byproducts must NOT change the commitment (breaks circularity).
         let mut reordered = base.clone();
         reordered["subject"] = json!([base["subject"][1].clone(), base["subject"][0].clone()]);
         reordered["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] =
@@ -1079,7 +1541,6 @@ mod tests {
         attach_nitro_attestation(&mut reordered, b"cose-bytes").unwrap();
         assert_eq!(claim_commitment(&reordered).unwrap(), c_base);
 
-        // Absent / null / [] criticalFeatures all commit identically.
         let mut cf_empty = base.clone();
         cf_empty["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] =
             json!([]);
@@ -1095,11 +1556,13 @@ mod tests {
         assert_eq!(claim_commitment(&cf_null).unwrap(), c_empty);
         assert_eq!(claim_commitment(&cf_absent).unwrap(), c_empty);
 
-        // Mutating any security-relevant field changes the commitment.
         let mut diff_builder = base.clone();
         diff_builder["predicate"]["runDetails"]["builder"]["id"] =
-            builder_id(&key_b.verifying_key()).unwrap().into();
+            builder_id(&mldsa65_from_seed([0x99; 32]).verifying_key())
+                .unwrap()
+                .into();
         assert_ne!(claim_commitment(&diff_builder).unwrap(), c_base);
+        let _ = key_b;
 
         let mut diff_build_type = base.clone();
         diff_build_type["predicate"]["buildDefinition"]["buildType"] = IA_BUILD_TYPE.into();
@@ -1126,15 +1589,12 @@ mod tests {
         assert_ne!(pcr_ca, pcr_ia);
         assert_ne!(pcr_ca, pcr_other);
 
-        // Matches Nitro's extend(0^48, data) formula directly.
         let mut h = Sha384::new();
         h.update([0u8; 48]);
         h.update(nitro_pcr16_data(CA_BUILD_TYPE, &"0".repeat(32)));
         assert_eq!(pcr_ca, <[u8; 48]>::from(h.finalize()));
 
-        // Byproduct attach/extract coexists with laut-debug-preimage and
-        // rejects duplicates or wrong mediaType.
-        let key = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
+        let key = mldsa65_from_seed([0x65; 32]);
         let mut statement = build_trace_statement(
             &"0".repeat(32),
             Some(&json!({"drv_name": "test"})),
@@ -1154,6 +1614,7 @@ mod tests {
         assert!(attach_nitro_attestation(&mut statement, cose).is_err());
 
         let bundle = Bundle::sign(&statement, &key).unwrap();
+        assert_eq!(bundle.media_type(), BUNDLE_V2_TYPE);
         let verified = bundle.verify(&key.verifying_key()).unwrap();
         assert_eq!(
             extract_nitro_attestation(&verified).unwrap().as_deref(),

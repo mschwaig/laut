@@ -17,14 +17,15 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Sign a derivation and write the Sigstore v0.3 bundle to stdout.
+    /// Sign a derivation and write the Sigstore bundle (v2.0 for ML-DSA, v0.3
+    /// for classical keys) to stdout.
     Sign(SignArgs),
     /// Sign a derivation, optionally submit it to Rekor v2, record the bundle
     /// in the local trace DB, and optionally upload it to an HTTP cache.
     #[command(name = "sign-and-upload")]
     SignAndUpload(SignAndUploadArgs),
-    /// Generate a signing key named `local` at PATH (and its public half at
-    /// PATH.public) unless PATH already exists.
+    /// Generate a signing key at PATH (and its public half at PATH.public)
+    /// unless PATH already exists.
     #[command(name = "generate-key")]
     GenerateKey(GenerateKeyArgs),
     /// Verify signatures for a derivation or flake reference.
@@ -108,8 +109,8 @@ pub struct GenerateKeyArgs {
     /// Where to write the secret key.
     pub path: PathBuf,
 
-    /// Key algorithm to generate (`ecdsa-p384` or `ed25519`).
-    #[arg(long, default_value = "ecdsa-p384")]
+    /// Key algorithm to generate (`ml-dsa-65`, `ml-dsa-44`, `ecdsa-p384`, or `ed25519`).
+    #[arg(long, default_value = "ml-dsa-65")]
     pub algorithm: laut_sign::keyfiles::KeyAlgorithm,
 }
 

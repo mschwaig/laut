@@ -24,7 +24,10 @@ import sys
 
 
 def tamper_bundle(bundle, marker):
-    payload_b64 = bundle["dsseEnvelope"]["payload"]
+    if "payload" in bundle:
+        payload_b64 = bundle["payload"]["payload"]
+    else:
+        payload_b64 = bundle["dsseEnvelope"]["payload"]
     padding = "=" * (-len(payload_b64) % 4)
     payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding))
     descriptor = next(
@@ -38,9 +41,13 @@ def tamper_bundle(bundle, marker):
     descriptor["content"] = base64.b64encode(
         json.dumps(debug).encode()
     ).decode()
-    bundle["dsseEnvelope"]["payload"] = base64.b64encode(
+    encoded = base64.b64encode(
         json.dumps(payload, separators=(",", ":")).encode()
     ).decode()
+    if "payload" in bundle:
+        bundle["payload"]["payload"] = encoded
+    else:
+        bundle["dsseEnvelope"]["payload"] = encoded
     return bundle, debug.get("drv_name")
 
 

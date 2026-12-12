@@ -137,8 +137,10 @@ mod tests {
     }
 
     #[test]
-    fn binds_lookup_and_configured_signer_not_hint_for_both_algorithms() {
+    fn binds_lookup_and_configured_signer_not_hint_for_all_algorithms() {
         let keys = [
+            laut_sign::keyfiles::mldsa65_from_seed([0x65; 32]),
+            laut_sign::keyfiles::mldsa44_from_seed([0x44; 32]),
             LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32])),
             LautSigningKey::EcdsaP384(P384SigningKey::from_slice(&[11u8; 48]).unwrap()),
         ];
@@ -156,8 +158,10 @@ mod tests {
                 false,
             )
             .unwrap();
-            bundle.verification_material.public_key.hint = "attacker".into();
-            bundle.dsse_envelope.signatures[0].keyid = "attacker".into();
+            if let attestation::Bundle::V03(ref mut v03) = bundle {
+                v03.verification_material.public_key.hint = "attacker".into();
+                v03.dsse_envelope.signatures[0].keyid = "attacker".into();
+            }
             let trusted = trusted_entry("configured", &key);
             let serialized = serde_json::to_string(&bundle).unwrap();
             let accepted =
@@ -167,7 +171,20 @@ mod tests {
                 verify_resolved_trace_signature(&"1".repeat(32), &serialized, &trusted, None)
                     .is_none()
             );
-            bundle.dsse_envelope.signatures[0].sig = attestation::encode([0; 64]);
+            match &mut bundle {
+                attestation::Bundle::V2(v2) => {
+                    v2.verification_material =
+                        attestation::VerificationMaterialV2::PublicKey(attestation::PublicKeyV2 {
+                            timestamps: None,
+                            signature: attestation::SignatureV2 {
+                                signature: attestation::encode([0; 64]),
+                            },
+                        });
+                }
+                attestation::Bundle::V03(v03) => {
+                    v03.dsse_envelope.signatures[0].sig = attestation::encode([0; 64]);
+                }
+            }
             assert!(
                 verify_resolved_trace_signature(
                     &hash,
@@ -308,8 +325,8 @@ mod tests {
         let pcr0 = [0xaa; 48];
         let hash = "0".repeat(32);
         let other_hash = "1".repeat(32);
-        let op1_key = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
-        let op2_key = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
+        let op1_key = laut_sign::keyfiles::mldsa65_from_seed([0x65; 32]);
+        let op2_key = laut_sign::keyfiles::mldsa65_from_seed([0x66; 32]);
         let outputs = json!({
             "out": {
                 "path": format!("/nix/store/{hash}-test"),

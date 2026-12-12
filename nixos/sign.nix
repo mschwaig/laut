@@ -53,23 +53,26 @@ in {
       example = lib.literalExpression "config.sops.secrets.laut-key.path";
       description = ''
         Runtime path to a secret key file readable by the nix-daemon:
-        PKCS#8/SEC1 PEM (ECDSA P-384 or Ed25519) or legacy Nix format
-        (`name:base64-private-key`). When using a Nix-format key with
-        `copyStorePaths = true`, it is also passed to `nix copy --secret-key-files`.
+        RFC 9881 PKCS#8 PEM (ML-DSA-65 or ML-DSA-44), PKCS#8/SEC1 PEM
+        (ECDSA P-384 or Ed25519), or legacy Nix format (`name:base64-private-key`).
+        When using a Nix-format key with `copyStorePaths = true`, it is also
+        passed to `nix copy --secret-key-files`.
 
         Trust it by its public key in `services.laut.verify.trustModel`.
 
-        If null, `laut generate-key` creates a key named `local` at
-        `generatedKeyFile` on first boot, which a `{ generated = true; }`
-        leaf stands for.
+        If null, `laut generate-key` creates a key at `generatedKeyFile` on
+        first boot, which a `{ generated = true; }` leaf stands for.
       '';
     };
 
     keyAlgorithm = lib.mkOption {
-      type = lib.types.enum [ "ecdsa-p384" "ed25519" ];
-      default = "ecdsa-p384";
+      type = lib.types.enum [ "ml-dsa-65" "ml-dsa-44" "ecdsa-p384" "ed25519" ];
+      default = "ml-dsa-65";
       description = ''
         Algorithm for the auto-generated host key when `secretKeyFile` is null.
+        Defaults to `ml-dsa-65` (post-quantum, Sigstore Bundle v2.0 direct).
+        Use `ml-dsa-44` when logging Sigstore Bundle v2.0 traces to Rekor
+        `serve-identity` (`c2sp.org/idleaf-tlog`).
       '';
     };
 

@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn single_key_resolves_ed25519_and_p384() {
+    fn single_key_resolves_mldsa_ed25519_and_p384() {
         let spec = plain_key(key_spec("builderA", &[1u8; 32]));
         let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
         assert!(matches!(tm, TrustModel::Key(_)));
@@ -281,21 +281,42 @@ mod tests {
         let (tm, keys) = resolve_spec(&p384_spec, &mut StringInterner::new()).unwrap();
         assert!(matches!(tm, TrustModel::Key(_)));
         assert!(matches!(keys[0].key, LautVerifyingKey::EcdsaP384(_)));
+
+        let (_dir65, _secret65, m65_pub) = generated_key(KeyAlgorithm::MlDsa65);
+        assert!(m65_pub.starts_with("-----BEGIN PUBLIC KEY-----"));
+        let (tm, keys) = resolve_spec(&plain_key(m65_pub), &mut StringInterner::new()).unwrap();
+        assert!(matches!(tm, TrustModel::Key(_)));
+        assert!(matches!(keys[0].key, LautVerifyingKey::MlDsa65(_)));
+        assert!(keys[0].kid.starts_with("ml-dsa-65:"));
+
+        let (_dir44, _secret44, m44_pub) = generated_key(KeyAlgorithm::MlDsa44);
+        assert!(m44_pub.starts_with("-----BEGIN PUBLIC KEY-----"));
+        let (tm, keys) = resolve_spec(&plain_key(m44_pub), &mut StringInterner::new()).unwrap();
+        assert!(matches!(tm, TrustModel::Key(_)));
+        assert!(matches!(keys[0].key, LautVerifyingKey::MlDsa44(_)));
+        assert!(keys[0].kid.starts_with("ml-dsa-44:"));
     }
 
     #[test]
-    fn hybrid_threshold_of_ed25519_and_p384_resolves() {
+    fn hybrid_threshold_of_mldsa_ed25519_and_p384_resolves() {
+        let (_dir65, _secret65, m65_pub) = generated_key(KeyAlgorithm::MlDsa65);
+        let (_dir44, _secret44, m44_pub) = generated_key(KeyAlgorithm::MlDsa44);
         let (_dir, _secret, p384_pub) = generated_key(KeyAlgorithm::EcdsaP384);
         let spec = TrustModelSpec::Threshold {
-            threshold: 2,
-            of: vec![plain_key(key_spec("a", &[1u8; 32])), plain_key(p384_pub)],
+            threshold: 3,
+            of: vec![
+                plain_key(m65_pub),
+                plain_key(m44_pub),
+                plain_key(key_spec("a", &[1u8; 32])),
+                plain_key(p384_pub),
+            ],
         };
         let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
-        assert_eq!(keys.len(), 2);
+        assert_eq!(keys.len(), 4);
         match tm {
             TrustModel::Threshold(t, children) => {
-                assert_eq!(t, 2);
-                assert_eq!(children.len(), 2);
+                assert_eq!(t, 3);
+                assert_eq!(children.len(), 4);
             }
             _ => panic!("expected Threshold"),
         }

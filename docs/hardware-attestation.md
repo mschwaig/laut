@@ -40,8 +40,10 @@ dual-binding model**:
    hashing**.
 3. **Outside the sandbox**, the operator's long-lived key `K_op` wraps the
    statement (with the raw CBOR `COSE_Sign1` document in
-   `predicate.runDetails.byproducts`) into a standard **Sigstore Bundle v0.3**
-   DSSE envelope and submits it to **Rekor v2 `hashedrekord` v0.0.2**.
+   `predicate.runDetails.byproducts`) into a standard **Sigstore Bundle**
+   (v2.0 for ML-DSA-65 / ML-DSA-44, or v0.3 for classical keys) and optionally
+   submits it to **Rekor v2** (`serve-identity` / `c2sp.org/idleaf-tlog` for
+   ML-DSA-44 v2.0, or `serve` / `hashedrekord` v0.0.2 for classical v0.3).
 
 Why this design avoids compromising the format:
 
@@ -62,14 +64,13 @@ Why this design avoids compromising the format:
   enclave (such as `metadata.invocationId`, host-side `builder.version`,
   `laut-debug-preimage`, or future supplementary annotations) without pulling
   orchestration metadata into the guest TCB.
-- **Zero wire-format changes to Sigstore Bundle v0.3 or Rekor v2 (and ready
-  for Sigstore Bundle v2.0 / post-quantum migration).** `sigstore-go` and
-  non-TEE laut verifiers continue to verify the bundle and ignore the
-  byproduct (**gradual verification**). Attestation is monotonic strengthening,
-  so it does **not** set a `criticalFeatures` marker. When laut later adopts
-  Sigstore Bundle v2.0 + post-quantum `K_op` / ML-DSA logs, the inner
-  in-toto/SLSA statement, SHA-384 claim commitment `C`, and `byproducts`
-  attestation slot carry over unchanged — and pairing classical Nitro P-384
+- **Zero wire-format changes to Sigstore Bundle v2.0 or v0.3 / Rekor v2.**
+  Non-TEE laut verifiers (and `sigstore-go` for v0.3) continue to verify the
+  bundle and ignore the byproduct (**gradual verification**). Attestation is
+  monotonic strengthening, so it does **not** set a `criticalFeatures` marker.
+  With Sigstore Bundle v2.0 + post-quantum `K_op` (ML-DSA-65 / ML-DSA-44), the
+  inner in-toto/SLSA statement, SHA-384 claim commitment `C`, and `byproducts`
+  attestation slot carry over unchanged — pairing classical Nitro P-384
   attestation with a post-quantum `K_op` (or hybrid `TrustModel`) naturally
   bridges the transition.
 - **TEE-agnostic.** The 48-byte `C` fits Nitro `user_data` (512 B), AMD SEV-SNP

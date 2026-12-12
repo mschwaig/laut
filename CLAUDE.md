@@ -3,10 +3,12 @@
 ## Project Overview
 
 `laut` is a Rust tool for creating and verifying cryptographic signatures for
-Nix build traces. Traces are encoded as Sigstore Bundle v0.3 JSON envelopes
-carrying DSSE-signed in-toto Statement v1 / SLSA Provenance v1 claims (with
-optional offline-verifiable Rekor v2 inclusion proofs), supporting configurable
-trust models and verifiable provenance data for builds.
+Nix build traces. Traces are encoded as Sigstore Bundle v2.0 JSON envelopes
+(for post-quantum ML-DSA-65 / ML-DSA-44 keys, with optional offline-verifiable
+Rekor v2 `serve-identity` / `c2sp.org/tlog-proof@v1` proofs) alongside Sigstore
+Bundle v0.3 JSON envelopes (for classical ECDSA P-384 / Ed25519ph keys),
+carrying in-toto Statement v1 / SLSA Provenance v1 claims and supporting
+configurable trust models and verifiable provenance data for builds.
 
 ## Workspace layout
 
@@ -17,9 +19,10 @@ Cargo workspace at the repo root, three members:
 - `laut-sign/` — sign-side orchestration + everything both sides need:
   derivation-path computation, content hashing, the constructive-trace
   resolved-input-hash routine, cache URLs and the `traces/<scheme>/` JSONL
-  layout (HTTP upload), the local trace DB, SLSA/DSSE Sigstore bundle assembly
-  (`attestation.rs`), Rekor v2 submission & offline verification
-  (`transparency.rs`), algorithm-typed keyfile parsing (ECDSA P-384 + Ed25519ph),
+  layout (HTTP upload), the local trace DB, SLSA/in-toto Sigstore Bundle v2.0
+  & v0.3 assembly (`attestation.rs`), Rekor v2 (`serve-identity` & `serve`)
+  submission & offline verification (`transparency.rs`), algorithm-typed
+  keyfile parsing and generation (ML-DSA-65, ML-DSA-44, ECDSA P-384, Ed25519ph),
   and `nix` subprocess wrappers.
 - `laut-verify/` — verify-side only: the orchestrator pipeline (under
   `src/orchestrator/`), the trust-model evaluator, signature verification,
@@ -81,7 +84,7 @@ nix build .#checks.x86_64-linux.small-ia-verify
 nix build .#checks.x86_64-linux.small-sigstore-sign
 nix build .#checks.x86_64-linux.small-sigstore-verify
 nix build .#checks.x86_64-linux.debug-probe
-nix build .#checks.x86_64-linux.local-ca  # one host, zero-config sign + verify (P-384)
+nix build .#checks.x86_64-linux.local-ca  # one host, zero-config sign + verify (ML-DSA-65 / v2.0)
 ```
 
 The `debug-probe` test exercises `laut verify --debug-preimage-corpus` by
@@ -111,20 +114,22 @@ touch laut-verify/src/lib.rs
 laut sign-and-upload [--to HTTP_CACHE_URL] [--rekor URL --trusted-root PATH] [--db PATH] --secret-key-file [KEY] [DRV_PATH]
 ```
 
-`--to` uploads the Sigstore v0.3 bundle (as JSON Lines under
-`traces/nix-ca-rdrv/<input-hash>`) to an HTTP cache. With `--rekor` and
-`--trusted-root`, the bundle is submitted to Rekor v2 and its verified
-inclusion proof + checkpoint are attached before upload. It is then recorded
-in the local trace DB (`--db`, default `/var/lib/laut/traces.sqlite`); a
-failure there only warns, so a blocked DB can't stop nix builds.
+`--to` uploads the Sigstore bundle (v2.0 for ML-DSA, v0.3 for classical keys,
+as JSON Lines under `traces/nix-ca-rdrv/<input-hash>`) to an HTTP cache. With
+`--rekor` and `--trusted-root`, the bundle is submitted to Rekor v2
+(`serve-identity` for ML-DSA-44 v2.0, `serve` for classical v0.3) and its
+verified inclusion proof + checkpoint are attached before upload. It is then
+recorded in the local trace DB (`--db`, default `/var/lib/laut/traces.sqlite`);
+a failure there only warns, so a blocked DB can't stop nix builds.
 
 `$OUT_PATHS` (set by `nix` in the post-build hook) supplies the output paths.
 Exit codes: `0` = signed or no-op (the hook fired on the unresolved drv or
 on a FOD), `1` = error. Plain `laut sign` exits `117` on a no-op.
 
-`laut generate-key [--algorithm ecdsa-p384|ed25519] PATH` creates a host key
-(default ECDSA P-384 PKCS#8 PEM, plus tagged `PATH.public`) unless PATH exists;
-a `generated` trust-model leaf refers to it by that PATH.
+`laut generate-key [--algorithm ml-dsa-65|ml-dsa-44|ecdsa-p384|ed25519] PATH`
+creates a host key (default ML-DSA-65 RFC 9881 PKCS#8 PEM, plus RFC 9881 SPKI
+PEM at `PATH.public`) unless PATH exists; a `generated` trust-model leaf refers
+to it by that PATH.
 
 ### Verification
 ```bash
@@ -159,9 +164,10 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 ## Architecture notes
 
 - **Sign-side orchestration**: `laut-sign/src/sign.rs` is the entry; the
-  SLSA/DSSE Sigstore bundle assembly is in `attestation.rs`, Rekor v2
-  submission & offline verification in `transparency.rs`, algorithm-typed keys
-  (ECDSA P-384 + Ed25519ph) in `keyfiles.rs`, and the `$NIX_CONFIG` regex in
+  SLSA/in-toto Sigstore Bundle v2.0 & v0.3 assembly is in `attestation.rs`,
+  Rekor v2 (`serve-identity` & `serve`) submission & offline verification in
+  `transparency.rs`, algorithm-typed keys (ML-DSA-65, ML-DSA-44, ECDSA P-384,
+  Ed25519ph) in `keyfiles.rs`, and the `$NIX_CONFIG` regex in
   `sign/nix_version.rs`.
 - **Verify-side orchestration**: `laut-verify/src/orchestrator.rs` is the
   entry. Sub-modules under `orchestrator/`:

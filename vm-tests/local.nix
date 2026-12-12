@@ -81,10 +81,10 @@ testLib.runTest {
     def flip_signature(bundle_json):
         import json
         bundle = json.loads(bundle_json)
-        sig = bundle["dsseEnvelope"]["signatures"][0]["sig"]
-        bundle["dsseEnvelope"]["signatures"][0]["sig"] = (
-            ("B" if sig[0] == "A" else "A") + sig[1:]
-        )
+        assert bundle["mediaType"] == "application/vnd.dev.sigstore.bundle.v2.0+json", bundle["mediaType"]
+        sig_obj = bundle["verificationMaterial"]["publicKey"]["signature"]
+        sig = sig_obj["signature"]
+        sig_obj["signature"] = ("B" if sig[0] == "A" else "A") + sig[1:]
         return json.dumps(bundle, separators=(",", ":"))
 
     tampered = flip_signature(a_signature).replace("'", chr(39) * 2)

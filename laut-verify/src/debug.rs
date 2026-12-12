@@ -264,13 +264,13 @@ fn read_body(url: &str, resp: ureq::Response) -> Result<Vec<u8>, CorpusError> {
     Ok(buf)
 }
 
-/// Scan a Sigstore v0.3 bundle for its `laut-debug-preimage` byproduct without
-/// verifying the signature. Returns `(drv_name, drv_path, aterm_preimage)` if
-/// all three are present. Debug inspection is deliberately unauthenticated and
-/// never admits claims into verification.
+/// Scan a Sigstore bundle (v2.0 or v0.3) for its `laut-debug-preimage`
+/// byproduct without verifying the signature. Returns `(drv_name, drv_path,
+/// aterm_preimage)` if all three are present. Debug inspection is deliberately
+/// unauthenticated and never admits claims into verification.
 pub fn extract_debug_from_bundle(bundle_json: &str) -> Option<(String, String, String)> {
     let bundle = attestation::parse_bundle(bundle_json.as_bytes()).ok()?;
-    let payload_bytes = attestation::decode(&bundle.dsse_envelope.payload).ok()?;
+    let payload_bytes = bundle.payload_bytes().ok()?;
     let statement: Value = serde_json::from_slice(&payload_bytes).ok()?;
     let byproducts = statement
         .pointer("/predicate/runDetails/byproducts")?
@@ -440,32 +440,42 @@ mod tests {
                 }
             }
         });
-        let bundle = serde_json::json!({
-            "mediaType": attestation::BUNDLE_TYPE,
+        let payload_b64 = attestation::encode(serde_json::to_vec(&statement).unwrap());
+        let bundle_v2 = serde_json::json!({
+            "mediaType": attestation::BUNDLE_V2_TYPE,
+            "verificationMaterial": {"publicKey": {"signature": {"signature": "AAAA"}}},
+            "payload": {
+                "payloadType": attestation::PAYLOAD_TYPE,
+                "payload": payload_b64,
+            }
+        });
+        let bundle_v03 = serde_json::json!({
+            "mediaType": attestation::BUNDLE_V03_TYPE,
             "verificationMaterial": {"publicKey": {"hint": "h"}},
             "dsseEnvelope": {
                 "payloadType": attestation::PAYLOAD_TYPE,
-                "payload": attestation::encode(serde_json::to_vec(&statement).unwrap()),
+                "payload": payload_b64,
                 "signatures": [{"keyid": "h", "sig": "AAAA"}],
             }
         });
-        let (name, path, aterm) =
-            extract_debug_from_bundle(&serde_json::to_string(&bundle).unwrap()).unwrap();
-        assert_eq!(name, "hello");
-        assert_eq!(path, "/nix/store/abc-hello.drv");
-        assert_eq!(aterm, "Derive(...)");
+        for bundle in [bundle_v2, bundle_v03] {
+            let (name, path, aterm) =
+                extract_debug_from_bundle(&serde_json::to_string(&bundle).unwrap()).unwrap();
+            assert_eq!(name, "hello");
+            assert_eq!(path, "/nix/store/abc-hello.drv");
+            assert_eq!(aterm, "Derive(...)");
+        }
     }
 
     #[test]
     fn extract_debug_returns_none_when_byproduct_missing() {
         let statement = serde_json::json!({"predicate": {"runDetails": {}}});
         let bundle = serde_json::json!({
-            "mediaType": attestation::BUNDLE_TYPE,
-            "verificationMaterial": {"publicKey": {"hint": "h"}},
-            "dsseEnvelope": {
+            "mediaType": attestation::BUNDLE_V2_TYPE,
+            "verificationMaterial": {"publicKey": {"signature": {"signature": "AAAA"}}},
+            "payload": {
                 "payloadType": attestation::PAYLOAD_TYPE,
                 "payload": attestation::encode(serde_json::to_vec(&statement).unwrap()),
-                "signatures": [{"keyid": "h", "sig": "AAAA"}],
             }
         });
         assert!(extract_debug_from_bundle(&serde_json::to_string(&bundle).unwrap()).is_none());

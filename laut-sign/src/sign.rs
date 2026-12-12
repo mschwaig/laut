@@ -174,8 +174,9 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
         .unwrap_or((None, None));
 
     let signing_key = keyfiles::parse_private_key_file(&cfg.secret_key_file)?;
+    let builder_id = attestation::builder_id(&signing_key.verifying_key())?;
 
-    let mut bundle = attestation::create_trace_bundle(
+    let statement = attestation::build_trace_statement(
         &input_hash,
         debug_data.as_ref(),
         &Value::Object(output_hashes_map),
@@ -183,13 +184,15 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
         invocation_id,
         flavor.as_deref(),
         version.as_deref(),
-        &signing_key,
+        &builder_id,
         from_ia,
     )?;
 
-    if let Some(rekor) = &cfg.rekor {
-        transparency::submit(&mut bundle, &signing_key.verifying_key(), rekor)?;
-    }
+    let bundle = if let Some(rekor) = &cfg.rekor {
+        transparency::sign_and_submit(&statement, &signing_key, rekor)?
+    } else {
+        attestation::Bundle::sign(&statement, &signing_key)?
+    };
 
     Ok(Some((input_hash, serde_json::to_string(&bundle)?)))
 }

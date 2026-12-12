@@ -15,30 +15,63 @@ part of the contract of both build types below.
 The in-toto Statement v1 / SLSA Provenance v1 payload defined below is
 independent of the outer authentication envelope. Trace collections are JSON
 Lines streams dispatched by each line's `mediaType`; verifiers ignore lines
-with unknown `mediaType` values without failing the collection.
+with unknown `mediaType` values without failing the collection. Serialize the
+statement once; verification uses those exact bytes, not canonicalized JSON.
+Reject duplicate JSON object keys.
 
-The current managed-key profile uses Sigstore Bundle v0.3
-(`application/vnd.dev.sigstore.bundle.v0.3+json`) with `dsseEnvelope`, payload
-type `application/vnd.in-toto+json`, and one DSSE signature over DSSE PAE.
-Serialize the statement once; verification uses those exact bytes, not
-canonicalized JSON. Reject duplicate JSON object keys.
+Post-quantum and classical algorithms are strictly separated by bundle version
+and never commingled:
 
-Supported managed-key build signing algorithms:
+### Sigstore Bundle v2.0 (Post-Quantum, Default)
 
-- **ECDSA P-384 with SHA-384** (`PKIX_ECDSA_P384_SHA_384`, ASN.1 DER signature)
-  — default for `laut generate-key`. Private keys are PKCS#8 or SEC1 PEM;
-  public keys are SPKI PEM or `[name:]ecdsa-p384:<base64-spki-der>`.
+Media type: `application/vnd.dev.sigstore.bundle.v2.0+json`
+(`dev.sigstore.bundle.v2`, unstable draft). Carries `payload` (`payloadType:
+"application/vnd.in-toto+json"`, base64 statement bytes) and
+`verificationMaterial` (proto3 `oneof` of `publicKey` or
+`transparencyLogProof`, with no public-key hints).
+
+- **ML-DSA-65** (FIPS 204, pure variant, empty context, NIST Level 3) —
+  **default** for `laut generate-key` and `services.laut.sign.keyAlgorithm`.
+  Private keys are RFC 9881 PKCS#8 PEM (seed-only or OpenSSL seed+expanded);
+  public keys are RFC 9881 SPKI PEM or `[name:]ml-dsa-65:<base64-spki-der>`.
+  Emits direct `verificationMaterial.publicKey` bundles signing
+  `"sigstore.dev/v1" || 0x00 || SHA256(SHA256(PAE))`. Logging ML-DSA-65 to
+  Rekor is currently rejected explicitly until C2SP (`idleaf-tlog`) and Rekor
+  assign an ML-DSA-65 receipt type.
+- **ML-DSA-44** (FIPS 204, pure variant, empty context, NIST Level 2) —
+  shorter post-quantum key for both direct (`verificationMaterial.publicKey`)
+  and logged (`verificationMaterial.transparencyLogProof`) Bundle v2.0 traces.
+  Logged bundles sign the C2SP `idleaf-tlog` leaf prefix
+  `"c2sp.org/idleaf-tlog" || 0x00 || 0x01 || SHA256(0x06 || raw_pubkey) || SHA256(SHA256(PAE))`
+  and embed the `c2sp.org/tlog-proof@v1` returned by Rekor `serve-identity`.
+  Because direct and logged v2.0 signatures use distinct domain separators, a
+  logged signature cannot be downgraded to a direct bundle by stripping the log
+  proof.
+
+Optional `verificationMaterial.publicKey.timestamps` (RFC 3161 timestamps) is
+preserved untouched on round-trip.
+
+### Sigstore Bundle v0.3 (Classical Compatibility)
+
+Media type: `application/vnd.dev.sigstore.bundle.v0.3+json` with `dsseEnvelope`,
+payload type `application/vnd.in-toto+json`, and one DSSE signature over DSSE
+PAE:
+
+- **ECDSA P-384 with SHA-384** (`PKIX_ECDSA_P384_SHA_384`, ASN.1 DER signature).
+  Private keys are PKCS#8 or SEC1 PEM; public keys are SPKI PEM or
+  `[name:]ecdsa-p384:<base64-spki-der>`.
 - **Ed25519ph** (`PKIX_ED25519_PH`, RFC 8032, SHA-512 prehash, empty context) —
   reuses existing Nix Ed25519 keyfiles (`name:<base64>`) as well as PKCS#8/SPKI
   PEM. Pure Ed25519 signatures are rejected.
 
-Public-key hints use the SSH `SHA256:<base64-without-padding>` fingerprint
-convention used by `go-securesystemslib`'s DSSE adapter (`ssh-ed25519` or
-`ecdsa-sha2-nistp384`). Producers emit the same hint in
-`verificationMaterial.publicKey.hint` and `dsseEnvelope.signatures[0].keyid`.
-Verifiers reject conflicting non-empty hints, allow an omitted/empty DSSE
-`keyid`, and never treat hints as authorities: verification always dispatches
-on and derives identity from the configured trusted key that verifies the claim.
+For v0.3 bundles, public-key hints use the SSH
+`SHA256:<base64-without-padding>` fingerprint convention used by
+`go-securesystemslib`'s DSSE adapter (`ssh-ed25519` or `ecdsa-sha2-nistp384`).
+Producers emit the same hint in `verificationMaterial.publicKey.hint` and
+`dsseEnvelope.signatures[0].keyid`. Verifiers reject conflicting non-empty
+hints, allow an omitted/empty DSSE `keyid`, and never treat hints as
+authorities: verification always dispatches on and derives identity from the
+configured trusted key that verifies the claim.
 
 `verificationMaterial.timestampVerificationData` (optional RFC 3161 timestamps
 defined by Sigstore Bundle v0.3) is accepted and preserved untouched on
@@ -234,13 +267,13 @@ unauthenticated and does not admit claims into verification.
 ## Hardware Attestation Byproducts
 
 Hardware-attested builders (see [hardware-attested builds](hardware-attestation.md))
-keep the standard Sigstore Bundle v0.3 outer envelope signed by a dedicated
-long-lived operator key `K_op`, and attach hardware attestation evidence under
-`predicate.runDetails.byproducts`. Attestation monotonically strengthens a
-claim and does **not** set a `criticalFeatures` marker; consumers that do not
-require attestation may ignore the byproduct while consumers that configure
-`require_attestation` on a trust-model key leaf enforce both `K_op` and the
-hardware evidence.
+keep the standard Sigstore Bundle (v2.0 or v0.3) outer envelope signed by a
+dedicated long-lived operator key `K_op`, and attach hardware attestation
+evidence under `predicate.runDetails.byproducts`. Attestation monotonically
+strengthens a claim and does **not** set a `criticalFeatures` marker; consumers
+that do not require attestation may ignore the byproduct while consumers that
+configure `require_attestation` on a trust-model key leaf enforce both `K_op`
+and the hardware evidence.
 
 ### Claim Commitment
 
@@ -316,11 +349,16 @@ preserves concurrent contributions.
 Cache URLs name the cache root. The debug corpus uses that same root and scans
 `traces/nix-ca-rdrv/`, requiring a directory listing for HTTP caches.
 
-Direct bundles have no `tlogEntries`. Logged bundles attach verified Rekor v2
-`hashedrekord` v0.0.2 evidence binding the DSSE PAE digest (`SHA2_384` for
-ECDSA P-384, `SHA2_512` for Ed25519ph), signature, and public key SPKI to a
-signed checkpoint via an inclusion proof. The log's Merkle tree uses RFC 6962
-SHA-256, independently of the signing hash.
+Direct v2.0 bundles carry `verificationMaterial.publicKey` (no log proof);
+logged v2.0 bundles carry `verificationMaterial.transparencyLogProof` with a
+`c2sp.org/tlog-proof@v1` inclusion proof and C2SP `subtree/v1` timestamped
+ML-DSA-44 checkpoint binding the `c2sp.org/idleaf-tlog` leaf
+(`0x01 || SHA256(0x06 || raw_pubkey) || SHA256(SHA256(PAE)) || SHA256(sig)`).
+Direct v0.3 bundles have no `tlogEntries`; logged v0.3 bundles attach verified
+Rekor v2 `hashedrekord` v0.0.2 evidence binding the DSSE PAE digest (`SHA2_384`
+for ECDSA P-384, `SHA2_512` for Ed25519ph), signature, and public key SPKI to a
+signed checkpoint via an inclusion proof. Both log modes use RFC 6962 SHA-256
+Merkle trees.
 
 Log keys and identities are configured independently of trusted build signers.
 A log does not grant build authority. A verification-wide logged requirement
@@ -356,16 +394,17 @@ TrustedRoot v0.1 JSON file. The `tlogs` entries provide `baseUrl`,
 `hashAlgorithm: "SHA2_256"`, and `publicKey` with base64 DER `rawBytes` and
 `keyDetails`. Supported checkpoint key details are:
 
-- `PKIX_ECDSA_P384_SHA_384` (ASN.1 DER ECDSA over P-384)
-- `PKIX_ECDSA_P256_SHA_256` (ASN.1 DER ECDSA over P-256)
-- `PKIX_ED25519` (pure Ed25519 checkpoints)
-
-They are independent of the build signer's key algorithm.
+- `ML_DSA_44` (C2SP `subtree/v1` timestamped ML-DSA-44 checkpoints for Bundle
+  v2.0 / Rekor `serve-identity`; extension lines are forbidden)
+- `PKIX_ECDSA_P384_SHA_384` (ASN.1 DER ECDSA over P-384, Bundle v0.3 only)
+- `PKIX_ECDSA_P256_SHA_256` (ASN.1 DER ECDSA over P-256, Bundle v0.3 only)
+- `PKIX_ED25519` (pure Ed25519 checkpoints, Bundle v0.3 only)
 
 Configure the log's checkpoint origin as its scheme-less `baseUrl`, without a
-trailing slash. For Ed25519 logs, the full checkpoint key ID is SHA-256 of
-`origin || LF || 0x01 || raw_public_key`. For ECDSA (P-256 and P-384) it is
-SHA-256 of DER SPKI, following Rekor's convention. Any supplied `logId` or
+trailing slash. For `ML_DSA_44` logs, the full checkpoint key ID is SHA-256 of
+`origin || LF || 0x06 || raw_1312B_public_key`. For Ed25519 logs, it is SHA-256
+of `origin || LF || 0x01 || raw_32B_public_key`. For ECDSA (P-256 and P-384) it
+is SHA-256 of DER SPKI, following Rekor's convention. Any supplied `logId` or
 `checkpointKeyId` must match. Checkpoint signatures use the first four bytes of
 that ID as their hint. The log's signing keys must be trusted out of band,
 never learned from the returned bundle or fetched from the submission endpoint.
@@ -376,13 +415,15 @@ Only the `tlogs` part of TrustedRoot is used. Certificate authorities, identity
 providers, timestamp authorities, and automatic updates are not enabled.
 
 Submission retries transient errors with the same signature and statement.
-An HTTP 409 duplicate-submission conflict is surfaced as an error rather than
-silently re-signing or attempting online proof recovery. The returned proof
-must be validated before a logged bundle is published. Cache publication
-retries preserve the same complete bundle and use conditional writes.
+For v0.3 `serve`, an HTTP 409 duplicate-submission conflict is surfaced as an
+error rather than silently re-signing or attempting online proof recovery; for
+v2.0 `serve-identity`, Rekor returns HTTP 200 OK with a fresh `tlog-proof` for
+duplicate submissions, which is authenticated identically to a 201 response.
+The returned proof must be validated before a logged bundle is published. Cache
+publication retries preserve the same complete bundle and use conditional writes.
 
-The private interoperability tests pin Rekor v2.3.0 and sigstore-go v1.3.0,
-exercising both ECDSA P-384 and Ed25519ph build signers against an ECDSA P-384
-private Rekor v2 log. Tests use a default-port log URL: `sigstore-go` v1.3.0
-derives note names using `Hostname()` and does not preserve non-default ports
-or path components. Laut retains them in its explicitly configured origin.
+The private interoperability tests pin Rekor v2.4.10 (`serve-identity` for
+ML-DSA-44 Bundle v2.0 with ML-DSA-44 checkpoints, and `serve` for classical
+v0.3) and `sigstore-go` v1.3.0 (for v0.3 classical interop; v2.0 `sigstore-go`
+interop is deferred until upstream `sigstore-go` catches up to `rekor-tiles`
+PR #1076's `c2sp.org/idleaf-tlog` leaf format and implements `KeyVerifier`).
