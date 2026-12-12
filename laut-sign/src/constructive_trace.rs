@@ -241,18 +241,15 @@ mod tests {
             compute_resolved_input_hash_ia("self", aterm.as_bytes(), input_sources, &subs)
                 .expect("substitution succeeds");
 
-        assert!(drv_path.ends_with("-self.drv"));
-        // IA hashes are gone.
-        assert!(!new_aterm.contains(SELF_IA));
-        assert!(!new_aterm.contains(INPUT_OUT_IA));
-        // Own output path replaced by downstream placeholder.
-        assert!(new_aterm.contains(&self_placeholder));
-        // Dep output replaced by synthetic CA path.
-        assert!(new_aterm.contains(INPUT_OUT_CA));
-        // Output tuple has floating-CA shape: empty path, r:sha256.
-        assert!(new_aterm.contains(r#"("out","","r:sha256","")"#));
-        // inputDrvs cleared, synthetic CA folded into inputSrcs.
-        assert!(!new_aterm.contains(&format!("/nix/store/{}-inp.drv", INPUT_DRV)));
+        // Independent text-path vector: see docs/synthetic-input-hashing.md.
+        assert_eq!(new_aterm, concat!(
+            r#"Derive([("out","","r:sha256","")],[],"#,
+            r#"["/nix/store/ffffffffffffffffffffffffffffffff-input-out"],"#,
+            r#""x86_64-linux","/bin/sh",[],"#,
+            r#"[("dep","/nix/store/ffffffffffffffffffffffffffffffff-input-out"),"#,
+            r#"("out","/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9")])"#,
+        ));
+        assert_eq!(drv_path, "/nix/store/s0nvh6mgl5784bbsfvxc8wy0csgp6km4-self.drv");
     }
 
     #[test]
