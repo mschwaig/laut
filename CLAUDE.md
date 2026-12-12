@@ -6,7 +6,7 @@
 Nix build traces. Traces are encoded as Sigstore Bundle v2.0 JSON envelopes
 (for post-quantum ML-DSA-65 / ML-DSA-44 keys, with optional offline-verifiable
 Rekor v2 `serve-identity` / `c2sp.org/tlog-proof@v1` proofs) alongside Sigstore
-Bundle v0.3 JSON envelopes (for classical ECDSA P-384 / Ed25519ph keys),
+Bundle v0.3 JSON envelopes (for classical Ed25519ph keys),
 carrying in-toto Statement v1 / SLSA Provenance v1 claims and supporting
 configurable trust models and verifiable provenance data for builds.
 
@@ -22,7 +22,7 @@ Cargo workspace at the repo root, three members:
   layout (HTTP upload), the local trace DB, SLSA/in-toto Sigstore Bundle v2.0
   & v0.3 assembly (`attestation.rs`), Rekor v2 (`serve-identity` & `serve`)
   submission & offline verification (`transparency.rs`), algorithm-typed
-  keyfile parsing and generation (ML-DSA-65, ML-DSA-44, ECDSA P-384, Ed25519ph),
+  keyfile parsing and generation (ML-DSA-65, ML-DSA-44, Ed25519ph),
   and `nix` subprocess wrappers.
 - `laut-verify/` — verify-side only: the orchestrator pipeline (under
   `src/orchestrator/`), the trust-model evaluator, signature verification,
@@ -126,7 +126,7 @@ a failure there only warns, so a blocked DB can't stop nix builds.
 Exit codes: `0` = signed or no-op (the hook fired on the unresolved drv or
 on a FOD), `1` = error. Plain `laut sign` exits `117` on a no-op.
 
-`laut generate-key [--algorithm ml-dsa-65|ml-dsa-44|ecdsa-p384|ed25519] PATH`
+`laut generate-key [--algorithm ml-dsa-65|ml-dsa-44|ed25519] PATH`
 creates a host key (default ML-DSA-65 RFC 9881 PKCS#8 PEM, plus RFC 9881 SPKI
 PEM at `PATH.public`) unless PATH exists; a `generated` trust-model leaf refers
 to it by that PATH.
@@ -166,9 +166,8 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 - **Sign-side orchestration**: `laut-sign/src/sign.rs` is the entry; the
   SLSA/in-toto Sigstore Bundle v2.0 & v0.3 assembly is in `attestation.rs`,
   Rekor v2 (`serve-identity` & `serve`) submission & offline verification in
-  `transparency.rs`, algorithm-typed keys (ML-DSA-65, ML-DSA-44, ECDSA P-384,
-  Ed25519ph) in `keyfiles.rs`, and the `$NIX_CONFIG` regex in
-  `sign/nix_version.rs`.
+  `transparency.rs`, algorithm-typed keys (ML-DSA-65, ML-DSA-44, Ed25519ph)
+  in `keyfiles.rs`, and the `$NIX_CONFIG` regex in `sign/nix_version.rs`.
 - **Verify-side orchestration**: `laut-verify/src/orchestrator.rs` is the
   entry. Sub-modules under `orchestrator/`:
   - `tree.rs` — DFS that builds `UnresolvedDerivation` nodes.

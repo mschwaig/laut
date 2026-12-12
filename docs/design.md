@@ -81,8 +81,8 @@ The signed claim (in-toto Statement v1 + SLSA Provenance v1) and DSSE envelope
 are algorithm-agnostic. Algorithm dispatch is driven strictly by the verifier's
 configured key type, never by untrusted envelope headers or hints. Multiple
 keys of different algorithms can coexist in the same cache collection and be
-combined inside a `TrustModel` (for example, requiring both a classical ECDSA
-P-384 signature and a post-quantum signature as a hybrid threshold).
+combined inside a `TrustModel` (for example, requiring both a classical
+signature and a post-quantum signature as a hybrid threshold).
 
 ## Execution Boundaries
 

@@ -1,6 +1,6 @@
 //! Managed-key Sigstore bundles (v2.0 for ML-DSA post-quantum keys and v0.3
-//! for classical ECDSA P-384 / Ed25519ph keys) and laut's SLSA provenance
-//! profile. See docs/slsa-provenance-v1.md for the wire contract.
+//! for classical Ed25519ph keys) and laut's SLSA provenance profile.
+//! See docs/slsa-provenance-v1.md for the wire contract.
 //!
 //! Trace collections are JSON Lines streams dispatched by each line's
 //! `mediaType`:
@@ -11,8 +11,7 @@
 //!   `c2sp.org/tlog-proof@v1` + signature over `c2sp.org/idleaf-tlog || 0x00 ||
 //!   leaf_prefix`).
 //! - `application/vnd.dev.sigstore.bundle.v0.3+json` — Sigstore Bundle v0.3
-//!   carrying a DSSE envelope signed by a classical key (`ECDSA P-384` or
-//!   `Ed25519ph`).
+//!   carrying a DSSE envelope signed by a classical `Ed25519ph` key.
 //!
 //! Post-quantum and classical algorithms are strictly separated by bundle
 //! version and never commingled.
@@ -327,7 +326,7 @@ impl Bundle {
     /// Sign `statement` into a direct (unlogged) bundle matching `key`'s
     /// algorithm family:
     /// - `MlDsa65` / `MlDsa44` -> Sigstore Bundle v2.0 (`verificationMaterial.publicKey`)
-    /// - `EcdsaP384` / `Ed25519Ph` -> Sigstore Bundle v0.3 (`dsseEnvelope`)
+    /// - `Ed25519Ph` -> Sigstore Bundle v0.3 (`dsseEnvelope`)
     pub fn sign(statement: &Value, key: &LautSigningKey) -> Result<Self, Error> {
         let verifying = key.verifying_key();
         validate_statement(statement, &verifying)?;
@@ -1010,7 +1009,6 @@ mod tests {
     use super::*;
     use crate::keyfiles::{mldsa44_from_seed, mldsa65_from_seed};
     use ed25519_dalek::{Signer, SigningKey as EdSigningKey};
-    use p384::ecdsa::SigningKey as P384SigningKey;
 
     fn make_fixture(key: LautSigningKey) -> (LautSigningKey, Bundle) {
         let bundle = create_trace_bundle(
@@ -1040,20 +1038,9 @@ mod tests {
         make_fixture(LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32])))
     }
 
-    fn p384_fixture() -> (LautSigningKey, Bundle) {
-        make_fixture(LautSigningKey::EcdsaP384(P384SigningKey::random(
-            &mut rand::rngs::OsRng,
-        )))
-    }
-
     #[test]
-    fn round_trip_mldsa65_mldsa44_p384_and_ed25519ph() {
-        for (key, bundle) in [
-            mldsa65_fixture(),
-            mldsa44_fixture(),
-            p384_fixture(),
-            ed25519_fixture(),
-        ] {
+    fn round_trip_mldsa65_mldsa44_and_ed25519ph() {
+        for (key, bundle) in [mldsa65_fixture(), mldsa44_fixture(), ed25519_fixture()] {
             let expected_media = if key.is_post_quantum() {
                 BUNDLE_V2_TYPE
             } else {
@@ -1126,12 +1113,10 @@ mod tests {
         let (k65, b65) = mldsa65_fixture();
         let (k44, b44) = mldsa44_fixture();
         let (ked, bed) = ed25519_fixture();
-        let (kp384, bp384) = p384_fixture();
         assert!(b65.verify(&k44.verifying_key()).is_err());
-        assert!(b65.verify(&kp384.verifying_key()).is_err());
         assert!(b65.verify(&ked.verifying_key()).is_err());
         assert!(b44.verify(&k65.verifying_key()).is_err());
-        assert!(bp384.verify(&k65.verifying_key()).is_err());
+        assert!(bed.verify(&k65.verifying_key()).is_err());
         assert!(bed.verify(&k44.verifying_key()).is_err());
     }
 
@@ -1213,7 +1198,7 @@ mod tests {
 
     #[test]
     fn bundle_v03_timestamp_material_and_empty_keyid_allowed() {
-        let (key, mut bundle) = p384_fixture();
+        let (key, mut bundle) = ed25519_fixture();
         let Bundle::V03(ref mut v03) = bundle else {
             unreachable!()
         };

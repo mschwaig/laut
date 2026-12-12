@@ -123,7 +123,6 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey as EdSigningKey;
     use laut_sign::keyfiles::LautSigningKey;
-    use p384::ecdsa::SigningKey as P384SigningKey;
     use serde_json::json;
 
     fn trusted_entry(name: &str, sk: &LautSigningKey) -> Vec<TrustedKey> {
@@ -142,7 +141,6 @@ mod tests {
             laut_sign::keyfiles::mldsa65_from_seed([0x65; 32]),
             laut_sign::keyfiles::mldsa44_from_seed([0x44; 32]),
             LautSigningKey::Ed25519Ph(EdSigningKey::from_bytes(&[7; 32])),
-            LautSigningKey::EcdsaP384(P384SigningKey::from_slice(&[11u8; 48]).unwrap()),
         ];
         for key in keys {
             let hash = "0".repeat(32);

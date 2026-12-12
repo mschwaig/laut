@@ -10,15 +10,12 @@
 //!   `serve-identity` / `c2sp.org/idleaf-tlog` + `c2sp.org/tlog-proof@v1`).
 //!   RFC 9881 PKCS#8 PEM private keys; RFC 9881 SPKI PEM or
 //!   `[name:]ml-dsa-44:<base64-spki-der>` public keys.
-//! - **ECDSA P-384 (SHA-384)** — classical Sigstore Bundle v0.3 compatibility.
-//!   PKCS#8 / SEC1 PEM private keys; SPKI PEM or
-//!   `[name:]ecdsa-p384:<base64-spki-der>` public keys.
 //! - **Ed25519ph (SHA-512)** — classical Sigstore Bundle v0.3 / legacy Nix
 //!   keyfile compatibility. PKCS#8 PEM or Nix `name:<base64>` private keys;
 //!   SPKI PEM, `[name:]ed25519[ph]:<base64>`, or Nix `name:<base64>` public keys.
 //!
 //! Dispatch is always driven by the configured key type, never by untrusted
-//! wire headers. Post-quantum keys (ML-DSA) and classical keys (ECDSA/Ed25519)
+//! wire headers. Post-quantum keys (ML-DSA) and classical keys (Ed25519ph)
 //! are never commingled across Bundle v2.0 and Bundle v0.3 containers.
 
 use std::fs::{OpenOptions, Permissions};
@@ -31,7 +28,10 @@ use base64::Engine as _;
 use data_encoding::BASE64;
 use ed25519_dalek::{
     Signature as EdSignature, SigningKey as EdSigningKey, VerifyingKey as EdVerifyingKey,
-    pkcs8::{DecodePrivateKey as _, DecodePublicKey as _},
+    pkcs8::{
+        DecodePrivateKey as _, DecodePublicKey as _, EncodePublicKey as _,
+        spki::der::pem::LineEnding as EdLineEnding,
+    },
 };
 use ml_dsa::{
     Keypair as _, MlDsa44, MlDsa65, MlDsaParams,
@@ -42,12 +42,6 @@ use ml_dsa::{
 use nix_compat::narinfo::{
     SigningKeyError, VerifyingKey as NixVerifyingKey, VerifyingKeyError, parse_keypair,
 };
-use p384::ecdsa::{
-    DerSignature as P384DerSignature, SigningKey as P384SigningKey,
-    VerifyingKey as P384VerifyingKey,
-    signature::{Signer as _, Verifier as _},
-};
-use p384::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
 use pkcs8::{
     DecodePrivateKey as _, DecodePublicKey as _, EncodePrivateKey as _, EncodePublicKey as _,
     LineEnding as Pkcs8LineEnding, PrivateKeyInfoRef,
@@ -63,7 +57,6 @@ use crate::thumbprint;
 pub enum KeyAlgorithm {
     MlDsa65,
     MlDsa44,
-    EcdsaP384,
     Ed25519Ph,
 }
 
@@ -74,10 +67,9 @@ impl FromStr for KeyAlgorithm {
         match s {
             "ml-dsa-65" | "mldsa-65" | "mldsa65" => Ok(Self::MlDsa65),
             "ml-dsa-44" | "mldsa-44" | "mldsa44" => Ok(Self::MlDsa44),
-            "ecdsa-p384" | "p384" => Ok(Self::EcdsaP384),
             "ed25519" | "ed25519ph" => Ok(Self::Ed25519Ph),
             other => Err(format!(
-                "unsupported key algorithm {other:?} (expected 'ml-dsa-65', 'ml-dsa-44', 'ecdsa-p384', or 'ed25519')"
+                "unsupported key algorithm {other:?} (expected 'ml-dsa-65', 'ml-dsa-44', or 'ed25519')"
             )),
         }
     }
@@ -109,7 +101,6 @@ pub enum LautSigningKey {
     MlDsa65(Box<MlDsaSigningKey<MlDsa65>>),
     MlDsa44(Box<MlDsaSigningKey<MlDsa44>>),
     Ed25519Ph(EdSigningKey),
-    EcdsaP384(P384SigningKey),
 }
 
 impl std::fmt::Debug for LautSigningKey {
@@ -118,7 +109,6 @@ impl std::fmt::Debug for LautSigningKey {
             Self::MlDsa65(_) => f.write_str("LautSigningKey::MlDsa65(..)"),
             Self::MlDsa44(_) => f.write_str("LautSigningKey::MlDsa44(..)"),
             Self::Ed25519Ph(_) => f.write_str("LautSigningKey::Ed25519Ph(..)"),
-            Self::EcdsaP384(_) => f.write_str("LautSigningKey::EcdsaP384(..)"),
         }
     }
 }
@@ -129,7 +119,6 @@ pub enum LautVerifyingKey {
     MlDsa65(Box<MlDsaVerifyingKey<MlDsa65>>),
     MlDsa44(Box<MlDsaVerifyingKey<MlDsa44>>),
     Ed25519Ph(EdVerifyingKey),
-    EcdsaP384(P384VerifyingKey),
 }
 
 impl Eq for LautVerifyingKey {}
@@ -140,7 +129,6 @@ impl LautSigningKey {
             Self::MlDsa65(k) => LautVerifyingKey::MlDsa65(Box::new(k.verifying_key().clone())),
             Self::MlDsa44(k) => LautVerifyingKey::MlDsa44(Box::new(k.verifying_key().clone())),
             Self::Ed25519Ph(k) => LautVerifyingKey::Ed25519Ph(k.verifying_key()),
-            Self::EcdsaP384(k) => LautVerifyingKey::EcdsaP384(*k.verifying_key()),
         }
     }
 
@@ -154,16 +142,14 @@ impl LautSigningKey {
         match self {
             Self::MlDsa65(k) => Ok(k.sign(message).encode().to_vec()),
             Self::MlDsa44(k) => Ok(k.sign(message).encode().to_vec()),
-            Self::Ed25519Ph(_) | Self::EcdsaP384(_) => Err(Error::UnsupportedAlgorithm(
+            Self::Ed25519Ph(_) => Err(Error::UnsupportedAlgorithm(
                 "Sigstore v2.0 ML-DSA signing requires an ML-DSA-65 or ML-DSA-44 key".into(),
             )),
         }
     }
 
-    /// Sign DSSE Pre-Authentication Encoding bytes for Sigstore Bundle v0.3.
-    ///
-    /// - `Ed25519Ph`: RFC 8032 Ed25519ph (SHA-512 prehash, empty context), 64 bytes.
-    /// - `EcdsaP384`: RFC 6979 ECDSA over P-384 with SHA-384, ASN.1 DER encoded.
+    /// Sign DSSE Pre-Authentication Encoding bytes for Sigstore Bundle v0.3
+    /// (RFC 8032 Ed25519ph, SHA-512 prehash, empty context, 64 bytes).
     pub fn sign_pae(&self, pae: &[u8]) -> Result<Vec<u8>, Error> {
         match self {
             Self::Ed25519Ph(k) => {
@@ -171,10 +157,6 @@ impl LautSigningKey {
                     .sign_prehashed(Sha512::new_with_prefix(pae), None)
                     .map_err(|e| Error::Signature(e.to_string()))?;
                 Ok(sig.to_bytes().to_vec())
-            }
-            Self::EcdsaP384(k) => {
-                let sig: P384DerSignature = k.sign(pae);
-                Ok(sig.as_bytes().to_vec())
             }
             Self::MlDsa65(_) | Self::MlDsa44(_) => Err(Error::UnsupportedAlgorithm(
                 "ML-DSA keys use Sigstore Bundle v2.0, not v0.3 DSSE envelopes".into(),
@@ -189,7 +171,6 @@ impl LautVerifyingKey {
             Self::MlDsa65(_) => "ml-dsa-65",
             Self::MlDsa44(_) => "ml-dsa-44",
             Self::Ed25519Ph(_) => "ed25519ph",
-            Self::EcdsaP384(_) => "ecdsa-p384",
         }
     }
 
@@ -223,11 +204,6 @@ impl LautVerifyingKey {
                 .as_bytes()
                 .to_vec()),
             Self::Ed25519Ph(k) => Ok(thumbprint::ed25519_spki(k.as_bytes())),
-            Self::EcdsaP384(k) => Ok(k
-                .to_public_key_der()
-                .map_err(|e| Error::InvalidKey(e.to_string()))?
-                .as_bytes()
-                .to_vec()),
         }
     }
 
@@ -241,10 +217,7 @@ impl LautVerifyingKey {
                 .to_public_key_pem(Pkcs8LineEnding::LF)
                 .map_err(|e| Error::InvalidKey(e.to_string())),
             Self::Ed25519Ph(k) => k
-                .to_public_key_pem(LineEnding::LF)
-                .map_err(|e| Error::InvalidKey(e.to_string())),
-            Self::EcdsaP384(k) => k
-                .to_public_key_pem(LineEnding::LF)
+                .to_public_key_pem(EdLineEnding::LF)
                 .map_err(|e| Error::InvalidKey(e.to_string())),
         }
     }
@@ -268,18 +241,6 @@ impl LautVerifyingKey {
                 k.as_bytes(),
             ]
             .concat(),
-            Self::EcdsaP384(k) => {
-                // RFC 5656: string("ecdsa-sha2-nistp384") || string("nistp384") || string(Q)
-                // where Q is the 97-byte uncompressed SEC1 point (0x04 || X || Y).
-                let point = k.to_encoded_point(false);
-                debug_assert_eq!(point.as_bytes().len(), 97);
-                [
-                    b"\x00\x00\x00\x13ecdsa-sha2-nistp384\x00\x00\x00\x08nistp384\x00\x00\x00\x61"
-                        .as_slice(),
-                    point.as_bytes(),
-                ]
-                .concat()
-            }
             Self::MlDsa65(_) | Self::MlDsa44(_) => {
                 return Err(Error::UnsupportedAlgorithm(
                     "ML-DSA keys do not use v0.3 SSH DSSE key hints".into(),
@@ -307,7 +268,7 @@ impl LautVerifyingKey {
                 k.verify(message, &sig)
                     .map_err(|e| Error::Signature(e.to_string()))
             }
-            Self::Ed25519Ph(_) | Self::EcdsaP384(_) => Err(Error::UnsupportedAlgorithm(
+            Self::Ed25519Ph(_) => Err(Error::UnsupportedAlgorithm(
                 "Sigstore v2.0 ML-DSA verification requires an ML-DSA-65 or ML-DSA-44 key".into(),
             )),
         }
@@ -322,12 +283,6 @@ impl LautVerifyingKey {
                 k.verify_prehashed_strict(Sha512::new_with_prefix(pae), None, &sig)
                     .map_err(|e| Error::Signature(e.to_string()))
             }
-            Self::EcdsaP384(k) => {
-                let sig = P384DerSignature::try_from(sig_bytes)
-                    .map_err(|e| Error::Signature(e.to_string()))?;
-                k.verify(pae, &sig)
-                    .map_err(|e| Error::Signature(e.to_string()))
-            }
             Self::MlDsa65(_) | Self::MlDsa44(_) => Err(Error::UnsupportedAlgorithm(
                 "ML-DSA keys use Sigstore Bundle v2.0, not v0.3 DSSE envelopes".into(),
             )),
@@ -340,9 +295,6 @@ impl LautVerifyingKey {
             Self::MlDsa65(_) => Ok(format!("{name}:ml-dsa-65:{}", BASE64.encode(&self.spki_der()?))),
             Self::MlDsa44(_) => Ok(format!("{name}:ml-dsa-44:{}", BASE64.encode(&self.spki_der()?))),
             Self::Ed25519Ph(k) => Ok(NixVerifyingKey::new(name.to_owned(), *k).to_string()),
-            Self::EcdsaP384(_) => {
-                Ok(format!("{name}:ecdsa-p384:{}", BASE64.encode(&self.spki_der()?)))
-            }
         }
     }
 }
@@ -405,7 +357,7 @@ where
 }
 
 /// Parse a private key from PEM (RFC 9881 PKCS#8 for ML-DSA-65 or ML-DSA-44,
-/// PKCS#8/SEC1 ECDSA P-384, or PKCS#8 Ed25519) or Nix `name:base64(seed||pk)`.
+/// or PKCS#8 Ed25519) or Nix `name:base64(seed||pk)`.
 pub fn parse_private_key_content(content: &str) -> Result<LautSigningKey, Error> {
     let trimmed = content.trim();
     if trimmed.starts_with("-----BEGIN ") {
@@ -415,17 +367,11 @@ pub fn parse_private_key_content(content: &str) -> Result<LautSigningKey, Error>
         if let Some(res) = decode_mldsa_pkcs8_pem::<MlDsa44>(trimmed) {
             return Ok(LautSigningKey::MlDsa44(Box::new(res?)));
         }
-        if let Ok(key) = P384SigningKey::from_pkcs8_pem(trimmed) {
-            return Ok(LautSigningKey::EcdsaP384(key));
-        }
-        if let Ok(secret) = p384::SecretKey::from_sec1_pem(trimmed) {
-            return Ok(LautSigningKey::EcdsaP384(P384SigningKey::from(secret)));
-        }
         if let Ok(key) = EdSigningKey::from_pkcs8_pem(trimmed) {
             return Ok(LautSigningKey::Ed25519Ph(key));
         }
         return Err(Error::InvalidKey(
-            "unsupported PEM private key (expected RFC 9881 PKCS#8 ML-DSA-65/ML-DSA-44, PKCS#8/SEC1 ECDSA P-384, or PKCS#8 Ed25519)"
+            "unsupported PEM private key (expected RFC 9881 PKCS#8 ML-DSA-65/ML-DSA-44 or PKCS#8 Ed25519)"
                 .into(),
         ));
     }
@@ -446,10 +392,9 @@ pub fn parse_private_key_file(path: &Path) -> Result<LautSigningKey, Error> {
 ///
 /// Accepts:
 /// - Standard SPKI PEM (`-----BEGIN PUBLIC KEY-----`) for ML-DSA-65, ML-DSA-44,
-///   ECDSA P-384, or Ed25519.
+///   or Ed25519.
 /// - Tagged `<name>:ml-dsa-65:<base64-spki-der>` or `ml-dsa-65:<base64-spki-der>`.
 /// - Tagged `<name>:ml-dsa-44:<base64-spki-der>` or `ml-dsa-44:<base64-spki-der>`.
-/// - Tagged `<name>:ecdsa-p384:<base64-spki-der>` or `ecdsa-p384:<base64-spki-der>`.
 /// - Tagged `<name>:ed25519:<base64>` / `<name>:ed25519ph:<base64>` (raw 32B or DER SPKI).
 /// - Legacy Nix Ed25519 `<name>:<base64-raw-32B>`.
 pub fn parse_public_key_spec(spec: &str) -> Result<(String, LautVerifyingKey), Error> {
@@ -459,13 +404,11 @@ pub fn parse_public_key_spec(spec: &str) -> Result<(String, LautVerifyingKey), E
             LautVerifyingKey::MlDsa65(Box::new(k))
         } else if let Ok(k) = MlDsaVerifyingKey::<MlDsa44>::from_public_key_pem(trimmed) {
             LautVerifyingKey::MlDsa44(Box::new(k))
-        } else if let Ok(k) = P384VerifyingKey::from_public_key_pem(trimmed) {
-            LautVerifyingKey::EcdsaP384(k)
         } else if let Ok(k) = EdVerifyingKey::from_public_key_pem(trimmed) {
             LautVerifyingKey::Ed25519Ph(k)
         } else {
             return Err(Error::InvalidKey(
-                "unsupported PEM public key (expected RFC 9881 SPKI ML-DSA-65/ML-DSA-44, ECDSA P-384, or Ed25519)"
+                "unsupported PEM public key (expected RFC 9881 SPKI ML-DSA-65/ML-DSA-44 or Ed25519)"
                     .into(),
             ));
         };
@@ -487,10 +430,6 @@ pub fn parse_public_key_spec(spec: &str) -> Result<(String, LautVerifyingKey), E
         }
         ["ml-dsa-44", b64] => {
             let key = parse_tagged_public_key("ml-dsa-44", b64)?;
-            Ok((key.algorithm_name().to_owned(), key))
-        }
-        ["ecdsa-p384", b64] => {
-            let key = parse_tagged_public_key("ecdsa-p384", b64)?;
             Ok((key.algorithm_name().to_owned(), key))
         }
         ["ed25519" | "ed25519ph", b64] => {
@@ -521,11 +460,6 @@ fn parse_tagged_public_key(alg: &str, b64: &str) -> Result<LautVerifyingKey, Err
             let k = MlDsaVerifyingKey::<MlDsa44>::from_public_key_der(&bytes)
                 .map_err(|e| Error::InvalidKey(format!("invalid ML-DSA-44 SPKI: {e}")))?;
             Ok(LautVerifyingKey::MlDsa44(Box::new(k)))
-        }
-        "ecdsa-p384" => {
-            let k = P384VerifyingKey::from_public_key_der(&bytes)
-                .map_err(|e| Error::InvalidKey(format!("invalid ECDSA P-384 SPKI: {e}")))?;
-            Ok(LautVerifyingKey::EcdsaP384(k))
         }
         "ed25519" | "ed25519ph" => {
             if bytes.len() == 32 {
@@ -590,16 +524,6 @@ pub fn generate_keypair(path: &Path, algorithm: KeyAlgorithm) -> Result<bool, Er
                 .map_err(|e| Error::InvalidKey(e.to_string()))?;
             (secret, public)
         }
-        KeyAlgorithm::EcdsaP384 => {
-            let signing = P384SigningKey::random(&mut rand::rngs::OsRng);
-            let secret = signing
-                .to_pkcs8_pem(LineEnding::LF)
-                .map_err(|e| Error::InvalidKey(e.to_string()))?
-                .to_string();
-            let public = LautVerifyingKey::EcdsaP384(*signing.verifying_key())
-                .to_spec_string("local")?;
-            (secret, public)
-        }
         KeyAlgorithm::Ed25519Ph => {
             let mut seed = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut seed);
@@ -654,7 +578,7 @@ fn write_atomic(path: &Path, mode: u32, content: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SECRET_KEY_LENGTH;
+    use ed25519_dalek::{SECRET_KEY_LENGTH, pkcs8::EncodePrivateKey as _};
     use pkcs8::der::Encode as _;
 
     fn nix_format(name: &str, seed: &[u8; SECRET_KEY_LENGTH]) -> String {
@@ -672,30 +596,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_pem_ed25519_p384_and_mldsa_keys() {
+    fn parses_pem_ed25519_and_mldsa_keys() {
         let ed = EdSigningKey::from_bytes(&[9u8; 32]);
-        let ed_pem = ed.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let ed_pem = ed.to_pkcs8_pem(EdLineEnding::LF).unwrap();
         let parsed = parse_private_key_content(&ed_pem).unwrap();
         assert_eq!(
             parsed.verifying_key(),
             LautVerifyingKey::Ed25519Ph(ed.verifying_key())
         );
 
-        let p384 = P384SigningKey::random(&mut rand::rngs::OsRng);
-        let p384_pem = p384.to_pkcs8_pem(LineEnding::LF).unwrap();
-        let parsed = parse_private_key_content(&p384_pem).unwrap();
-        assert_eq!(
-            parsed.verifying_key(),
-            LautVerifyingKey::EcdsaP384(*p384.verifying_key())
-        );
-
-        let pub_pem = p384
+        let ed_pub_pem = ed
             .verifying_key()
-            .to_public_key_pem(LineEnding::LF)
+            .to_public_key_pem(EdLineEnding::LF)
             .unwrap();
-        let (name, parsed_pub) = parse_public_key_spec(&pub_pem).unwrap();
-        assert_eq!(name, "ecdsa-p384");
-        assert_eq!(parsed_pub, LautVerifyingKey::EcdsaP384(*p384.verifying_key()));
+        let (ed_name, parsed_ed_pub) = parse_public_key_spec(&ed_pub_pem).unwrap();
+        assert_eq!(ed_name, "ed25519ph");
+        assert_eq!(parsed_ed_pub, LautVerifyingKey::Ed25519Ph(ed.verifying_key()));
 
         for (sk, expected_name, expected_raw_len, expected_sig_len) in [
             (mldsa65_from_seed([0x65; 32]), "ml-dsa-65", 1952usize, 3309usize),
@@ -816,7 +732,6 @@ mod tests {
         for alg in [
             KeyAlgorithm::MlDsa65,
             KeyAlgorithm::MlDsa44,
-            KeyAlgorithm::EcdsaP384,
             KeyAlgorithm::Ed25519Ph,
         ] {
             let dir = tempfile::tempdir().unwrap();

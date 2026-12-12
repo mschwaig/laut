@@ -53,10 +53,10 @@ in {
       example = lib.literalExpression "config.sops.secrets.laut-key.path";
       description = ''
         Runtime path to a secret key file readable by the nix-daemon:
-        RFC 9881 PKCS#8 PEM (ML-DSA-65 or ML-DSA-44), PKCS#8/SEC1 PEM
-        (ECDSA P-384 or Ed25519), or legacy Nix format (`name:base64-private-key`).
-        When using a Nix-format key with `copyStorePaths = true`, it is also
-        passed to `nix copy --secret-key-files`.
+        RFC 9881 PKCS#8 PEM (ML-DSA-65 or ML-DSA-44), PKCS#8 PEM (Ed25519),
+        or legacy Nix format (`name:base64-private-key`). When using a Nix-format
+        key with `copyStorePaths = true`, it is also passed to
+        `nix copy --secret-key-files`.
 
         Trust it by its public key in `services.laut.verify.trustModel`.
 
@@ -66,7 +66,7 @@ in {
     };
 
     keyAlgorithm = lib.mkOption {
-      type = lib.types.enum [ "ml-dsa-65" "ml-dsa-44" "ecdsa-p384" "ed25519" ];
+      type = lib.types.enum [ "ml-dsa-65" "ml-dsa-44" "ed25519" ];
       default = "ml-dsa-65";
       description = ''
         Algorithm for the auto-generated host key when `secretKeyFile` is null.

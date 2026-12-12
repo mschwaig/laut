@@ -8,7 +8,7 @@
 //! {
 //!   "caches": ["https://cache.example.org"],
 //!   "trust_model": { "threshold": 1, "of": [
-//!     { "key": "builderA:ecdsa-p384:<base64-spki>" },
+//!     { "key": "builderA:ml-dsa-65:<base64-spki>" },
 //!     { "generated": "/var/lib/laut/local.key" }
 //!   ] }
 //! }

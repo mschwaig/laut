@@ -57,17 +57,14 @@ Media type: `application/vnd.dev.sigstore.bundle.v0.3+json` with `dsseEnvelope`,
 payload type `application/vnd.in-toto+json`, and one DSSE signature over DSSE
 PAE:
 
-- **ECDSA P-384 with SHA-384** (`PKIX_ECDSA_P384_SHA_384`, ASN.1 DER signature).
-  Private keys are PKCS#8 or SEC1 PEM; public keys are SPKI PEM or
-  `[name:]ecdsa-p384:<base64-spki-der>`.
 - **Ed25519ph** (`PKIX_ED25519_PH`, RFC 8032, SHA-512 prehash, empty context) —
   reuses existing Nix Ed25519 keyfiles (`name:<base64>`) as well as PKCS#8/SPKI
   PEM. Pure Ed25519 signatures are rejected.
 
 For v0.3 bundles, public-key hints use the SSH
 `SHA256:<base64-without-padding>` fingerprint convention used by
-`go-securesystemslib`'s DSSE adapter (`ssh-ed25519` or `ecdsa-sha2-nistp384`).
-Producers emit the same hint in `verificationMaterial.publicKey.hint` and
+`go-securesystemslib`'s DSSE adapter (`ssh-ed25519`). Producers emit the same
+hint in `verificationMaterial.publicKey.hint` and
 `dsseEnvelope.signatures[0].keyid`. Verifiers reject conflicting non-empty
 hints, allow an omitted/empty DSSE `keyid`, and never treat hints as
 authorities: verification always dispatches on and derives identity from the
@@ -355,10 +352,9 @@ logged v2.0 bundles carry `verificationMaterial.transparencyLogProof` with a
 ML-DSA-44 checkpoint binding the `c2sp.org/idleaf-tlog` leaf
 (`0x01 || SHA256(0x06 || raw_pubkey) || SHA256(SHA256(PAE)) || SHA256(sig)`).
 Direct v0.3 bundles have no `tlogEntries`; logged v0.3 bundles attach verified
-Rekor v2 `hashedrekord` v0.0.2 evidence binding the DSSE PAE digest (`SHA2_384`
-for ECDSA P-384, `SHA2_512` for Ed25519ph), signature, and public key SPKI to a
-signed checkpoint via an inclusion proof. Both log modes use RFC 6962 SHA-256
-Merkle trees.
+Rekor v2 `hashedrekord` v0.0.2 evidence binding the DSSE PAE `SHA2_512` digest,
+Ed25519ph signature, and public key SPKI to a signed checkpoint via an
+inclusion proof. Both log modes use RFC 6962 SHA-256 Merkle trees.
 
 Log keys and identities are configured independently of trusted build signers.
 A log does not grant build authority. A verification-wide logged requirement
@@ -396,15 +392,14 @@ TrustedRoot v0.1 JSON file. The `tlogs` entries provide `baseUrl`,
 
 - `ML_DSA_44` (C2SP `subtree/v1` timestamped ML-DSA-44 checkpoints for Bundle
   v2.0 / Rekor `serve-identity`; extension lines are forbidden)
-- `PKIX_ECDSA_P384_SHA_384` (ASN.1 DER ECDSA over P-384, Bundle v0.3 only)
 - `PKIX_ECDSA_P256_SHA_256` (ASN.1 DER ECDSA over P-256, Bundle v0.3 only)
 - `PKIX_ED25519` (pure Ed25519 checkpoints, Bundle v0.3 only)
 
 Configure the log's checkpoint origin as its scheme-less `baseUrl`, without a
 trailing slash. For `ML_DSA_44` logs, the full checkpoint key ID is SHA-256 of
 `origin || LF || 0x06 || raw_1312B_public_key`. For Ed25519 logs, it is SHA-256
-of `origin || LF || 0x01 || raw_32B_public_key`. For ECDSA (P-256 and P-384) it
-is SHA-256 of DER SPKI, following Rekor's convention. Any supplied `logId` or
+of `origin || LF || 0x01 || raw_32B_public_key`. For ECDSA P-256 it is SHA-256
+of DER SPKI, following Rekor's convention. Any supplied `logId` or
 `checkpointKeyId` must match. Checkpoint signatures use the first four bytes of
 that ID as their hint. The log's signing keys must be trusted out of band,
 never learned from the returned bundle or fetched from the submission endpoint.

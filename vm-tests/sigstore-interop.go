@@ -1,15 +1,12 @@
 // Independent bundle verifier for the private VM tests. It uses upstream
 // sigstore-go, not laut's parser, PAE, signature, checkpoint, or Merkle code.
-// Supports Ed25519ph (Nix `name:base64` or SPKI PEM) and ECDSA P-384
-// (`[name:]ecdsa-p384:base64-spki` or SPKI PEM).
+// Supports Ed25519ph (Nix `name:base64` or SPKI PEM) for Sigstore Bundle v0.3.
 package main
 
 import (
 	"bufio"
 	"crypto"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
@@ -43,49 +40,23 @@ func loadPublicKey(path string) (crypto.PublicKey, signature.Verifier, error) {
 			return nil, nil, err
 		}
 	} else {
-		parts := strings.Split(text, ":")
-		switch {
-		case len(parts) == 3 && parts[1] == "ecdsa-p384":
-			der, err := base64.StdEncoding.DecodeString(parts[2])
-			if err != nil {
-				return nil, nil, err
-			}
-			pub, err = x509.ParsePKIXPublicKey(der)
-			if err != nil {
-				return nil, nil, err
-			}
-		case len(parts) == 2 && parts[0] == "ecdsa-p384":
-			der, err := base64.StdEncoding.DecodeString(parts[1])
-			if err != nil {
-				return nil, nil, err
-			}
-			pub, err = x509.ParsePKIXPublicKey(der)
-			if err != nil {
-				return nil, nil, err
-			}
-		case len(parts) == 2:
-			key, err := base64.StdEncoding.DecodeString(parts[1])
-			if err != nil {
-				return nil, nil, err
-			}
-			if len(key) != ed25519.PublicKeySize {
-				return nil, nil, fmt.Errorf("invalid Ed25519 public key length")
-			}
-			pub = ed25519.PublicKey(key)
-		default:
+		_, b64, ok := strings.Cut(text, ":")
+		if !ok {
 			return nil, nil, fmt.Errorf("unsupported public key format")
 		}
+		key, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(key) != ed25519.PublicKeySize {
+			return nil, nil, fmt.Errorf("invalid Ed25519 public key length")
+		}
+		pub = ed25519.PublicKey(key)
 	}
 
 	switch k := pub.(type) {
 	case ed25519.PublicKey:
 		sv, err := signature.LoadVerifierWithOpts(k, options.WithED25519ph())
-		return k, sv, err
-	case *ecdsa.PublicKey:
-		if k.Curve != elliptic.P384() {
-			return nil, nil, fmt.Errorf("unexpected ECDSA curve: %v", k.Curve)
-		}
-		sv, err := signature.LoadVerifier(k, crypto.SHA384)
 		return k, sv, err
 	default:
 		return nil, nil, fmt.Errorf("unsupported public key type %T", pub)

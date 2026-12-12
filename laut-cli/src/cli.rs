@@ -38,8 +38,8 @@ pub struct SignArgs {
     /// Path to the derivation (.drv) being signed.
     pub drv_path: PathBuf,
 
-    /// Path to the secret key file (PKCS#8/SEC1 PEM for ECDSA P-384 or
-    /// Ed25519, or legacy Nix `name:base64` Ed25519 format).
+    /// Path to the secret key file (RFC 9881 PKCS#8 PEM for ML-DSA-65 or
+    /// ML-DSA-44, PKCS#8 PEM for Ed25519, or legacy Nix `name:base64` Ed25519).
     #[arg(long)]
     pub secret_key_file: PathBuf,
 
@@ -70,8 +70,8 @@ pub struct SignAndUploadArgs {
     /// Path to the derivation (.drv) being signed.
     pub drv_path: PathBuf,
 
-    /// Path to the secret key file (PKCS#8/SEC1 PEM for ECDSA P-384 or
-    /// Ed25519, or legacy Nix `name:base64` Ed25519 format).
+    /// Path to the secret key file (RFC 9881 PKCS#8 PEM for ML-DSA-65 or
+    /// ML-DSA-44, PKCS#8 PEM for Ed25519, or legacy Nix `name:base64` Ed25519).
     #[arg(long)]
     pub secret_key_file: PathBuf,
 
@@ -109,7 +109,7 @@ pub struct GenerateKeyArgs {
     /// Where to write the secret key.
     pub path: PathBuf,
 
-    /// Key algorithm to generate (`ml-dsa-65`, `ml-dsa-44`, `ecdsa-p384`, or `ed25519`).
+    /// Key algorithm to generate (`ml-dsa-65`, `ml-dsa-44`, or `ed25519`).
     #[arg(long, default_value = "ml-dsa-65")]
     pub algorithm: laut_sign::keyfiles::KeyAlgorithm,
 }

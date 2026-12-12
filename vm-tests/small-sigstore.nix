@@ -100,7 +100,7 @@ let
           };
         };
       };
-      # Classical Rekor v2 `serve` node (ECDSA P-384 checkpoints + hashedrekord v0.0.2)
+      # Classical Rekor v2 `serve` node (Ed25519 checkpoints + hashedrekord v0.0.2)
       rekor = {
         networking.firewall.allowedTCPPorts = [ 80 ];
         systemd.services.rekor = {
@@ -163,14 +163,11 @@ let
       builder.succeed(f"laut sign {drv} --out-paths '{outputs}' --secret-key-file /tmp/default65.key > /tmp/mldsa65-direct.json")
       builder.fail(f"laut sign {drv} --out-paths '{outputs}' --secret-key-file /tmp/default65.key --rekor http://rekor-identity --trusted-root /etc/sigstore/identity-log-root.json")
 
-      # Direct + logged classical v0.3 coexistence (Ed25519ph + ECDSA P-384) via upstream sigstore-go
+      # Direct + logged classical v0.3 coexistence (Ed25519ph) via upstream sigstore-go
       builder.succeed(f"laut sign {drv} --out-paths '{outputs}' --secret-key-file /etc/nix/test-key > /tmp/v03-direct.json")
       builder.succeed("laut-interop /etc/sigstore/log-root.json /tmp/v03-direct.json ${../testkeys/builderA_key.public} direct")
       builder.succeed(f"laut sign {drv} --out-paths '{outputs}' --secret-key-file /etc/nix/test-key --rekor http://rekor --trusted-root /etc/sigstore/log-root.json > /tmp/v03-logged.json")
       builder.succeed("laut-interop /etc/sigstore/log-root.json /tmp/v03-logged.json ${../testkeys/builderA_key.public} logged")
-      builder.succeed("laut generate-key --algorithm ecdsa-p384 /tmp/p384.key")
-      builder.succeed(f"laut sign {drv} --out-paths '{outputs}' --secret-key-file /tmp/p384.key --rekor http://rekor --trusted-root /etc/sigstore/log-root.json > /tmp/p384-logged.json")
-      builder.succeed("laut-interop /etc/sigstore/log-root.json /tmp/p384-logged.json /tmp/p384.key.public logged")
 
       # Inspect recorded Sigstore Bundle v2.0 lines in the cache.
       assert cache.succeed("ls -A /var/lib/cache/traces").split() == ["nix-ca-rdrv"]

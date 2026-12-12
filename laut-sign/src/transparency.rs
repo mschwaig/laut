@@ -9,10 +9,9 @@
 //!   C2SP `subtree/v1` timestamped `ML-DSA-44` checkpoint.
 //!   (`ML-DSA-65` is rejected cleanly for logging until C2SP assigns an
 //!   `ML-DSA-65` receipt type and Rekor supports it.)
-//! - **Classical Sigstore Bundle v0.3 (`ECDSA P-384`, `Ed25519ph`)**: submits
+//! - **Classical Sigstore Bundle v0.3 (`Ed25519ph`)**: submits
 //!   `hashedRekordRequestV002` to Rekor v2 `serve` and verifies the returned
-//!   `TransparencyLogEntry` against Ed25519, ECDSA P-256, or ECDSA P-384 log
-//!   checkpoints.
+//!   `TransparencyLogEntry` against Ed25519 or ECDSA P-256 log checkpoints.
 
 use std::{io::Read, path::Path, time::Duration};
 
@@ -25,10 +24,9 @@ use p256::{
     ecdsa::{Signature as P256Signature, VerifyingKey as P256Key, signature::Verifier as _},
     pkcs8::DecodePublicKey as _,
 };
-use p384::ecdsa::{DerSignature as P384Signature, VerifyingKey as P384Key};
 use pkcs8::DecodePublicKey as _;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::attestation::{
     self, BUNDLE_V2_TYPE, Bundle, BundleV03, BundleV2, PAYLOAD_TYPE, PayloadV2,
@@ -62,7 +60,6 @@ enum LogKey {
     MlDsa44(Box<MlDsaVerifyingKey<MlDsa44>>),
     Ed25519(EdVerifyingKey),
     P256(P256Key),
-    P384(P384Key),
 }
 
 #[derive(Debug, Clone)]
@@ -176,11 +173,6 @@ impl LogTrust {
                         .map_err(|_| Error::Invalid("invalid P-256 log SPKI"))?;
                     (LogKey::P256(key), Sha256::digest(&der).to_vec())
                 }
-                "PKIX_ECDSA_P384_SHA_384" => {
-                    let key = P384Key::from_public_key_der(&der)
-                        .map_err(|_| Error::Invalid("invalid P-384 log SPKI"))?;
-                    (LogKey::P384(key), Sha256::digest(&der).to_vec())
-                }
                 _ => return Err(Error::Invalid("unsupported checkpoint signing algorithm")),
             };
             if entry["hashAlgorithm"] != "SHA2_256" {
@@ -254,11 +246,6 @@ fn signed_metadata_v03(bundle: &BundleV03, key: &LautVerifyingKey) -> Result<Val
             "SHA2_512",
             encode(Sha512::digest(&pae_bytes)),
             "PKIX_ED25519_PH",
-        ),
-        LautVerifyingKey::EcdsaP384(_) => (
-            "SHA2_384",
-            encode(Sha384::digest(&pae_bytes)),
-            "PKIX_ECDSA_P384_SHA_384",
         ),
         LautVerifyingKey::MlDsa65(_) | LautVerifyingKey::MlDsa44(_) => {
             return Err(Error::Invalid(
@@ -466,8 +453,6 @@ impl Log {
                     .is_ok_and(|sig| key.verify_strict(signed.as_bytes(), &sig).is_ok()),
                 LogKey::P256(key) => P256Signature::from_der(&signature[4..])
                     .is_ok_and(|sig| key.verify(signed.as_bytes(), &sig).is_ok()),
-                LogKey::P384(key) => P384Signature::try_from(&signature[4..])
-                    .is_ok_and(|sig| key.verify(signed.as_bytes(), &sig).is_ok()),
             };
         }
         if !authenticated {
@@ -569,7 +554,7 @@ fn post_log_entry(base: &str, request_json: &str) -> Result<Vec<u8>, Error> {
 ///   logged Sigstore Bundle v2.0 (`transparencyLogProof`).
 /// - `ML-DSA-65`: fails explicitly because upstream C2SP `idleaf-tlog` and
 ///   Rekor `serve-identity` currently only define `ML-DSA-44`.
-/// - `ECDSA P-384` / `Ed25519ph`: signs a Sigstore Bundle v0.3 DSSE envelope,
+/// - `Ed25519ph`: signs a Sigstore Bundle v0.3 DSSE envelope,
 ///   submits `hashedRekordRequestV002` to Rekor `serve`, and attaches the
 ///   verified `TransparencyLogEntry`.
 pub fn sign_and_submit(
@@ -637,7 +622,7 @@ pub fn sign_and_submit(
             bundle.verify(&verifying)?;
             Ok(bundle)
         }
-        LautSigningKey::EcdsaP384(_) | LautSigningKey::Ed25519Ph(_) => {
+        LautSigningKey::Ed25519Ph(_) => {
             let mut bundle = Bundle::sign(statement, key)?;
             submit(&mut bundle, &verifying, config)?;
             Ok(bundle)
@@ -687,10 +672,6 @@ mod tests {
     use crate::thumbprint::ed25519_spki;
     use ed25519_dalek::{Signer, SigningKey as EdSigningKey};
     use ml_dsa::{Keypair as _, SigningKey as MlDsaSigningKey, signature::Signer as _};
-    use p384::{
-        ecdsa::{DerSignature as P384DerSig, SigningKey as P384SigningKey},
-        pkcs8::EncodePublicKey as _,
-    };
     use pkcs8::EncodePublicKey as _;
 
     fn tree(leaves: &[Vec<u8>], index: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
@@ -965,64 +946,6 @@ mod tests {
         for number in ["-1", "+1", "01", "", "9223372036854775808"] {
             assert!(decimal(number).is_err());
         }
-    }
-
-    #[test]
-    fn p384_checkpoint_and_p384_signer_verify() {
-        let signer = LautSigningKey::EcdsaP384(P384SigningKey::random(&mut rand::rngs::OsRng));
-        let log_key = P384SigningKey::random(&mut rand::rngs::OsRng);
-        let der = log_key.verifying_key().to_public_key_der().unwrap();
-        let id = Sha256::digest(der.as_bytes());
-        let root = json!({
-            "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
-            "tlogs": [{
-                "baseUrl": "https://rekor.example",
-                "hashAlgorithm": "SHA2_256",
-                "logId": {"keyId": encode(id)},
-                "publicKey": {
-                    "keyDetails": "PKIX_ECDSA_P384_SHA_384",
-                    "rawBytes": encode(der.as_bytes()),
-                }
-            }]
-        });
-        let trust = LogTrust::from_json(root.to_string().as_bytes()).unwrap();
-        let log = &trust.logs[0];
-        let mut bundle = attestation::create_trace_bundle(
-            &"0".repeat(32),
-            None,
-            &json!({"out":{"path":format!("/nix/store/{}-test", "0".repeat(32)),"hash":format!("sha256:{}", "0".repeat(52))}}),
-            &json!({"out":"CgA"}),
-            42,
-            None,
-            None,
-            &signer,
-            false,
-        )
-        .unwrap();
-        let Bundle::V03(ref mut v03) = bundle else {
-            unreachable!()
-        };
-        let body = json!({
-            "kind": "hashedrekord",
-            "apiVersion": "0.0.2",
-            "spec": {"hashedRekordV002": signed_metadata_v03(v03, &signer.verifying_key()).unwrap()}
-        })
-        .to_string();
-        let head = format!("rekor.example\n1\n{}\n", encode(leaf_hash(body.as_bytes())));
-        let sig: P384DerSig = log_key.sign(head.as_bytes());
-        let checkpoint = format!(
-            "{head}\n\u{2014} rekor.example {}\n",
-            encode([&log.id[..4], sig.as_bytes()].concat())
-        );
-        let entry = json!({
-            "logId": {"keyId": encode(&log.id)},
-            "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
-            "canonicalizedBody": encode(&body),
-            "logIndex": "0",
-            "inclusionProof": {"hashes": [], "checkpoint": {"envelope": checkpoint}},
-        });
-        v03.verification_material.tlog_entries.push(entry);
-        trust.verify(&bundle, &signer.verifying_key()).unwrap();
     }
 
     #[test]

@@ -29,7 +29,7 @@ The fundamentals are in place, with a few things still needing work (marked ❎)
 * which can be re-configured over time, ✅ based on ...
 * verifiable provenance data for builders ❎
 * like realizations for CA derivations ✅, and also for IA derivations ✅
-* based on in-toto Statement v1 + SLSA Provenance v1 in a DSSE / Sigstore v0.3 bundle ✅ (with ECDSA P-384 + Ed25519ph and optional Rekor v2 proofs ✅), with
+* based on in-toto Statement v1 + SLSA Provenance v1 in a Sigstore v2.0 / v0.3 bundle ✅ (with ML-DSA-65, ML-DSA-44, and Ed25519ph plus optional Rekor v2 proofs ✅), with
 * arbitrary additional ✅ and detachable ✅ verification material (see `docs/slsa-provenance-v1.md` and `docs/design.md`)
 
 Right now `laut` can resolve the dependencies for and verify a fully
@@ -226,10 +226,10 @@ It's a Rust workspace (`laut-cli` for argument parsing and dispatch,
 `laut-sign` for sign-side orchestration and the shared core, and
 `laut-verify` for verification). The hashing schemes and ATerm / castore
 encoding come from `nix-compat` / `laut-compat` on the
-`mschwaig/snix#fanfic` branch, and traces are encoded as Sigstore Bundle v0.3
-JSON objects wrapping DSSE-signed in-toto Statement v1 / SLSA Provenance v1
-claims (supporting ECDSA P-384 and Ed25519ph keys, plus optional Rekor v2
-inclusion proofs; see `docs/slsa-provenance-v1.md`). NixOS modules under
+`mschwaig/snix#fanfic` branch, and traces are encoded as Sigstore Bundle v2.0
+(ML-DSA-65 / ML-DSA-44) or v0.3 (Ed25519ph) JSON objects wrapping in-toto
+Statement v1 / SLSA Provenance v1 claims (with optional Rekor v2 inclusion
+proofs; see `docs/slsa-provenance-v1.md`). NixOS modules under
 `nixos/` wrap the CLI for end-user deployment.
 
 The signing side is straightforward: it walks the derivation, computes the

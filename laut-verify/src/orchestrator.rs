@@ -309,18 +309,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let aws_sk_path = dir.path().join("aws.key");
         let onprem_sk_path = dir.path().join("onprem.key");
-        keyfiles::generate_keypair(&aws_sk_path, KeyAlgorithm::EcdsaP384).unwrap();
-        keyfiles::generate_keypair(&onprem_sk_path, KeyAlgorithm::EcdsaP384).unwrap();
+        keyfiles::generate_keypair(&aws_sk_path, KeyAlgorithm::MlDsa65).unwrap();
+        keyfiles::generate_keypair(&onprem_sk_path, KeyAlgorithm::MlDsa65).unwrap();
         let aws_sk = keyfiles::parse_private_key_file(&aws_sk_path).unwrap();
         let onprem_sk = keyfiles::parse_private_key_file(&onprem_sk_path).unwrap();
-        let aws_pub = std::fs::read_to_string(keyfiles::public_key_path(&aws_sk_path))
-            .unwrap()
-            .trim()
-            .replacen("local:", "builder-aws:", 1);
-        let onprem_pub = std::fs::read_to_string(keyfiles::public_key_path(&onprem_sk_path))
-            .unwrap()
-            .trim()
-            .replacen("local:", "builder-onprem:", 1);
+        let aws_pub = aws_sk.verifying_key().to_spec_string("builder-aws").unwrap();
+        let onprem_pub = onprem_sk
+            .verifying_key()
+            .to_spec_string("builder-onprem")
+            .unwrap();
 
         // 32-char nixbase32 hashes (alphabet excludes e, o, t, u).
         let src_drv = "/nix/store/11111111111111111111111111111111-src.drv";

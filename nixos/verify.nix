@@ -101,7 +101,7 @@ in
       '';
       description = ''
         Trust model: a `{ key = "..."; }` leaf (RFC 9881 SPKI PEM or tagged
-        `ml-dsa-65` / `ml-dsa-44` / `ecdsa-p384`, or Nix Ed25519), a
+        `ml-dsa-65` / `ml-dsa-44`, SPKI PEM or Nix Ed25519), a
         `{ key_legacy = "..."; }` leaf (only as a direct child of a top-level
         `threshold = 1`), a `{ generated = true; }` leaf (the key
         `services.laut.sign` generated on this host), or

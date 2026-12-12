@@ -8,15 +8,15 @@
 //!
 //! ```json
 //! { "threshold": 2, "of": [
-//!     { "key": "builderA:ecdsa-p384:<base64-spki>" },
+//!     { "key": "builderA:ml-dsa-65:<base64-spki>" },
 //!     { "key": "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M=" }
 //! ] }
 //! ```
 //!
 //! `key` and `key_legacy` accept any public key format supported by
-//! [`laut_sign::keyfiles::parse_public_key_spec`]: tagged ECDSA P-384
-//! (`name:ecdsa-p384:<base64-spki>`), tagged Ed25519, SPKI PEM, or legacy Nix
-//! Ed25519 (`name:<base64>`).
+//! [`laut_sign::keyfiles::parse_public_key_spec`]: RFC 9881 SPKI PEM or tagged
+//! ML-DSA (`name:ml-dsa-65:<base64-spki>`, `name:ml-dsa-44:<base64-spki>`),
+//! tagged Ed25519, SPKI PEM, or legacy Nix Ed25519 (`name:<base64>`).
 //! `generated` names the secret key `laut generate-key` created on this host
 //! (the only key not known when the config is written); its public half is
 //! read at resolution time and it then counts as a plain `key`.
@@ -270,17 +270,11 @@ mod tests {
     }
 
     #[test]
-    fn single_key_resolves_mldsa_ed25519_and_p384() {
+    fn single_key_resolves_mldsa_and_ed25519() {
         let spec = plain_key(key_spec("builderA", &[1u8; 32]));
         let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
         assert!(matches!(tm, TrustModel::Key(_)));
         assert!(matches!(keys[0].key, LautVerifyingKey::Ed25519Ph(_)));
-
-        let (_dir, _secret, p384_pub) = generated_key(KeyAlgorithm::EcdsaP384);
-        let p384_spec = plain_key(p384_pub);
-        let (tm, keys) = resolve_spec(&p384_spec, &mut StringInterner::new()).unwrap();
-        assert!(matches!(tm, TrustModel::Key(_)));
-        assert!(matches!(keys[0].key, LautVerifyingKey::EcdsaP384(_)));
 
         let (_dir65, _secret65, m65_pub) = generated_key(KeyAlgorithm::MlDsa65);
         assert!(m65_pub.starts_with("-----BEGIN PUBLIC KEY-----"));
@@ -298,25 +292,23 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_threshold_of_mldsa_ed25519_and_p384_resolves() {
+    fn hybrid_threshold_of_mldsa_and_ed25519_resolves() {
         let (_dir65, _secret65, m65_pub) = generated_key(KeyAlgorithm::MlDsa65);
         let (_dir44, _secret44, m44_pub) = generated_key(KeyAlgorithm::MlDsa44);
-        let (_dir, _secret, p384_pub) = generated_key(KeyAlgorithm::EcdsaP384);
         let spec = TrustModelSpec::Threshold {
-            threshold: 3,
+            threshold: 2,
             of: vec![
                 plain_key(m65_pub),
                 plain_key(m44_pub),
                 plain_key(key_spec("a", &[1u8; 32])),
-                plain_key(p384_pub),
             ],
         };
         let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
-        assert_eq!(keys.len(), 4);
+        assert_eq!(keys.len(), 3);
         match tm {
             TrustModel::Threshold(t, children) => {
-                assert_eq!(t, 3);
-                assert_eq!(children.len(), 4);
+                assert_eq!(t, 2);
+                assert_eq!(children.len(), 3);
             }
             _ => panic!("expected Threshold"),
         }
@@ -376,11 +368,12 @@ mod tests {
                 plain_key(key_spec("self", &[1u8; 32])),
             ],
         };
-        let (_dir, generated, public) = generated_key(KeyAlgorithm::EcdsaP384);
+        let (_dir, generated, public) = generated_key(KeyAlgorithm::MlDsa65);
+        let (_, vk) = keyfiles::parse_public_key_spec(&public).unwrap();
         let renamed_generated = TrustModelSpec::Threshold {
             threshold: 2,
             of: vec![
-                plain_key(public.replacen("local", "a", 1)),
+                plain_key(vk.to_spec_string("a").unwrap()),
                 TrustModelSpec::Generated { generated },
             ],
         };
@@ -457,7 +450,7 @@ mod tests {
 
     #[test]
     fn generated_resolves_like_key() {
-        let (_dir, generated, public) = generated_key(KeyAlgorithm::EcdsaP384);
+        let (_dir, generated, public) = generated_key(KeyAlgorithm::MlDsa65);
         let (_, generated_keys) =
             resolve_spec(&TrustModelSpec::Generated { generated }, &mut StringInterner::new())
                 .unwrap();
@@ -477,11 +470,11 @@ mod tests {
         let pki = crate::nitro::test_pki::TestNitroPki::generate(1_797_000_000);
         let root_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(root_file.path(), &pki.root_cert_pem).unwrap();
-        let (_dir, _secret, p384_pub) = generated_key(KeyAlgorithm::EcdsaP384);
+        let (_dir, _secret, mldsa_pub) = generated_key(KeyAlgorithm::MlDsa65);
         let pcr0 = "aa".repeat(48);
 
         let json_cfg = serde_json::json!({
-            "key": p384_pub,
+            "key": mldsa_pub,
             "require_attestation": {
                 "aws_nitro": {
                     "root_cert": root_file.path(),
@@ -500,7 +493,7 @@ mod tests {
         // `--check-config` works without root_cert on disk, while still
         // rejecting missing PCR0/PCR8 or zero PCR0.
         let missing_root: TrustModelSpec = serde_json::from_value(serde_json::json!({
-            "key": p384_pub,
+            "key": mldsa_pub,
             "require_attestation": {
                 "aws_nitro": {
                     "root_cert": "/nonexistent/aws-nitro-root.pem",
@@ -516,7 +509,7 @@ mod tests {
         ));
 
         let debug_zero: TrustModelSpec = serde_json::from_value(serde_json::json!({
-            "key": p384_pub,
+            "key": mldsa_pub,
             "require_attestation": {
                 "aws_nitro": {
                     "root_cert": "/nonexistent/aws-nitro-root.pem",
@@ -535,7 +528,7 @@ mod tests {
             threshold: 1,
             of: vec![
                 TrustModelSpec::KeyLegacy {
-                    key_legacy: p384_pub.clone(),
+                    key_legacy: mldsa_pub.clone(),
                 },
                 spec,
             ],
