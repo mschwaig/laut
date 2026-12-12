@@ -1,5 +1,9 @@
 # IA / CA Experiment Runbook
 
+> Historical snapshot from the Nix fix. The full VM matrix is on
+> [the checkpoint branch](https://github.com/mschwaig/laut/tree/05c2b14a8ea5c3be24e476367713cd215bc091cb).
+> On the PR #38 port use [IA rewrite evidence](ia-rewrite.md) instead.
+
 This records implementation progress for the
 [equivalence investigation](ia-ca-equivalence-plan.md). Artifact formats are
 development interfaces, without backward-compatibility guarantees.

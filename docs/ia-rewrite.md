@@ -1,0 +1,85 @@
+# Checking synthetic output hashing against the same IA bytes
+
+PR #38 base: `af732f6`. The port includes the Nix self-reference position
+patch (`0c66b21`) in `.#nix-seeded` only, and the shared source-aware laut
+walker (`dc47dd5`). The PR's trust model, trace DB and normal Nix package
+are retained. The original comparison harness predates this PR's bundle
+format; use its retained artifacts for replay rather than interpreting new
+bundles as old ones.
+
+## Fast check (Linux, from repository root)
+
+```sh
+nix develop -c cargo build --locked -p laut-sign --examples
+nix shell nixpkgs#python3 nixpkgs#bubblewrap -c python3 vm-tests/hello-rewrite.py
+```
+
+The script obtains GNU hello from `nixpkgs-under-test` and builds two tiny
+IA graphs. For each closure, the patched Nix CLI independently converts the
+actual outputs with `nix store make-content-addressed` into a temporary store.
+The Rust example reads the original stored ATerms using laut's parser,
+constructs the production `Walker`, and requests `root_result` for each path.
+Nix supplies the list of roots to test, **not** the walker's reference sets.
+The check compares the path, NAR SHA-256 and size against Nix. For castore it
+compares the predicted entry with a direct ingestion of the materialized
+Nix result using the same snix library. The final executable runs with only
+the converted store mounted. No VM or bootstrap compiler rebuild is needed.
+
+Results on x86_64-linux:
+
+* 5/5 paths match: hello 2.12.1, glibc, libgcc, libidn2, libunistring.
+  `/nix/store/9bwryidal9q3g91cjm6xschfn4ikd82q-hello-2.12.1` becomes
+  `/nix/store/01m3g4wj6zff2pf6n7bqq5zl8r69rbcw-hello-2.12.1`;
+  234680 NAR bytes, SHA-256
+  `df8a6ef13a2d335c94f89a735cec580c906802ce355aa169e78cbf1a2004d239`.
+  The converted executable prints `Hello, world!`.
+* 4/4 outputs match per seed, including an executable file, zeros around
+  a 64 KiB boundary, adjacent references, shared dependencies, sibling outputs,
+  and symlinks to self and another output. Three identities agree across
+  seeds. The root intentionally embeds half of its IA hash: both implementations
+  preserve the fragment and agree within each trial despite different roots.
+
+This checks runtime output identities, not normalized input hashes, the entire
+build-time closure, or authentication. A separate CA build can legitimately
+produce different bytes. Also, Nix's whole-closure conversion can readdress
+source and fixed-output paths that laut deliberately preserves. Do not treat
+it as an unconditional oracle for graphs with such runtime boundaries.
+
+## Filename-only counterexample (currently fails)
+
+```sh
+nix shell nixpkgs#python3 -c python3 vm-tests/hello-rewrite.py --filename
+```
+
+The only occurrence of the dependency hash is the basename of an empty
+file. Nix registers the dependency and its conversion records the rewritten
+leaf as a reference, even though the filename itself stays unchanged.
+`diffoscope` found only host filesystem metadata differences. Both NARs have
+320 bytes and SHA-256 `c59f6497f0976be783669085a4a58c00238518b10f8ef7f94f578844377b8c27`.
+Laut's scan of blobs and symlink targets misses the directory entry name.
+The resulting store hash is `cw5vh4jygay60kcg0hfkrm4cq0n9vn2g` instead of
+`jry2l1qrjck9idf4m9ii98271z3rv7jf`. The control feeds the same bytes to
+`ca_identity_probe` with and without the one rewritten reference; the former
+reproduces Nix and the latter reproduces laut. Keep this check strict.
+
+## Medium checkpoint replay
+
+```sh
+nix shell nixpkgs#python3 nixpkgs#bubblewrap nixpkgs#xz -c python3 vm-tests/replay-outputs.py \
+  /nix/store/ij3fmlcxrfrmim11vaqskskqsxjxyn40-vm-test-run-laut-medium-equivalence-ia-sign \
+  /nix/store/5basbr9hnp3mmh39aw0k3wfzk6zyh2mq-laut-medium-equivalence-outputs
+```
+
+Requires the historical local artifacts (the second directory is retained
+from a failed gate, not a substitutable output). The script compares both
+builders' records, restores each needed IA NAR once, checks re-dumped hashes,
+and runs the walker in a private mount namespace. All 99 synthetic path/NAR
+hash/castore triples reproduce. As before, 94 agree with the historical native
+CA claims. Five differ: glibc bin/dev/out, binutils-patchelfed-ld and its
+wrapper. This is a replay, not a fresh signing run or signature validation.
+
+The separate `small-ca-oracle` VM and `nix-seeded-store` checks also passed:
+
+```sh
+nix build --no-link .#checks.x86_64-linux.{small-ca-oracle,nix-seeded-store}
+```

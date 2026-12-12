@@ -1,5 +1,8 @@
 # Synthetic IA / Native CA Equivalence Investigation
 
+> Historical plan from the experiment branch. For the PR #38 port and the
+> same-input hashing checks, see [IA rewrite evidence](ia-rewrite.md).
+
 Status: investigation in progress, 2026-09-20. Signed-claim and exact-ATerm
 comparisons now localize the first small-graph divergences. Commands and results
 live in the [experiment runbook](ia-ca-experiments.md). The approach below is not
