@@ -14,6 +14,7 @@
   cacheStoreUrl,
   nixPackage ? pkgs.nix,
   experiment ? null,
+  gccSmokeTest ? false,
   builderMemorySize ? 1024 * 6,
   ...
 }:
@@ -173,6 +174,8 @@ in {
     ] ++ lib.optionals (experiment != null) [
       (pkgs.writers.writePython3Bin "laut-experiment" { } (builtins.readFile ../experiment.py))
       (pkgs.writers.writePython3Bin "laut-seed-inputs" { } (builtins.readFile ../seed-inputs.py))
+    ] ++ lib.optionals gccSmokeTest [
+      (pkgs.writers.writePython3Bin "laut-gcc-smoke" { } (builtins.readFile ../gcc-smoke.py))
     ];
   };
 }

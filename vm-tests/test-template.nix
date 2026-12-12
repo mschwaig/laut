@@ -11,6 +11,7 @@
   nixPackage ? pkgs.nix,
   # null for ordinary tests; otherwise the complete /etc/laut-experiment.json.
   experiment ? null,
+  gccSmokeTest ? false,
   verifierExtraConfig ? {},
   isMemoryConstrained ? false,
   needsExtraTime ? false,
@@ -22,7 +23,7 @@
 let
   fullArgs = {
     inherit cacheStoreUrl cachePort verifierExtraConfig;
-    inherit nixPackage experiment;
+    inherit nixPackage experiment gccSmokeTest;
   } // args;
   # `pkgs` is the infra Nix evaluator (rolling). We use its nixpkgs path to
   # locate the test-runner library; only builders use the selected nixPackage.
@@ -63,6 +64,7 @@ let
         builderB_pub = "${../testkeys/builderB_key.public}"
         binaryCacheData = "${binaryCacheData}"
         experimentEnabled = ${if experiment != null then "True" else "False"}
+        gccSmokeTest = ${if gccSmokeTest then "True" else "False"}
         storePathSeed = ${builtins.toJSON (if experiment == null then "" else experiment.seed)}
 
         ${builtins.readFile testScriptFile}

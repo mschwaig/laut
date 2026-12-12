@@ -326,9 +326,25 @@ report green.
   Eight nodes / ten outputs still diverge, with xgcc the sole earliest frontier;
   the strict gate remains red. Fresh small equality/repeats and focused checks
   pass. No large rerun, production normalization, or PCH-safety claim.
-- Next: address the remaining live prefix explicitly while preserving compiler
-  behavior and PCH validation. `-g0` alone did not fix the checksum. Control recipe
-  environment differences via a common-source patch. Do not erase content or
-  environment fields in laut to force agreement. Source/FOD seed
+- GCC live-prefix experiment: a common patch initializes the configured prefix
+  from driver/frontend entry, preserving its distinction from the relocated
+  standard prefix. All 428 focused behavior cases pass. Both medium signs and
+  repeats complete; all four builders pass real C/C++ PCH consumption and
+  checksum/macro/exception rejection controls. All 84 captured checksum inputs
+  now agree, with exact real-generator replay through installed checksums.
+  All five compared xgcc outputs agree; medium divergences fall from eight
+  nodes / ten outputs to three nodes / five outputs. Glibc is the sole earliest
+  output frontier; the strict gate remains red. Its residual bytes encode the
+  build-time prefix in instruction immediates despite CA rewriting the contiguous
+  path data. The patch changes checksum coverage via GCC's existing thin archive,
+  so cross-compiler PCH safety is NOT established. Fresh small equality/repeats
+  pass; no large run or production hashing change. Exact artifacts and limits are
+  in the runbook's GCC Live Prefix Initialization section.
+- Next: test preventing glibc `dl-load.c`'s builtin `memcmp` folding from embedding
+  fragmented paths in instructions, starting with focused relocation/comparison
+  controls before another medium run. The proposed `-fno-builtin-memcmp` treatment
+  has not been validated. Control recipe environment differences via a
+  common-source patch. Do not erase content or environment fields in laut to
+  force agreement. Cross-compiler PCH safety, source/FOD seed
   normalization, cross-subtree opaque source/output contexts, and authentication
   of the diagnostic experiment claims remain separate unresolved work.

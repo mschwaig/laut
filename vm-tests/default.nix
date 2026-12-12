@@ -72,6 +72,7 @@ let
     ../nix/experiment-disable-build-ids.patch
     ../nix/experiment-capture-gcc-checksums.patch
     ../nix/experiment-disable-gcc-debug.patch
+    ../nix/experiment-gcc-live-prefix.patch
   ];
   experimentNixpkgs = pkgs.applyPatches {
     name = "nixpkgs-laut-experiment";
@@ -96,6 +97,7 @@ let
       needsExtraTime = size != "small";
       # Bison's parallel install checks can exhaust 6 GiB before GCC is built.
       builderMemorySize = 1024 * (if size == "medium" then 12 else 6);
+      gccSmokeTest = size == "medium";
       # This manifest is also passed verbatim to builders as `experiment`.
       experiment = {
         inherit id addressing seed system;
@@ -301,6 +303,10 @@ in
       PY
     '';
   }) [ "small" "medium" "large" ]) // {
+    experiment-gcc-prefix = import ./gcc-prefix.nix {
+      inherit pkgs;
+      patchedSource = experimentNixpkgs;
+    };
     experiment-gcc-checksum = import ./gcc-checksum.nix {
       inherit pkgs;
       patchedSource = experimentNixpkgs;

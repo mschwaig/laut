@@ -1,0 +1,97 @@
+diff --git a/pkgs/development/compilers/gcc/common/pre-configure.nix b/pkgs/development/compilers/gcc/common/pre-configure.nix
+--- a/pkgs/development/compilers/gcc/common/pre-configure.nix
++++ b/pkgs/development/compilers/gcc/common/pre-configure.nix
+@@ -19,1 +19,10 @@
+ assert langAda -> gnat-bootstrap != null;
++# Only the native Linux C/C++ experiment has audited initialization sites.
++assert !(langAda || langFortran || langJit || langGo);
++assert lib.systems.equals buildPlatform hostPlatform && lib.systems.equals hostPlatform targetPlatform;
++assert hostPlatform.system == "x86_64-linux";
++assert lib.versions.major version == "14";
++
++''
++  patch -p1 < ${./live-prefix.patch}
++'' +
+diff --git a/pkgs/development/compilers/gcc/common/live-prefix.patch b/pkgs/development/compilers/gcc/common/live-prefix.patch
+new file mode 100644
+--- /dev/null
++++ b/pkgs/development/compilers/gcc/common/live-prefix.patch
+@@ -0,0 +1,78 @@
++diff --git a/gcc/prefix.cc b/gcc/prefix.cc
++--- a/gcc/prefix.cc
+++++ b/gcc/prefix.cc
++@@ -23,3 +23,3 @@
++-   This file must be compiled with -DPREFIX= to specify the "prefix"
++-   value used by configure.  If a filename does not begin with this
+++   Call init_prefix with configure's prefix before using these routines.
+++   If a filename does not begin with the current standard
++    prefix, it will not be affected other than by directory canonicalization.
++@@ -76,1 +76,15 @@
++-static const char *std_prefix = PREFIX;
+++static const char *configured_prefix;
+++static const char *std_prefix;
+++
+++/* Keep the configured fallback separate from set_std_prefix's relocation.
+++   PREFIX must have static lifetime.  Repeated frontend entry must not undo
+++   a relocation already installed by the driver.  */
+++void
+++init_prefix (const char *prefix)
+++{
+++  if (configured_prefix == NULL)
+++    configured_prefix = prefix;
+++  if (std_prefix == NULL)
+++    std_prefix = prefix;
+++}
+++
++@@ -215,2 +229,2 @@
++       if (prefix == 0)
++-	prefix = PREFIX;
+++	prefix = configured_prefix;
++diff --git a/gcc/prefix.h b/gcc/prefix.h
++--- a/gcc/prefix.h
+++++ b/gcc/prefix.h
++@@ -30,3 +30,6 @@
+++/* Initialize the configured and standard prefixes before path processing.  */
+++extern void init_prefix (const char *);
+++
++ /* Update PATH using KEY if PATH starts with PREFIX.  The returned
++    string is always malloc-ed, and the caller is responsible for
++    freeing it.  */
++diff --git a/gcc/gcc.cc b/gcc/gcc.cc
++--- a/gcc/gcc.cc
+++++ b/gcc/gcc.cc
++@@ -8258,2 +8258,3 @@
+++  init_prefix (PREFIX);
++   set_progname (argv[0]);
++   expand_at_files (&argc, &argv);
++diff --git a/gcc/toplev.cc b/gcc/toplev.cc
++--- a/gcc/toplev.cc
+++++ b/gcc/toplev.cc
++@@ -51,3 +51,4 @@
++ #include "toplev.h"
+++#include "prefix.h"
++ #include "expr.h"
++ #include "intl.h"
++@@ -2229,4 +2230,6 @@
++ toplev::main (int argc, char **argv)
++ {
+++  init_prefix (PREFIX);
+++
++   /* Parsing and gimplification sometimes need quite large stack.
++      Increase stack size limits if possible.  */
++diff --git a/gcc/Makefile.in b/gcc/Makefile.in
++--- a/gcc/Makefile.in
+++++ b/gcc/Makefile.in
++@@ -2403,2 +2403,2 @@
++-CFLAGS-prefix.o += -DPREFIX=\"$(prefix)\" -DBASEVER=$(BASEVER_s)
+++CFLAGS-prefix.o += -DBASEVER=$(BASEVER_s)
++ prefix.o: $(BASEVER)
++@@ -2437,2 +2437,2 @@
++-CFLAGS-gcc.o += $(DRIVER_DEFINES) -DBASEVER=$(BASEVER_s)
+++CFLAGS-gcc.o += $(DRIVER_DEFINES) -DBASEVER=$(BASEVER_s) -DPREFIX=\"$(prefix)\"
++ gcc.o: $(BASEVER)
++@@ -2497,3 +2497,3 @@
++-CFLAGS-toplev.o += -DTARGET_NAME=\"$(target_noncanonical)\"
+++CFLAGS-toplev.o += -DTARGET_NAME=\"$(target_noncanonical)\" -DPREFIX=\"$(prefix)\"
++ CFLAGS-tree-diagnostic-client-data-hooks.o += -DTARGET_NAME=\"$(target_noncanonical)\"
++ CFLAGS-optinfo-emit-json.o += -DTARGET_NAME=\"$(target_noncanonical)\" $(ZLIBINC)

@@ -830,6 +830,198 @@ The mixed-addressing restriction, signature admission, and trust semantics are
 unchanged. The larger tests therefore answer the original question negatively:
 not all synthetic IA/native CA differences are accounted for yet.
 
+## GCC Live Prefix Initialization
+
+The next bounded medium experiment adds `nix/experiment-gcc-live-prefix.patch`
+to the common experimental nixpkgs source, after the no-debug patch. It moves
+GCC's configured prefix into its driver and frontend initialization rather than
+replacing the live path with a placeholder or rewriting checksum inputs.
+
+`prefix.cc` now keeps two runtime values: the configured prefix and the current
+standard prefix. `init_prefix(PREFIX)` runs at entry to `driver::main` and
+`toplev::main`, including direct frontend invocation. `set_std_prefix` still
+changes only the standard prefix; repeated initialization does not undo it.
+This distinction matters: a missing `GCC_ROOT` falls back to the relocated
+standard prefix, whereas a missing `$VARIABLE` falls back to the configured
+prefix. `-DPREFIX` moves from `prefix.o` to `gcc.o` and `toplev.o`.
+
+The patch is experimental and restricted to native x86_64 Linux GCC 14 builds
+without Ada, Fortran, Go, or JIT. It is not an audited general GCC change. The
+shared source also reaches other equivalence workloads; no large rerun is part
+of this experiment. Ordinary VM tests and laut's production hashing are unchanged.
+
+### Checksum Safety Boundary
+
+The original generator, operand lists, capture wrapper, and PCH validation code
+are unchanged. However, moving the literal **does change checksum coverage**:
+`prefix.o` is in regular `libcommon-target.a`, while `toplev.o` is in thin
+`libbackend.a`. The generator reads that thin archive's bytes, not its referenced
+object bodies. The live prefix remains in the compiler but no longer contributes
+its literal bytes through `prefix.o` to `executable_checksum`.
+
+Consequently, equal checksums would not preserve the previous rejection
+distinction between these installations. This is a producer-layout experiment,
+not a proven PCH-compatible normalization or a production fix. Same-compiler
+positive and negative controls cannot establish cross-compiler PCH safety.
+
+### Focused Checks
+
+`experiment-gcc-prefix` compiles the actual pinned original and patched
+`prefix.cc` with small native-Linux header shims and the infrastructure compiler.
+All **428 behavior cases** pass against explicit expectations and the original
+implementation: configured/relocated fallbacks, setter-before-initialization,
+repeated initialization, missing/empty/chained environment values, directory
+boundaries, and accessible/inaccessible `..` paths. Two equal-length configured
+prefixes produce different original objects but byte-identical patched objects;
+the callers still carry their respective live prefix strings.
+
+Medium equivalence builders additionally run `vm-tests/gcc-smoke.py` after the
+target build. It records frontend/library search queries, direct C/C++ frontend
+preprocessing, and assembly compilation under default, `-B`, and
+`GCC_EXEC_PREFIX` lookup. PCH checks require the `-H` consumed-PCH marker and
+replace the header with `#error` to forbid silent fallback. Negative controls
+flip a PCH executable-checksum byte, change a used macro, and change C++ exception
+settings; each must fail with the expected invalid-PCH diagnostic. Reports and
+working files are exported under `gcc-smoke/<builder>/laut-gcc-smoke`, including
+failed checks. These tests do not exercise hosted-header linking or physically
+relocated installations.
+
+The first complete builds passed all four smoke runs but failed evidence export:
+the VM driver's host-side `copytree` dereferenced temporary links to guest-only
+frontends. The fixture now records those link targets in `frontend_overrides`
+and removes the links before export, on success or failure. Local success/failure
+export controls pass. The successful rerun below uses this fix; no package recipe
+or output-gate expectation changed to resolve the export failure.
+
+```sh
+nix build .#checks.x86_64-linux.experiment-gcc-prefix \
+  .#checks.x86_64-linux.experiment-gcc-checksum \
+  .#checks.x86_64-linux.experiment-build-id \
+  .#checks.x86_64-linux.experiment-tools \
+  --no-link --print-out-paths --max-jobs 1 --cores 4
+nix build .#checks.x86_64-linux.medium-equivalence-ia-sign \
+  .#checks.x86_64-linux.medium-equivalence-ca-sign \
+  --no-link --keep-failed --max-jobs 1 --cores 4 --print-out-paths -L
+nix build .#checks.x86_64-linux.medium-equivalence-outputs \
+  --no-link --keep-failed --max-jobs 1 --cores 4 --print-out-paths -L
+```
+
+The prefix regression passes at
+`/nix/store/yy1i5rldkpq0pcihxwyp6276jgp4x3cw-laut-gcc-prefix`.
+The checksum-capture, build-ID, and 142 offline experiment tests pass. Fresh small
+output equality and repeats pass at
+`/nix/store/jq9avncjnlsblh3h7rzs35yqdc9flgl7-laut-small-equivalence-outputs`.
+
+### Medium Results
+
+The corrected rerun used the output-gate command above with `--max-jobs 2` to
+run the two signing configurations concurrently. Each mode still has independent
+A/B builders, four cores and 12 GiB per builder.
+
+| Configuration | Immutable Test Output |
+| --- | --- |
+| IA, runtime live prefix | `/nix/store/ij3fmlcxrfrmim11vaqskskqsxjxyn40-vm-test-run-laut-medium-equivalence-ia-sign` |
+| CA, runtime live prefix | `/nix/store/23mvwy2hc1f7001w7ms9l3ndf48rapj3-vm-test-run-laut-medium-equivalence-ca-sign` |
+
+Both signing tests pass. All four builders pass **28 compiler commands**, including
+two actual PCH consumptions and five expected rejection controls per builder.
+All four comparisons have 153 paired nodes / 76 ordinary recipes, complete
+correspondence, no unpaired nodes, and no reported evidence errors. Within-mode
+repeats agree at all 99 signed output identities and 176 actual output records.
+
+Both cross-mode reports improve from **eight divergent nodes / ten outputs** to
+**three nodes / five outputs**; 94 of 99 signed output identities agree. All five
+compared xgcc outputs (`info`, `lib`, `libgcc`, `man`, `out`) now agree, along with
+its stage2 wrapper/stdenv, libtool, and autoreconf-hook. Remaining differences are
+glibc (`bin`, `dev`, `out`), binutils-patchelfed-ld, and its wrapper. Dependency
+traversal identifies **glibc as the sole earliest output-divergent node**. The
+strict gate remains red at glibc; no assertions were weakened. The broader
+comparator's `1 divergent / 75 blocked / 77 evidence-agrees` counts include recipe
+differences and must not be confused with these output counts.
+
+The common source is
+`/nix/store/b22vbymn63008yfvxhdrym9a9w1kxv6g-nixpkgs-laut-experiment`;
+the live-prefix patch SHA-256 is
+`482d9bd5172d2c7b392f73b65283ae7c7583a8b09830a5c89781081a0d21e55e`.
+The other three common patches are unchanged.
+
+### Original Checksum Replay
+
+**All 84 unique original checksum inputs now agree byte-for-byte**, without
+transformations. The original argument order and duplicates agree for both
+frontends. The 3,864-byte `prefix.o` is identical and contains no `/nix/store/`
+literal; its SHA-256 is
+`7a697897b1da22a2dc25689b4d3c273e87b4bf3eb9a9c198dc7c495bfb122458`.
+All 226 captured ELF objects per mode lack debug sections. The thin backend
+archive and its member-size inventory agree; referenced object bodies were not
+captured or compared.
+
+The real pinned generator replays all four complete sources exactly, matching
+the original captures, final sources, and installed `executable_checksum` symbols:
+
+| Frontend | Identical IA And CA Checksum |
+| --- | --- |
+| `cc1` | `6f5ca80dc039d88dc9014bbd6ac68e4c` |
+| `cc1plus` | `675f47ced7244ccaabc05e455b9a6ef4` |
+
+The exported checksum outputs are
+`/nix/store/69lm2ja4h75bh3mxbvl7im4q6z2ivkz9-xgcc-14.2.1.20250322-checksum`
+(IA) and
+`/nix/store/i733wlc80zxw1682b115ybq4wabcq9l3-xgcc-14.2.1.20250322-checksum`
+(CA). Cache compressed-file/NAR hashes, restored-tree re-dumps, and both builders'
+recorded path-info/hook evidence agree for captures and installed compilers.
+Raw installed trees are not identical: self-path substitution alone does not
+account for their different dependency paths. The output-identity agreement is
+the comparator's synthetic-IA/native-CA claim comparison, not raw NAR equality.
+
+### Remaining Glibc Difference
+
+Static analysis restored all six glibc output NARs and checked cache hashes,
+re-dumps, and both builders' evidence. After explicit corresponding dependency
+and self-path substitutions on diagnostic copies, including the relative
+`bin/ld.so` symlink, the residual is:
+
+| Output | File | Differing Bytes |
+| --- | --- | ---: |
+| `bin` | `bin/ldconfig` | 62 |
+| `bin` | `bin/sln` | 62 |
+| `out` | `lib/ld-linux-x86-64.so.2` | 62 |
+| `dev` | none | 0 |
+
+All 186 residual bytes are instruction immediates in `.text`, not build IDs.
+Each binary has 31 differing bytes in `is_trusted_path_normalize` and 31 in
+`_dl_map_object`, encoding path fragments across ten `movabs` instructions.
+IA encodes `/nix/store/scgmyv7pkhj1kqxah2vnvimpbmg9myq3-glibc-2.40-66/lib/`.
+CA's instructions still encode the **build-time** path
+`/nix/store/pazln6ww5hmj7xdgnqrz89zz1bmcag2d-glibc-2.40-66/lib/`, while its
+contiguous `system_dirs` data contains the correctly rewritten final path
+`/nix/store/0zghfrgvcn69kh7h05g7gxck4f6fxvqn-glibc-2.40-66/lib/`.
+All three output reference sets correspond; `dev` is path/reference propagation.
+Runtime impact and the two downstream linker outputs' local differences have
+not been established by this static inspection.
+
+The next bounded experiment is to prevent path comparisons in glibc's
+`dl-load.c` from becoming instruction fragments, for example by testing
+`CFLAGS-dl-load.c += -fno-builtin-memcmp`. First verify both comparisons load
+contiguous path data and retain positive/negative final-path, obsolete-prefix,
+and unrelated-path behavior. Then rerun the medium comparison. This proposed
+flag is not yet validated or applied. Do not normalize instruction bytes in laut.
+Cross-compiler PCH safety remains a separate unresolved question.
+
+### Evidence Locations
+
+The failed gate's four reports are retained under
+`/nix/store/5basbr9hnp3mmh39aw0k3wfzk6zyh2mq-laut-medium-equivalence-outputs`.
+This is **not a valid realized Nix output**. The successful signing runs and gate
+failure are logged at
+`/tmp/opencode/laut-gcc-live-prefix-medium-gate-export-fixed.log`.
+Checksum analysis is in `/tmp/opencode/laut-gcc-live-prefix-inputs/summary.json`
+and `findings.txt`, produced by `/tmp/opencode/analyze-gcc-live-prefix.py`.
+The glibc byte diagnosis, disassembly, verified restorations, and exact path maps
+are under `/tmp/opencode/live-glibc-analysis/`; see `FINDINGS.md`.
+No large run, signature authentication, full recipe equivalence, or production
+hashing change is claimed.
+
 ## GCC Host Builds Without Debug Data
 
 The bounded medium follow-up adds `nix/experiment-disable-gcc-debug.patch` to

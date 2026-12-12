@@ -48,6 +48,12 @@ def build_and_upload(builder):
       )
     builder.succeed(f"nix build -f '{nixpkgs_attr}' {packageToBuild} --no-substitute --secret-key-files \"/etc/nix/private-key\" -L")
     build_complete = True
+    if gccSmokeTest:
+      try:
+        builder.succeed('laut-gcc-smoke')
+      finally:
+        # Export failed smoke checks too, before collecting build evidence.
+        builder.copy_from_vm("/var/lib/laut-gcc-smoke", f"gcc-smoke/{builder.name}")
   finally:
     if experimentEnabled:
       # Retain partial evidence on failure; collect's status is not a hash verdict.
