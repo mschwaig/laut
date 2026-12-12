@@ -7,6 +7,27 @@ are retained. The original comparison harness predates this PR's bundle
 format; use its retained artifacts for replay rather than interpreting new
 bundles as old ones.
 
+## Handling discrepancies and deciding when to version
+
+The discrepancies observed so far have specific, cheaply testable causes.
+For each new one, keep a minimal counterexample, record affected releases and
+claims, and make the regression part of release testing. Coordinate signer and
+verifier upgrades and reissue affected traces; if verifiers cannot distinguish
+affected claims, exclude the suspect evidence until it can be checked again.
+
+A fix can retain [`synthetic-ia/v1`](slsa-provenance-v1.md#synthetic-ia) if it
+restores a documented rule and verifiers can reject incorrect old claims.
+If the rule changes, or old and corrected claims need distinct interpretations,
+use a new signed build type and require verifiers to distinguish them. A binary
+version bump alone does not change what a signed claim means.
+
+Agreement with Nix's converter is differential evidence, not proof that either
+implementation is correct. Specify the rules independently (which references
+count, which bytes change, and how self-reference positions enter the hash),
+then check each implementation against those rules. For example, whether a
+filename contributes a reference is a separate question from whether its bytes
+are rewritten.
+
 ## Fast check (Linux, from repository root)
 
 ```sh
