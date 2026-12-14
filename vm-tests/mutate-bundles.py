@@ -1,8 +1,8 @@
 """Adversarial mutations of private-test bundles (both Sigstore v2.0 and v0.3).
 
-Usage: mutate-bundles.py <trace-scheme-dir> <mode>
-Pass the scheme leaf, e.g. /var/lib/cache/traces/nix-ca-rdrv,
-not the traces namespace root.
+Usage: mutate-bundles.py <laut-scheme-dir> <mode>
+Pass the scheme leaf, e.g. /var/lib/cache/laut/nix-ca-rdrv,
+not the laut namespace root.
 """
 import base64
 import json

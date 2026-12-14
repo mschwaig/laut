@@ -4,9 +4,9 @@ Appends `marker` to each bundle's signed debugging byproduct
 so the verifier's debug probe sees corpus entries that differ from what
 the verifier computes locally.
 
-Usage: tamper-preimage <trace-scheme-dir> <marker>
-Pass the scheme leaf, e.g. /var/lib/cache/traces/nix-ca-rdrv,
-not the traces namespace root.
+Usage: tamper-preimage <laut-scheme-dir> <marker>
+Pass the scheme leaf, e.g. /var/lib/cache/laut/nix-ca-rdrv,
+not the laut namespace root.
 
 Both signers' signatures must be tampered: the orchestrator only fires
 the probe when the post-verify signature list is empty, so leaving any
@@ -24,8 +24,10 @@ import sys
 
 
 def tamper_bundle(bundle, marker):
-    if "payload" in bundle:
+    if isinstance(bundle.get("payload"), dict):
         payload_b64 = bundle["payload"]["payload"]
+    elif "payload" in bundle:
+        payload_b64 = bundle["payload"]
     else:
         payload_b64 = bundle["dsseEnvelope"]["payload"]
     padding = "=" * (-len(payload_b64) % 4)
@@ -44,8 +46,10 @@ def tamper_bundle(bundle, marker):
     encoded = base64.b64encode(
         json.dumps(payload, separators=(",", ":")).encode()
     ).decode()
-    if "payload" in bundle:
+    if isinstance(bundle.get("payload"), dict):
         bundle["payload"]["payload"] = encoded
+    elif "payload" in bundle:
+        bundle["payload"] = encoded
     else:
         bundle["dsseEnvelope"]["payload"] = encoded
     return bundle, debug.get("drv_name")

@@ -137,7 +137,7 @@ let
       import base64
       import json
 
-      trace_dir = "/var/lib/cache/traces/nix-ca-rdrv"
+      trace_dir = "/var/lib/cache/laut/nix-ca-rdrv"
       start_all()
       rekor_identity.wait_for_unit("rekor-identity.service")
       rekor_identity.wait_for_open_port(80)
@@ -146,7 +146,7 @@ let
       cache.wait_for_unit("http-cache-server.service")
       cache.wait_for_open_port(9000)
       builder.wait_for_unit("multi-user.target")
-      cache.succeed("mkdir -p /var/lib/cache/traces; printf 'StoreDir: /nix/store\\nWantMassQuery: 0\\n' > /var/lib/cache/nix-cache-info")
+      cache.succeed("mkdir -p /var/lib/cache/laut; printf 'StoreDir: /nix/store\\nWantMassQuery: 0\\n' > /var/lib/cache/nix-cache-info")
       # The network restriction applies to the runtime, not source fetching
       # while Nix constructs the test closure.
       builder.fail("curl --connect-timeout 1 --max-time 2 http://192.0.2.1")
@@ -172,12 +172,12 @@ let
       builder.succeed(f"laut sign {drv} --out-paths '{outputs}' --secret-key-file /tmp/p384.key --rekor http://rekor --trusted-root /etc/sigstore/log-root.json > /tmp/p384-logged.json")
       builder.succeed("laut-interop /etc/sigstore/log-root.json /tmp/p384-logged.json /tmp/p384.key.public logged")
 
-      # Inspect recorded Sigstore Bundle v2.0 lines in the cache.
-      assert cache.succeed("ls -A /var/lib/cache/traces").split() == ["nix-ca-rdrv"]
+      # Inspect recorded logged Bundle v2.0 + direct plain DSSE v1 lines in the cache.
+      assert cache.succeed("ls -A /var/lib/cache/laut").split() == ["nix-ca-rdrv"]
       lines = [json.loads(line) for line in cache.succeed(f"cat {trace_dir}/*").splitlines() if line.strip()]
-      logged_v2 = [b for b in lines if "transparencyLogProof" in b["verificationMaterial"]]
-      direct_v2 = [b for b in lines if "publicKey" in b["verificationMaterial"]]
-      assert len(logged_v2) == 2 and len(direct_v2) == 2, (len(logged_v2), len(direct_v2))
+      logged_v2 = [b for b in lines if b.get("mediaType") == "application/vnd.dev.sigstore.bundle.v2.0+json" and "transparencyLogProof" in b.get("verificationMaterial", {})]
+      direct_dsse = [b for b in lines if "mediaType" not in b and "signatures" in b]
+      assert len(logged_v2) == 2 and len(direct_dsse) == 2, (len(logged_v2), len(direct_dsse))
 
       recorded = logged_v2[0]
       assert recorded["mediaType"] == "application/vnd.dev.sigstore.bundle.v2.0+json"
@@ -199,7 +199,7 @@ let
       assert proof_text.startswith("c2sp.org/tlog-proof@v1\n"), proof_text[:80]
       wire_bytes = lambda value: len(json.dumps(value, separators=(",", ":")).encode())
       print("sample logged v2.0 ML-DSA-44 bundle bytes (with debug preimage):", wire_bytes(recorded))
-      print("sample direct v2.0 ML-DSA-65 bundle bytes (with debug preimage):", wire_bytes(direct_v2[0]))
+      print("sample direct DSSE v1 ML-DSA-65 envelope bytes (with debug preimage):", wire_bytes(direct_dsse[0]))
 
       # Stopping the identity log must not silently turn logged publication into direct.
       before = cache.succeed(f"sha256sum {trace_dir}/*")
@@ -220,7 +220,7 @@ let
       verifier.environment.systemPackages = [ laut tools ];
     };
     testScript = ''
-      trace_dir = "/var/lib/cache/traces/nix-ca-rdrv"
+      trace_dir = "/var/lib/cache/laut/nix-ca-rdrv"
       start_all()
       cache.wait_for_unit("http-cache-server.service")
       cache.succeed("systemctl stop http-cache-server.service")
@@ -263,7 +263,7 @@ let
           "python3 -c 'import json, pathlib; "
           "[p.write_text(\"\".join(json.dumps(b, separators=(\",\", \":\")) + \"\\n\" "
           "for b in (json.loads(l) for l in p.read_text().splitlines() if l.strip()) "
-          "if \"transparencyLogProof\" in b[\"verificationMaterial\"])) "
+          "if \"transparencyLogProof\" in b.get(\"verificationMaterial\", {}))) "
           "for p in pathlib.Path(\"/var/lib/original-traces\").iterdir()]'"
       )
       for mutation in ["strip", "payload", "signature", "checkpoint", "proof", "index"]:

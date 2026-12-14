@@ -35,7 +35,7 @@ pub enum Error {
 }
 
 /// Validate an HTTP(S) URL and return the canonical base used for
-/// `/traces/...` requests: `scheme://host[:port][/path]`, with any trailing
+/// `/laut/...` requests: `scheme://host[:port][/path]`, with any trailing
 /// slash on the path stripped.
 pub fn parse_http_cache_url(store_url: &str) -> Result<String, Error> {
     let (scheme, after_scheme) = if let Some(rest) = store_url.strip_prefix("https://") {
@@ -85,16 +85,17 @@ fn get_existing(url: &str) -> Result<Option<(String, String)>, Error> {
 }
 
 /// Upload `signature` (a serialized Sigstore Bundle v0.3 JSON object) to
-/// `<store_url>/traces/<scheme>/<input_hash>`. If another builder is
+/// `<store_url>/laut/<input_scheme>/<input_hash>`. If another builder is
 /// publishing the same input hash concurrently, ETag-based optimistic
 /// concurrency merges the JSON Lines collections across retries.
-pub fn upload_signature(store_url: &str, input_hash: &str, signature: &str) -> Result<(), Error> {
+pub fn upload_signature_for_scheme(
+    store_url: &str,
+    input_scheme: &str,
+    input_hash: &str,
+    signature: &str,
+) -> Result<(), Error> {
     let base_url = parse_http_cache_url(store_url)?;
-    let url = format!(
-        "{}/{}",
-        base_url,
-        cache::trace_path(attestation::NIX_RESOLVED_INPUT, input_hash)
-    );
+    let url = format!("{}/{}", base_url, cache::trace_path(input_scheme, input_hash));
 
     let incoming = parse_json(signature.as_bytes())?;
     attestation::parse_bundle(signature.as_bytes())?;
@@ -102,7 +103,7 @@ pub fn upload_signature(store_url: &str, input_hash: &str, signature: &str) -> R
     for _ in 0..MAX_RETRIES {
         let response = match get_existing(&url)? {
             None => {
-                // No traces file yet — conditional create. If a concurrent
+                // No collection file yet — conditional create. If a concurrent
                 // builder created it between our GET and PUT, the server
                 // returns 412 and we retry through the merge path.
                 let body = format!("{line}\n");
@@ -139,6 +140,11 @@ pub fn upload_signature(store_url: &str, input_hash: &str, signature: &str) -> R
         }
     }
     Err(Error::MaxRetries(MAX_RETRIES))
+}
+
+/// Upload `signature` to `<store_url>/laut/nix-ca-rdrv/<input_hash>`.
+pub fn upload_signature(store_url: &str, input_hash: &str, signature: &str) -> Result<(), Error> {
+    upload_signature_for_scheme(store_url, attestation::NIX_RESOLVED_INPUT, input_hash, signature)
 }
 
 #[cfg(test)]
@@ -223,7 +229,7 @@ mod tests {
                 header.split_whitespace().nth(1),
                 Some(
                     format!(
-                        "/cache/traces/{}/{}",
+                        "/cache/laut/{}/{}",
                         attestation::NIX_RESOLVED_INPUT,
                         "0".repeat(32)
                     )

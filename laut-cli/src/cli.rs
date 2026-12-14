@@ -158,7 +158,7 @@ pub struct VerifyArgs {
     /// Cache URL to scan for signer-side debug preimages. When a
     /// resolved-input-hash lookup misses, runs difft against any preimage
     /// with a matching drv-name. Requires the cache to expose a
-    /// `GET /traces/nix-ca-rdrv/` listing endpoint; production caches refuse.
+    /// `GET /laut/nix-ca-rdrv/` listing endpoint; production caches refuse.
     #[arg(long)]
     pub debug_preimage_corpus: Option<String>,
 

@@ -14,15 +14,24 @@ part of the contract of both build types below.
 
 The in-toto Statement v1 / SLSA Provenance v1 payload defined below is
 independent of the outer authentication envelope. Trace collections are JSON
-Lines streams dispatched by each line's `mediaType`; verifiers ignore lines
-with unknown `mediaType` values without failing the collection. Serialize the
+Lines streams dispatched by each line's `mediaType`, or by the bare DSSE shape
+when `mediaType` is absent; verifiers ignore unsupported envelopes without
+failing the collection. Serialize the
 statement once; verification uses those exact bytes, not canonicalized JSON.
 Reject duplicate JSON object keys.
 
 Post-quantum and classical algorithms are strictly separated by bundle version
 and never commingled:
 
-### Sigstore Bundle v2.0 (Post-Quantum, Default)
+### Plain DSSE v1 (Post-Quantum, Default)
+
+Unlogged ML-DSA-65 and ML-DSA-44 signatures use a bare DSSE envelope with
+`payloadType`, base64 `payload`, and one entry in `signatures`. They sign the
+DSSE v1 Pre-Authentication Encoding directly using pure FIPS 204 ML-DSA with
+empty context. `keyid` is `sha256:<lowercase-hex-SPKI-SHA256>` and serves only
+as a routing hint; the configured key must still verify the signature.
+
+### Sigstore Bundle v2.0 (Logged Post-Quantum and Compatibility)
 
 Media type: `application/vnd.dev.sigstore.bundle.v2.0+json`
 (`dev.sigstore.bundle.v2`, unstable draft). Carries `payload` (`payloadType:
@@ -34,13 +43,12 @@ Media type: `application/vnd.dev.sigstore.bundle.v2.0+json`
   **default** for `laut generate-key` and `services.laut.sign.keyAlgorithm`.
   Private keys are RFC 9881 PKCS#8 PEM (seed-only or OpenSSL seed+expanded);
   public keys are RFC 9881 SPKI PEM or `[name:]ml-dsa-65:<base64-spki-der>`.
-  Emits direct `verificationMaterial.publicKey` bundles signing
-  `"sigstore.dev/v1" || 0x00 || SHA256(SHA256(PAE))`. Logging ML-DSA-65 to
+  Emits plain DSSE envelopes. Logging ML-DSA-65 to
   Rekor is currently rejected explicitly until C2SP (`idleaf-tlog`) and Rekor
   assign an ML-DSA-65 receipt type.
 - **ML-DSA-44** (FIPS 204, pure variant, empty context, NIST Level 2) —
-  shorter post-quantum key for both direct (`verificationMaterial.publicKey`)
-  and logged (`verificationMaterial.transparencyLogProof`) Bundle v2.0 traces.
+  shorter post-quantum key for both plain DSSE and logged
+  (`verificationMaterial.transparencyLogProof`) Bundle v2.0 traces.
   Logged bundles sign the C2SP `idleaf-tlog` leaf prefix
   `"c2sp.org/idleaf-tlog" || 0x00 || 0x01 || SHA256(0x06 || raw_pubkey) || SHA256(SHA256(PAE))`
   and embed the `c2sp.org/tlog-proof@v1` returned by Rekor `serve-identity`.
@@ -48,6 +56,8 @@ Media type: `application/vnd.dev.sigstore.bundle.v2.0+json`
   logged signature cannot be downgraded to a direct bundle by stripping the log
   proof.
 
+For compatibility, direct v2.0 `verificationMaterial.publicKey` bundles signing
+`"sigstore.dev/v1" || 0x00 || SHA256(SHA256(PAE))` can also be verified.
 Optional `verificationMaterial.publicKey.timestamps` (RFC 3161 timestamps) is
 preserved untouched on round-trip.
 
@@ -340,14 +350,14 @@ Verification checks:
 
 ## Storage and Logging
 
-Trace collections are indexed at `traces/<scheme>/<hash>`. The current signer
-and verifier use `traces/nix-ca-rdrv/<hash>`, where `hash` is the
+Trace collections are indexed at `laut/<scheme>/<hash>`. The current signer
+and verifier use `laut/nix-ca-rdrv/<hash>`, where `hash` is the
 corresponding value in the resolved input's digest map. Each collection is one
 JSON Lines object, one complete bundle per line. Conditional create/replacement
 preserves concurrent contributions.
 
 Cache URLs name the cache root. The debug corpus uses that same root and scans
-`traces/nix-ca-rdrv/`, requiring a directory listing for HTTP caches.
+`laut/nix-ca-rdrv/`, requiring a directory listing for HTTP caches.
 
 Direct v2.0 bundles carry `verificationMaterial.publicKey` (no log proof);
 logged v2.0 bundles carry `verificationMaterial.transparencyLogProof` with a

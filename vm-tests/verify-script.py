@@ -17,7 +17,7 @@ cache.wait_for_unit("http-cache-server")
 cache.wait_for_open_port(cachePort)
 
 cache.wait_for_unit("default.target")
-cache.succeed("mkdir -p /var/lib/cache/traces /var/lib/cache/nar")
+cache.succeed("mkdir -p /var/lib/cache/laut /var/lib/cache/nar")
 cache.succeed("systemctl stop http-cache-server.service")
 cache.copy_from_host(binaryCacheData, "/var/lib")
 cache.succeed("chmod -R 755 /var/lib/cache")
