@@ -1787,7 +1787,7 @@ dependencies = [
 [[package]]
 name = "laut-compat"
 version = "0.1.0"
-source = "git+https://github.com/mschwaig/snix?branch=fanfic#95cd1ba7515d409edaf0dfb249f6cdf327f4c209"
+source = "git+https://github.com/mschwaig/snix?rev=0c2bbdcd6da0c2756b326f3890d85655fba9212a#0c2bbdcd6da0c2756b326f3890d85655fba9212a"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2117,7 +2117,7 @@ dependencies = [
 [[package]]
 name = "nix-compat"
 version = "0.1.0"
-source = "git+https://github.com/mschwaig/snix?branch=fanfic#95cd1ba7515d409edaf0dfb249f6cdf327f4c209"
+source = "git+https://github.com/mschwaig/snix?rev=0c2bbdcd6da0c2756b326f3890d85655fba9212a#0c2bbdcd6da0c2756b326f3890d85655fba9212a"
 dependencies = [
  "bitflags 2.6.0",
  "blake3",
@@ -2149,7 +2149,7 @@ dependencies = [
 [[package]]
 name = "nix-compat-derive"
 version = "0.1.0"
-source = "git+https://github.com/mschwaig/snix?branch=fanfic#95cd1ba7515d409edaf0dfb249f6cdf327f4c209"
+source = "git+https://github.com/mschwaig/snix?rev=0c2bbdcd6da0c2756b326f3890d85655fba9212a#0c2bbdcd6da0c2756b326f3890d85655fba9212a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3404,7 +3404,7 @@ dependencies = [
 [[package]]
 name = "snix-castore"
 version = "0.1.0"
-source = "git+https://github.com/mschwaig/snix?branch=fanfic#95cd1ba7515d409edaf0dfb249f6cdf327f4c209"
+source = "git+https://github.com/mschwaig/snix?rev=0c2bbdcd6da0c2756b326f3890d85655fba9212a#0c2bbdcd6da0c2756b326f3890d85655fba9212a"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -3458,7 +3458,7 @@ dependencies = [
 [[package]]
 name = "snix-store"
 version = "0.1.0"
-source = "git+https://github.com/mschwaig/snix?branch=fanfic#95cd1ba7515d409edaf0dfb249f6cdf327f4c209"
+source = "git+https://github.com/mschwaig/snix?rev=0c2bbdcd6da0c2756b326f3890d85655fba9212a#0c2bbdcd6da0c2756b326f3890d85655fba9212a"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3514,7 +3514,7 @@ dependencies = [
 [[package]]
 name = "snix-tracing"
 version = "0.1.0"
-source = "git+https://github.com/mschwaig/snix?branch=fanfic#95cd1ba7515d409edaf0dfb249f6cdf327f4c209"
+source = "git+https://github.com/mschwaig/snix?rev=0c2bbdcd6da0c2756b326f3890d85655fba9212a#0c2bbdcd6da0c2756b326f3890d85655fba9212a"
 dependencies = [
  "http",
  "indicatif",
