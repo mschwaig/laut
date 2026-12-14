@@ -69,7 +69,8 @@ pub fn derivation_show_recursive(drv_path: &str) -> Result<String, Error> {
     read_derivations(drv_path, true, derivation_aterm)
 }
 
-fn read_derivations(
+/// Read live or captured ATerms with the same graph traversal and parser.
+pub fn read_derivations(
     drv_path: &str,
     recursive: bool,
     mut read_aterm: impl FnMut(&str) -> Result<String, Error>,
