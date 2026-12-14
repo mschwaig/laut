@@ -237,8 +237,9 @@ keeps verified signatures fetched from caches in the per-user DB.
 It's a Rust workspace (`laut-cli` for argument parsing and dispatch,
 `laut-sign` for sign-side orchestration and the shared core, and
 `laut-verify` for verification). The hashing schemes and ATerm / castore
-encoding come from `nix-compat` / `laut-compat` on the
-`mschwaig/snix#fanfic` branch, and the signature envelope is DSSE v1.
+encoding come from `nix-compat` / `laut-compat` at the pinned `mschwaig/snix`
+revision. See the synthetic IA [input](docs/synthetic-input-hashing.md) and
+[output](docs/synthetic-output-hashing.md) hashing specifications.
 NixOS modules under `nixos/` wrap the CLI for end-user deployment.
 
 The signing side is straightforward: it walks the derivation, computes the
