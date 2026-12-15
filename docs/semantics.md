@@ -115,8 +115,8 @@ when:
   - `drv` has no derivation dependencies (a non-FOD leaf, which has nothing
     left to resolve), or
   - for **every** dependency `dep` in that rdrv's `resolved_inputs`, `honest`
-    also gives a grounded build for `dep` producing the exact output map that
-    rdrv resolved `dep` to (for instance `{ out: "hash_lib_out", dev: "hash_lib_dev" }`).
+    also gives a grounded build for `dep` matching the hashes of all outputs
+    listed for `dep` in that rdrv. Additional outputs are allowed.
 
 Two details in that definition are load-bearing:
 
@@ -311,7 +311,5 @@ own; once `KeyLegacy(cache)` is removed, only the stricter sub-model remains.
    from the target (with a false-on-entry memo guard so malformed cyclic
    inputs terminate). Each pass is linear in the reachable `(udrv, subset)`
    graph.
-3. **Verdict and diagnostics.** Verification succeeds if and only if every
-   `honest` set grounds the target. If any `honest` set fails, verification
-   stops and reports the concrete untrusted key set whose removal broke the
-   build, along with the `(udrv, subset)` nodes where groundedness failed.
+3. **Verdict.** Verification succeeds if and only if every `honest` set
+   grounds the target. A single failing set suffices to establish failure.

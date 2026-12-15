@@ -350,24 +350,16 @@ impl Facts {
 /// Counterexample recorded when verification fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
-    /// An untrusted set of model keys whose removal breaks every grounded build
-    /// to the target. Empty when even all trusted keys together cannot ground
-    /// the target.
+    /// One untrusted set whose exclusion leaves no grounded build. Empty
+    /// when even all model keys together cannot ground the target.
     pub removed_keys: Vec<KeyId>,
-    /// `(udrv, subset)` nodes where groundedness failed once `removed_keys`
-    /// were excluded.
+    /// Gaps encountered in this search, including unsuccessful alternatives.
+    /// Short-circuiting means this is not an exhaustive list.
     pub missing: Vec<(UDrv, Subset)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifyResult {
-    pub verified: bool,
-    /// Signers that participated in grounded derivations at each position,
-    /// collected on success. Empty when verification fails.
-    pub evidence: HashMap<UDrv, HashSet<KeyId>>,
-    /// Present when `verified` is `false`.
-    pub failure: Option<Failure>,
-}
+/// Signers participating in grounded builds at each position.
+pub type Evidence = HashMap<UDrv, HashSet<KeyId>>;
 
 /// The verifier holds borrowed references to the facts plus the precomputed
 /// minimal honest key sets of the trust model.
@@ -408,20 +400,19 @@ impl<'a> Verifier<'a> {
 
     /// Verify `(target_udrv, target_subset)`: succeeds iff every minimal honest
     /// key set can ground the target.
-    pub fn verify(&mut self, target_udrv: UDrv, target_subset: Subset) -> VerifyResult {
+    pub fn verify(
+        &mut self,
+        target_udrv: UDrv,
+        target_subset: Subset,
+    ) -> Result<Evidence, Failure> {
         if let Some(fod_outputs) = self.facts.fods.get(&target_udrv) {
-            let verified = target_subset.matches_output_map(fod_outputs);
-            return VerifyResult {
-                verified,
-                evidence: HashMap::new(),
-                failure: if verified {
-                    None
-                } else {
-                    Some(Failure {
-                        removed_keys: Vec::new(),
-                        missing: vec![(target_udrv, target_subset)],
-                    })
-                },
+            return if target_subset.matches_output_map(fod_outputs) {
+                Ok(Evidence::new())
+            } else {
+                Err(Failure {
+                    removed_keys: Vec::new(),
+                    missing: vec![(target_udrv, target_subset)],
+                })
             };
         }
 
@@ -431,30 +422,36 @@ impl<'a> Verifier<'a> {
         let active_mask = self.active_key_mask();
         let effective = self.pruned_honest_sets(active_mask);
 
-        let mut evidence: HashMap<UDrv, HashSet<KeyId>> = HashMap::new();
-        for (pruned_honest, original_honest) in effective {
-            let mut memo: HashMap<(UDrv, Subset), bool> = HashMap::new();
-            let mut missing: BTreeSet<(UDrv, Subset)> = BTreeSet::new();
-            if !self.supports_under(
-                target_udrv,
-                &target_subset,
-                pruned_honest,
-                &mut memo,
-                &mut missing,
-            ) {
-                if missing.is_empty() {
-                    missing.insert((target_udrv, target_subset));
-                }
-                let removed_mask = self.all_keys_mask & !original_honest;
-                return VerifyResult {
-                    verified: false,
-                    evidence: HashMap::new(),
-                    failure: Some(Failure {
-                        removed_keys: self.keys_in_mask(removed_mask).collect(),
-                        missing: missing.into_iter().collect(),
-                    }),
-                };
+        let check = |mask| {
+            let mut memo = HashMap::new();
+            let mut missing = BTreeSet::new();
+            if self.supports_under(target_udrv, &target_subset, mask, &mut memo, &mut missing) {
+                Ok(memo)
+            } else {
+                Err(missing)
             }
+        };
+
+        let mut evidence = Evidence::new();
+        for (pruned_honest, original_honest) in effective {
+            let memo = check(pruned_honest).map_err(|mut missing| {
+                // Prefer the empty cut if the available traces already fail
+                // with every signer. Report only gaps from the selected pass.
+                let mut removed_mask = self.all_keys_mask & !original_honest;
+                if pruned_honest == active_mask {
+                    removed_mask = 0;
+                } else if let Err(all_missing) = check(active_mask) {
+                    removed_mask = 0;
+                    missing = all_missing;
+                }
+                if missing.is_empty() {
+                    missing.insert((target_udrv, target_subset.clone()));
+                }
+                Failure {
+                    removed_keys: self.keys_in_mask(removed_mask).collect(),
+                    missing: missing.into_iter().collect(),
+                }
+            })?;
             self.collect_evidence(
                 target_udrv,
                 &target_subset,
@@ -464,11 +461,7 @@ impl<'a> Verifier<'a> {
             );
         }
 
-        VerifyResult {
-            verified: true,
-            evidence,
-            failure: None,
-        }
+        Ok(evidence)
     }
 
     fn active_key_mask(&self) -> u64 {
@@ -534,6 +527,33 @@ impl<'a> Verifier<'a> {
         result
     }
 
+    /// Resolutions with at least one eligible signer for the requested outputs.
+    fn matching_resolutions(
+        &self,
+        udrv: UDrv,
+        subset: &Subset,
+        honest_mask: u64,
+    ) -> impl Iterator<Item = (RDrv, u64)> {
+        self.facts
+            .udrv_to_rdrvs
+            .get(&udrv)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&rdrv| {
+                let claims = self.facts.rdrv_claims.get(&rdrv)?;
+                let mut mask = 0;
+                for claim in claims {
+                    if subset.matches_output_map(&claim.output_map) {
+                        if let Some(&bit) = self.key_bit.get(&claim.signer) {
+                            mask |= 1u64 << bit;
+                        }
+                    }
+                }
+                let matching = mask & honest_mask;
+                (matching != 0).then_some((rdrv, matching))
+            })
+    }
+
     fn compute_supports_under(
         &self,
         udrv: UDrv,
@@ -542,32 +562,9 @@ impl<'a> Verifier<'a> {
         memo: &mut HashMap<(UDrv, Subset), bool>,
         missing: &mut BTreeSet<(UDrv, Subset)>,
     ) -> bool {
-        let Some(rdrvs) = self.facts.udrv_to_rdrvs.get(&udrv) else {
-            missing.insert((udrv, subset.clone()));
-            return false;
-        };
-
         let mut had_matching_claim = false;
         let empty_deps = Vec::new();
-        for &rdrv in rdrvs {
-            let Some(claims) = self.facts.rdrv_claims.get(&rdrv) else {
-                continue;
-            };
-            let mut matching_mask = 0u64;
-            for claim in claims {
-                if !subset.matches_output_map(&claim.output_map) {
-                    continue;
-                }
-                if let Some(&bit) = self.key_bit.get(&claim.signer) {
-                    let b = 1u64 << bit;
-                    if honest_mask & b != 0 {
-                        matching_mask |= b;
-                    }
-                }
-            }
-            if matching_mask == 0 {
-                continue;
-            }
+        for (rdrv, matching_mask) in self.matching_resolutions(udrv, subset, honest_mask) {
             had_matching_claim = true;
 
             // A legacy key terminates the build check at this position.
@@ -601,7 +598,7 @@ impl<'a> Verifier<'a> {
         target_subset: &Subset,
         honest_mask: u64,
         memo: &HashMap<(UDrv, Subset), bool>,
-        evidence: &mut HashMap<UDrv, HashSet<KeyId>>,
+        evidence: &mut Evidence,
     ) {
         let mut visited: HashSet<(UDrv, Subset)> = HashSet::new();
         let mut worklist = vec![(target_udrv, target_subset.clone())];
@@ -612,29 +609,7 @@ impl<'a> Verifier<'a> {
             if self.facts.fods.contains_key(&udrv) {
                 continue;
             }
-            let Some(rdrvs) = self.facts.udrv_to_rdrvs.get(&udrv) else {
-                continue;
-            };
-            for &rdrv in rdrvs {
-                let Some(claims) = self.facts.rdrv_claims.get(&rdrv) else {
-                    continue;
-                };
-                let mut matching_mask = 0u64;
-                for claim in claims {
-                    if !subset.matches_output_map(&claim.output_map) {
-                        continue;
-                    }
-                    if let Some(&bit) = self.key_bit.get(&claim.signer) {
-                        let b = 1u64 << bit;
-                        if honest_mask & b != 0 {
-                            matching_mask |= b;
-                        }
-                    }
-                }
-                if matching_mask == 0 {
-                    continue;
-                }
-
+            for (rdrv, matching_mask) in self.matching_resolutions(udrv, &subset, honest_mask) {
                 // Legacy signers terminate here without propagating upstream.
                 let legacy_hits = matching_mask & self.legacy_mask;
                 if legacy_hits != 0 {
@@ -694,10 +669,10 @@ mod tests {
         TrustModel::Threshold(t, keys.iter().map(|k| TrustModel::Key(*k)).collect())
     }
 
-    fn missing_at(result: &VerifyResult, udrv: UDrv) -> bool {
+    fn missing_at(result: &Result<Evidence, Failure>, udrv: UDrv) -> bool {
         result
-            .failure
             .as_ref()
+            .err()
             .is_some_and(|f| f.missing.iter().any(|(u, _)| *u == udrv))
     }
 
@@ -735,6 +710,47 @@ mod tests {
     const K3: KeyId = KeyId(402);
     const K_CACHE: KeyId = KeyId(403);
 
+    #[test]
+    fn all_keys_failure_reports_the_missing_input_instead_of_a_cut() {
+        let mut facts = Facts::new();
+        facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
+        facts.add_claim(R_B_1, K3, make_output_map(&[(OUT, HB)]));
+
+        // Excluding K3 would stop the search at B. With K3 we reach A.
+        let tm = threshold(2, &[K1, K2, K3]);
+        let failure = Verifier::new(&facts, &tm)
+            .verify(B, make_subset(&[(OUT, HB)]))
+            .unwrap_err();
+        assert!(failure.removed_keys.is_empty());
+        assert_eq!(failure.missing, vec![(A, make_subset(&[(OUT, HA)]))]);
+    }
+
+    #[test]
+    fn gaps_include_failed_alternatives_encountered_before_success() {
+        let mut facts = Facts::new();
+        // B can be grounded via HA, but the first attempt needs HA2.
+        facts.add_rdrv(R_A_1, A, HashMap::new());
+        facts.add_claim(R_A_1, K1, make_output_map(&[(OUT, HA)]));
+        for (rdrv, hash) in [(R_B_1, HA2), (R_B_2, HA)] {
+            facts.add_rdrv(rdrv, B, [((A, OUT), hash)].into());
+            facts.add_claim(rdrv, K1, make_output_map(&[(OUT, HB)]));
+        }
+        facts.add_rdrv(R_C_1, C, [((B, OUT), HB), ((F1, OUT), HF)].into());
+        facts.add_claim(R_C_1, K1, make_output_map(&[(OUT, HC)]));
+        // Visit B before the missing sibling, independent of hash map order.
+        facts
+            .rdrv_dep_subsets
+            .get_mut(&R_C_1)
+            .unwrap()
+            .sort_by_key(|(dep, _)| *dep != B);
+
+        let failure = Verifier::new(&facts, &TrustModel::Key(K1))
+            .verify(C, make_subset(&[(OUT, HC)]))
+            .unwrap_err();
+        assert!(failure.missing.contains(&(A, make_subset(&[(OUT, HA2)]))));
+        assert!(failure.missing.contains(&(F1, make_subset(&[(OUT, HF)]))));
+    }
+
     /// Linear chain FOD -> A -> B with both keys signing every step, agreeing.
     /// Threshold(2) must verify.
     #[test]
@@ -751,9 +767,9 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(result.verified);
-        assert_eq!(result.evidence[&A], [K1, K2].into());
-        assert_eq!(result.evidence[&B], [K1, K2].into());
+        let evidence = result.unwrap();
+        assert_eq!(evidence[&A], [K1, K2].into());
+        assert_eq!(evidence[&B], [K1, K2].into());
     }
 
     /// Intermediate disagreement that doesn't reconverge upstream: k2 builds A with HA2,
@@ -773,9 +789,9 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
         assert!(missing_at(&result, A));
-        assert_eq!(result.failure.as_ref().unwrap().removed_keys, vec![K1]);
+        assert_eq!(result.unwrap_err().removed_keys, vec![K1]);
     }
 
     /// The convergence case: k1 and k2 disagree on A but each signs a B-rdrv that uses
@@ -796,9 +812,9 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(result.verified);
-        assert_eq!(result.evidence[&A], [K1, K2].into());
-        assert_eq!(result.evidence[&B], [K1, K2].into());
+        let evidence = result.unwrap();
+        assert_eq!(evidence[&A], [K1, K2].into());
+        assert_eq!(evidence[&B], [K1, K2].into());
     }
 
     /// Single-key criss-cross attack: k1 is compromised, k2 is honest but substituted
@@ -821,7 +837,7 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
         assert!(missing_at(&result, A));
     }
 
@@ -850,7 +866,7 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(C, make_subset(&[(OUT, HC)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
     }
 
     /// Criss-cross with a legacy cache: K_CACHE signs A->HA (good), k1 lies A->HA2
@@ -870,16 +886,13 @@ mod tests {
 
         let tm = TrustModel::Threshold(
             1,
-            vec![
-                TrustModel::KeyLegacy(K_CACHE),
-                threshold(2, &[K1, K2]),
-            ],
+            vec![TrustModel::KeyLegacy(K_CACHE), threshold(2, &[K1, K2])],
         );
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
         assert!(missing_at(&result, A));
-        assert_eq!(result.failure.as_ref().unwrap().removed_keys, vec![K1]);
+        assert_eq!(result.unwrap_err().removed_keys, vec![K1]);
     }
 
     /// Cross-linking on matching hashes: under 2-of-3, k1+k2 sign A->HA and k2+k3
@@ -899,7 +912,7 @@ mod tests {
         let tm = threshold(2, &[K1, K2, K3]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 
     /// The alternating-reinforcement example from docs/semantics.md: k1 and k2
@@ -933,14 +946,17 @@ mod tests {
         let mut v = Verifier::new(&facts, &tm3);
         let result = v.verify(C, make_subset(&[(OUT, HC)]));
         assert!(
-            !result.verified,
+            result.is_err(),
             "removing {{k1, k2}} leaves k3 with no linked chain; 3-of-3 must fail"
         );
 
         let tm2 = threshold(2, &[K1, K2, K3]);
         let mut v = Verifier::new(&facts, &tm2);
         let result = v.verify(C, make_subset(&[(OUT, HC)]));
-        assert!(result.verified, "removing any single key leaves a complete chain");
+        assert!(
+            result.is_ok(),
+            "removing any single key leaves a complete chain"
+        );
     }
 
     /// Three divergent routes at A, demanded by three B-rdrvs: a1 and a2 are signed
@@ -968,7 +984,7 @@ mod tests {
         let tm = threshold(3, &[K1, K2, K3]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
         assert!(missing_at(&result, A));
     }
 
@@ -991,7 +1007,7 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
         assert!(missing_at(&result, A));
     }
 
@@ -1008,7 +1024,7 @@ mod tests {
         let tm = threshold(1, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 
     /// Nested AND-of-(key, OR-of-keys): threshold(2, [k1, threshold(1, [k2, k3])]).
@@ -1032,7 +1048,7 @@ mod tests {
         );
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 
     /// Nested OR may switch branch across positions: k2 corroborates k1 at A, k3
@@ -1058,7 +1074,7 @@ mod tests {
         );
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 
     /// Mixed-arity OR composes naturally: k1 alone is trusted by the model, and
@@ -1084,7 +1100,7 @@ mod tests {
         );
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 
     /// Different dependency branches may be covered by different OR branches:
@@ -1112,7 +1128,7 @@ mod tests {
         );
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(C, make_subset(&[(OUT, HC)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 
     /// Multi-output udrv. Builders disagree on $dev but agree on $out. The verification
@@ -1129,7 +1145,7 @@ mod tests {
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(A, make_subset(&[(OUT, HA)]));
         assert!(
-            result.verified,
+            result.is_ok(),
             "target ignores $dev, both keys agree on $out"
         );
     }
@@ -1151,7 +1167,7 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
         assert!(missing_at(&result, A));
     }
 
@@ -1173,7 +1189,7 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(C, make_subset(&[(OUT, HC)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 
     /// Non-FOD leaf derivation (no derivation inputs): must still be signed by
@@ -1186,11 +1202,11 @@ mod tests {
 
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
-        assert!(!v.verify(A, make_subset(&[(OUT, HA)])).verified);
+        assert!(v.verify(A, make_subset(&[(OUT, HA)])).is_err());
 
         facts.add_claim(R_A_1, K2, make_output_map(&[(OUT, HA)]));
         let mut v = Verifier::new(&facts, &tm);
-        assert!(v.verify(A, make_subset(&[(OUT, HA)])).verified);
+        assert!(v.verify(A, make_subset(&[(OUT, HA)])).is_ok());
     }
 
     /// Legacy key at the top level: trust the cache fully, no upstream linking required.
@@ -1200,20 +1216,15 @@ mod tests {
         facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
         facts.add_claim(R_B_1, K_CACHE, make_output_map(&[(OUT, HB)]));
 
-        let tm = TrustModel::Threshold(
-            1,
-            vec![
-                TrustModel::KeyLegacy(K_CACHE),
-                TrustModel::Key(K1),
-            ],
-        );
+        let tm =
+            TrustModel::Threshold(1, vec![TrustModel::KeyLegacy(K_CACHE), TrustModel::Key(K1)]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
         assert!(
-            result.verified,
+            result.is_ok(),
             "legacy cache key bypasses upstream verification"
         );
-        assert!(!result.evidence.contains_key(&A));
+        assert!(!result.unwrap().contains_key(&A));
     }
 
     /// Legitimate hybrid build: K_CACHE signs upstream A->HA (legacy), and both
@@ -1230,13 +1241,10 @@ mod tests {
 
         let tm = TrustModel::Threshold(
             1,
-            vec![
-                TrustModel::KeyLegacy(K_CACHE),
-                threshold(2, &[K1, K2]),
-            ],
+            vec![TrustModel::KeyLegacy(K_CACHE), threshold(2, &[K1, K2])],
         );
         let mut v = Verifier::new(&facts, &tm);
-        assert!(v.verify(B, make_subset(&[(OUT, HB)])).verified);
+        assert!(v.verify(B, make_subset(&[(OUT, HB)])).is_ok());
     }
 
     /// A migrating signer's key is both a legacy leaf and a `Key` leaf. Its
@@ -1246,10 +1254,7 @@ mod tests {
     fn key_both_legacy_and_regular() {
         let tm = TrustModel::Threshold(
             1,
-            vec![
-                TrustModel::KeyLegacy(K_CACHE),
-                threshold(2, &[K_CACHE, K1]),
-            ],
+            vec![TrustModel::KeyLegacy(K_CACHE), threshold(2, &[K_CACHE, K1])],
         );
         assert_eq!(tm.validate(), Ok(()));
 
@@ -1257,11 +1262,11 @@ mod tests {
         facts.add_rdrv(R_B_1, B, [((A, OUT), HA)].into());
         facts.add_claim(R_B_1, K_CACHE, make_output_map(&[(OUT, HB)]));
         let mut v = Verifier::new(&facts, &tm);
-        assert!(v.verify(B, make_subset(&[(OUT, HB)])).verified);
+        assert!(v.verify(B, make_subset(&[(OUT, HB)])).is_ok());
 
         let strict = TrustModel::Threshold(1, vec![threshold(2, &[K_CACHE, K1])]);
         let mut v = Verifier::new(&facts, &strict);
-        assert!(!v.verify(B, make_subset(&[(OUT, HB)])).verified);
+        assert!(v.verify(B, make_subset(&[(OUT, HB)])).is_err());
     }
 
     /// Migrating signer at A (trusted via top-level KeyLegacy) with {k1, k2} at B:
@@ -1285,7 +1290,7 @@ mod tests {
             ],
         );
         let mut v = Verifier::new(&facts, &tm);
-        assert!(v.verify(B, make_subset(&[(OUT, HB)])).verified);
+        assert!(v.verify(B, make_subset(&[(OUT, HB)])).is_ok());
     }
 
     /// `KeyLegacy` is rejected if it appears outside a top-level Threshold(1, ...).
@@ -1356,7 +1361,7 @@ mod tests {
         let tm = threshold(1, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(B, make_subset(&[(OUT, HB)]));
-        assert!(!result.verified);
+        assert!(result.is_err());
         assert!(missing_at(&result, B));
     }
 
@@ -1368,6 +1373,6 @@ mod tests {
         let tm = threshold(2, &[K1, K2]);
         let mut v = Verifier::new(&facts, &tm);
         let result = v.verify(F1, make_subset(&[(OUT, HF)]));
-        assert!(result.verified);
+        assert!(result.is_ok());
     }
 }
