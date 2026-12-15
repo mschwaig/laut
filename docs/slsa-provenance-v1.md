@@ -1,8 +1,17 @@
 # SLSA Build Provenance for Nix
 
-This document defines two SLSA build types for Nix. In both cases a builder
-describes one build of one derivation: which inputs it used and what it
-produced for each named output.
+This document defines two SLSA build types for Nix. Both describe one
+build of one derivation in terms of its inputs, its outputs and its builder.
+
+| | Where to find it in the statement |
+| --- | --- |
+| [Inputs](#inputs) | `predicate.buildDefinition` |
+| [Outputs](#outputs) | `subject` |
+| [Builder](#builder) | `predicate.runDetails.builder` |
+
+The same builder can build the same derivation more than once. SLSA
+records details of each [build attempt](#build-attempt) alongside the
+builder in `predicate.runDetails`.
 
 We think of a Nix implementation as a machine for executing derivations.
 The machine itself isn't an input to the derivation. If the choice of
@@ -59,7 +68,7 @@ the original IA NARs.
 See the implementation of [derivation rewriting](../laut-sign/src/constructive_trace.rs)
 and [store object rewriting](../laut-sign/src/ia_closure.rs) for the details.
 
-## Build definition
+## Inputs
 
 Both build types define the same two fields in
 `predicate.buildDefinition.externalParameters`. Reject any other field
@@ -101,13 +110,18 @@ use the statement.
 An [optional annotation][extensions] wouldn't suffice. A verifier that
 doesn't recognize it would assume the usual restrictions applied.
 
-The `laut` signer currently emits `[]`. It doesn't check the sandbox
+The `laut` signer currently emits `[]` without checking the sandbox
 configuration. For now we rely on the operator to disable such exceptions
-for builds they sign. For each such escape hatch, we'd like each Nix
-implementation to guarantee that, starting with a specific version,
-its use always leaves a trace in the signed statement.
+for builds they sign.
 
-## Subjects
+For each escape hatch, we'd like each Nix implementation to guarantee
+that, starting with a specific version, its use always leaves a trace in
+the signed statement. This is one reason `laut` records `nixFlavor` and
+`nixVersion` in `builder.version` when available. If you trust or can
+verify that the builder ran a version that gives this guarantee, you can
+infer from the absence of the marker that the escape hatch wasn't used.
+
+## Outputs
 
 `subject` contains one [ResourceDescriptor][resource] for each output of
 the build. There must be at least one. Where in-toto allows an unnamed
@@ -147,33 +161,42 @@ checking a NAR can use the NAR hash directly.
 
 ### Additional identifiers
 
-Producers can add schemes independently for the resolved derivation or
-any output. Document what the scheme
-identifies, how to compute it and how to encode it. Use a nonempty,
-case-sensitive name and a nonempty string for the value in `digest`.
-Consumers ignore schemes they don't recognize or accept.
+You can start publishing an additional identifier for the resolved
+derivation or any output without waiting for consumers to support it.
+Consumers ignore schemes they don't recognize or accept. Once they add
+support for a scheme, they can use it even in statements you signed years
+earlier.
 
-If you change the encoding incompatibly, use a different scheme name so
-that consumers can still interpret older statements.
+Document what the scheme identifies, how to compute it and how to encode
+it. Use a nonempty, case-sensitive name and a nonempty string for the
+value in `digest`. An incompatible change to the encoding requires a new
+scheme name.
 
 ## Builder
 
 Both types require `predicate.runDetails.builder.id`. Under [SLSA][builder],
 it identifies the build platform, including the people and systems trusted
 to execute the build and report its results. Modes with different security
-properties must have different IDs. A verifier must check that it trusts the signer
-to speak for that builder. These build types prescribe no mapping from
-signing keys to builder IDs and imply no SLSA Build level.
+properties must have different IDs. A verifier must check that it trusts
+the signer to speak for that builder. These build types prescribe no
+mapping from signing keys to builder IDs and imply no SLSA Build level.
 
-Ideally the builder signs its own statements. If a build farm signs on
-behalf of several machines, it can also say which machine ran the build
-and, for example, which NixOS system it booted into. Verifying how that
-system was built and verifying that the machine actually ran it are two
-different problems.
+Ideally the builder signs its own statements. A build farm signing on
+behalf of several machines can also say which machine performed the
+build and which NixOS system it booted into.
 
-If you can verify the latter independently, you can start requiring that
-evidence from the builders you trust. We hope this gives builders an
+That system is itself the output of a build. We can identify it just
+like any other output and verify how it was built.
+
+Whether the machine actually booted into that system is a separate
+question. I might take the build farm's word for it. You might require
+evidence you can verify offline or consult a third party. We hope that
+as consumers start requiring such evidence, builders will have an
 incentive to make more of their claims verifiable.
+
+SLSA provides `builder.builderDependencies` for dependencies of the
+orchestrator that neither run in the workload nor affect the build.
+Neither Nix build type specifies how to describe the entire host system yet.
 
 ## Build attempt
 
