@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use laut_sign::statement;
+
 /// `<repo-root>/tests/data`.
 pub fn data_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -10,17 +12,19 @@ pub fn data_dir() -> PathBuf {
         .join("data")
 }
 
-/// The fixture traces, one `{"signatures": [...]}` file per input hash.
+/// The fixture traces, one JSON Lines DSSE envelope collection per input hash.
 pub fn signatures_dir() -> PathBuf {
-    data_dir().join("traces").join("signatures")
+    data_dir()
+        .join("traces")
+        .join(statement::NIX_RESOLVED_INPUT)
 }
 
-/// The fixture corpus is laid out as `<data>/traces/signatures/<hash>`, but
-/// caches are `<root>/traces/<hash>`. Build a tiny tree that satisfies that
-/// layout with a symlink, so the fixtures stay untouched.
+/// The fixture corpus lives at `<data>/traces/<scheme>/<hash>`; symlink
+/// `<root>/laut` to `<data>/traces` so the runtime cache layout
+/// `<root>/laut/<scheme>/<hash>` is exercised without moving the 157 fixtures.
 pub fn fixture_cache_root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    let traces = dir.path().join("traces");
-    std::os::unix::fs::symlink(signatures_dir(), &traces).expect("symlink fixtures");
+    let laut = dir.path().join(laut_sign::cache::CACHE_PREFIX);
+    std::os::unix::fs::symlink(data_dir().join("traces"), &laut).expect("symlink fixtures");
     dir
 }
