@@ -11,4 +11,5 @@ with `openssl pkeyutl -sign -rawin -inkey KEY -in PAE`. The Rust integration
 tests therefore verify signatures produced by an independent implementation.
 
 `consolidate.py` is an unauthenticated inspection tool. See the
-[provenance profile](../../../docs/slsa-provenance-v1.md) for the wire format.
+[Nix build types](../../../docs/slsa-provenance-v1.md) and the
+[signing and cache format](../../../docs/signing.md).

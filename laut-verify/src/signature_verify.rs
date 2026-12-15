@@ -77,8 +77,8 @@ pub fn verify_resolved_trace_signature(
         if statement::nix_input_hash(&statement) != Some(input_hash) {
             return None;
         }
-        // The format does not require these schemes. This reasoner does:
-        // decline the whole atomic claim rather than dropping an output.
+        // Dependency resolution needs a store path for every output.
+        // Decline the whole statement rather than dropping an output.
         if statement["subject"]
             .as_array()
             .expect("validated subjects")
