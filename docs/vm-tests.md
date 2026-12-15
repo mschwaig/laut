@@ -39,7 +39,7 @@ agree on three values: the [resolved input hash](../README.md#glossary),
 the CA output path and the NAR hash. If `laut` made the same mistake
 twice, the traces could still agree. So we compare each trace with the
 values Nix computed for the CA build. The test driver checks the
-signatures themselves using Python's `cryptography` library.
+DSSE signing inputs and verifies the ML-DSA-65 signatures with OpenSSL.
 
 ### Distinguishing the two builds
 
@@ -175,7 +175,7 @@ Bootstrap checks are named `<target>-<ca|ia>-<stage>`. Requesting `verify`
 also builds `prebuild` and `sign` if needed.
 
 To inspect the signatures, build `.#checks.x86_64-linux.small-ca-sign` and
-look in `result/cache/traces/`. [`debug-probe`](../vm-tests/debug-probe-script.py)
+look in `result/cache/laut/nix-ca-rdrv/`. [`debug-probe`](../vm-tests/debug-probe-script.py)
 changes a signed preimage in a copy of that cache and checks that the diff
 shown on verification failure identifies the change.
 

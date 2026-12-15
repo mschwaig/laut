@@ -1,5 +1,5 @@
 //! DSSE v1: sign the exact in-toto payload bytes with pure ML-DSA-65.
-use crate::mldsa::{SigningKey, VerifyingKey, builder_id, key_id};
+use crate::keyfiles::{SigningKey, VerifyingKey, builder_id, key_id};
 use crate::statement::validate_statement_structure;
 use base64::{
     Engine as _, alphabet,
@@ -26,7 +26,7 @@ pub enum Error {
     #[error("base64: {0}")]
     Base64(#[from] base64::DecodeError),
     #[error("key/signature: {0}")]
-    Key(#[from] crate::mldsa::Error),
+    Key(#[from] crate::keyfiles::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -11,7 +11,6 @@ let
 in
 testLib.runTest {
   name = "laut-local-ca";
-  extraPythonPackages = ps: [ ps.cryptography ];
 
   nodes.machine = {
     imports = [ ../nixos ];
@@ -29,7 +28,7 @@ testLib.runTest {
     users.users.alice.isNormalUser = true;
 
     # To inspect and tamper with the trace DB.
-    environment.systemPackages = [ pkgs.sqlite ];
+    environment.systemPackages = [ pkgs.sqlite pkgs.openssl.bin ];
 
     nix = {
       package = nixPackage;
@@ -42,25 +41,40 @@ testLib.runTest {
   testScript = ''
     import base64
     import json
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    import shlex
 
     db = "/var/lib/laut/traces.sqlite"
     chain = "/etc/laut-chain.nix"
 
     def sql(query):
-        return machine.succeed(f"sqlite3 {db} \"{query}\"").strip()
+        return machine.succeed(f"sqlite3 {db} {shlex.quote(query)}").strip()
 
     machine.wait_for_file("/var/lib/laut/local.key.public")
     assert machine.succeed("stat -c %a /var/lib/laut/local.key").strip() == "600"
-    public = machine.succeed("cat /var/lib/laut/local.key.public").strip().split(":")[1]
-    public_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(public))
+    def verify_envelope(token):
+        envelope = json.loads(token)
+        assert "mediaType" not in envelope
+        assert envelope["payloadType"] == "application/vnd.in-toto+json"
+        payload_type = envelope["payloadType"].encode()
+        payload = base64.b64decode(envelope["payload"], validate=True)
+        signature, = envelope["signatures"]
+        # Independently reconstruct DSSE v1 PAE over the original payload bytes.
+        pae = b" ".join([b"DSSEv1", str(len(payload_type)).encode(), payload_type,
+                         str(len(payload)).encode(), payload])
+        machine.succeed(
+            f"echo {shlex.quote(signature['sig'])} | base64 -d > /tmp/sig",
+            f"echo {base64.b64encode(pae).decode()} | base64 -d > /tmp/pae",
+            "openssl pkeyutl -verify -rawin -pubin -inkey /var/lib/laut/local.key.public "
+            "-in /tmp/pae -sigfile /tmp/sig",
+        )
+        return json.loads(payload)
 
     expected = {}
     for attr in ("recipient", "greeting"):
         path = machine.succeed(f"nix-build {chain} -A {attr} --no-out-link").strip()
         # For greeting this is the resolved derivation, not the evaluation-time drv.
         drv = machine.succeed(f"nix-store -q --deriver {path}").strip()
-        nar_hash = machine.succeed(f"nix-store -q --hash {path}").strip()
+        nar_hash = machine.succeed(f"nix hash convert --to base16 $(nix-store -q --hash {path})").strip()
         expected[attr] = (drv.split("/")[-1].split("-")[0], path, nar_hash)
 
     ca_tokens = set(sql("SELECT signature FROM traces").splitlines())
@@ -72,15 +86,16 @@ testLib.runTest {
     signatures = {}
     for row in rows:
         key, token = row.split("|")
-        header, body, sig = token.split(".")
-        public_key.verify(base64.urlsafe_b64decode(sig + "=="), f"{header}.{body}".encode())
-        payload = json.loads(base64.urlsafe_b64decode(body + "=="))
-        inputs = payload["in"]
+        statement = verify_envelope(token)
+        definition = statement["predicate"]["buildDefinition"]
         from_ia = token not in ca_tokens
-        assert inputs.get("from_ia", False) is from_ia, inputs
-        assert inputs["rdrv_aterm_ca"] == key, inputs
-        claim = payload["out"]["nix"]["out"]
-        identity = (key, claim["path"], claim["hash"])
+        mode = "synthetic-ia" if from_ia else "ca"
+        assert definition["buildType"] == f"https://github.com/mschwaig/laut/slsa/build-types/{mode}/v1"
+        assert definition["externalParameters"]["resolvedInput"]["digest"]["nix-ca-rdrv"] == key
+        subject, = statement["subject"]
+        assert subject["name"] == "out"
+        digest = subject["digest"]
+        identity = (key, digest["nix-ca-store-path"], digest["nix-nar-sha256"])
         assert identity in expected.values(), (identity, expected)
         signatures[key, from_ia] = token
 
@@ -98,9 +113,11 @@ testLib.runTest {
     verify(ca_greeting)
     verify(ia_greeting)
 
-    def flip_signature(jws):
-        signing_input, sig = jws.rsplit(".", 1)
-        return f"{signing_input}.{'B' if sig[0] == 'A' else 'A'}{sig[1:]}"
+    def flip_signature(envelope_json):
+        envelope = json.loads(envelope_json)
+        sig = envelope["signatures"][0]["sig"]
+        envelope["signatures"][0]["sig"] = ("B" if sig[0] == "A" else "A") + sig[1:]
+        return json.dumps(envelope, separators=(",", ":"))
 
     ca_recipient = signatures[expected["recipient"][0], False]
     sql(f"UPDATE traces SET signature = '{flip_signature(ca_recipient)}' WHERE signature = '{ca_recipient}'")

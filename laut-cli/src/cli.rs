@@ -17,13 +17,13 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Sign a derivation and write the JWS to stdout.
+    /// Sign a derivation and write the DSSE envelope to stdout.
     Sign(SignArgs),
-    /// Sign a derivation, record the JWS in the local trace DB, and
+    /// Sign a derivation, record the DSSE envelope in the local trace DB, and
     /// optionally upload it to an HTTP cache.
     #[command(name = "sign-and-upload")]
     SignAndUpload(SignAndUploadArgs),
-    /// Generate a signing key named `local` at PATH (and its public half at
+    /// Generate an ML-DSA-65 key at PATH (and its public half at
     /// PATH.public) unless PATH already exists.
     #[command(name = "generate-key")]
     GenerateKey(GenerateKeyArgs),
@@ -46,7 +46,7 @@ pub struct SignArgs {
     #[arg(long, env = "OUT_PATHS")]
     pub out_paths: String,
 
-    /// Embed the resolved ATerm preimage in the signed JWS debug block.
+    /// Embed the resolved ATerm preimage in the signed debug byproduct.
     /// Test/dev only — production signers should keep this off so preimages
     /// never leak into shared caches.
     #[arg(long)]
@@ -75,7 +75,7 @@ pub struct SignAndUploadArgs {
     #[arg(long, env = "OUT_PATHS")]
     pub out_paths: String,
 
-    /// Embed the resolved ATerm preimage in the signed JWS debug block.
+    /// Embed the resolved ATerm preimage in the signed debug byproduct.
     #[arg(long)]
     pub include_preimage: bool,
 }
@@ -112,7 +112,7 @@ pub struct VerifyArgs {
     pub cache: Vec<laut_sign::cache::CacheTransport>,
 
     /// JSON config with `caches` and `trust_model`, e.g.:
-    ///   {"caches": ["https://cache"], "trust_model": {"threshold": 2, "of": [{"key": "name:base64"}, ...]}}
+    ///   {"caches": ["https://cache"], "trust_model": {"threshold": 2, "of": [{"key": "ML-DSA-65 public key PEM"}, ...]}}
     /// The NixOS module writes it from `services.laut.verify`.
     #[arg(long, env = "LAUT_CONFIG", default_value = laut_verify::config::DEFAULT_PATH)]
     pub config: PathBuf,
@@ -120,7 +120,7 @@ pub struct VerifyArgs {
     /// Cache URL to scan for signer-side debug preimages. When a
     /// resolved-input-hash lookup misses, runs difft against any preimage
     /// with a matching drv-name. Requires the cache to expose a
-    /// `GET /traces/` listing endpoint; production caches will refuse.
+    /// `GET /laut/nix-ca-rdrv/` listing endpoint; production caches will refuse.
     #[arg(long)]
     pub debug_preimage_corpus: Option<String>,
 
