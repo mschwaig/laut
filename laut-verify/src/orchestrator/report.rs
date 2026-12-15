@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::backend::Backend;
 use crate::string_interner::{KeyId, UDrv};
-use crate::verifier::{Facts, Subset, VerifyResult};
+use crate::verifier::{Evidence, Facts, Failure, Subset};
 
 use super::Orchestrator;
 
@@ -35,7 +35,7 @@ impl<B: Backend> Orchestrator<B> {
             .join(", ")
     }
 
-    pub(super) fn print_success_summary(&self, subset: &Subset, result: &VerifyResult) {
+    pub(super) fn print_success_summary(&self, subset: &Subset, evidence: &Evidence) {
         eprintln!("  verified outputs:");
         for (out, ch) in subset.entries() {
             eprintln!(
@@ -45,9 +45,9 @@ impl<B: Backend> Orchestrator<B> {
             );
         }
 
-        let position_count = result.evidence.len();
+        let position_count = evidence.len();
         let mut all_signers: HashSet<KeyId> = HashSet::new();
-        for keys in result.evidence.values() {
+        for keys in evidence.values() {
             all_signers.extend(keys.iter().copied());
         }
         let mut signer_names: Vec<&str> = all_signers
@@ -65,22 +65,13 @@ impl<B: Backend> Orchestrator<B> {
         );
     }
 
-    pub(super) fn format_verification_failure(
-        &self,
-        subset: &Subset,
-        result: &VerifyResult,
-    ) -> String {
+    pub(super) fn format_verification_failure(&self, subset: &Subset, failure: &Failure) -> String {
         use std::fmt::Write;
         let mut out = String::new();
         let _ = writeln!(out, "  candidate: {}", self.format_subset(subset));
 
-        let Some(failure) = &result.failure else {
-            let _ = writeln!(out, "    no grounded build reaches this candidate");
-            return out;
-        };
-
         if failure.removed_keys.is_empty() {
-            let _ = writeln!(out, "    no grounded build reaches this candidate");
+            let _ = writeln!(out, "    no grounded build found even with all model keys");
         } else {
             let mut removed: Vec<&str> = failure
                 .removed_keys
@@ -90,15 +81,16 @@ impl<B: Backend> Orchestrator<B> {
             removed.sort();
             let _ = writeln!(
                 out,
-                "    removing untrusted signer(s) {{{}}} leaves no grounded build",
+                "    counterexample: no grounded build found with {{{}}} excluded",
                 removed.join(", ")
             );
         }
 
+        let _ = writeln!(out, "    gaps encountered (including alternative builds):");
         for (udrv, missing_subset) in &failure.missing {
             let _ = writeln!(
                 out,
-                "      missing at {}: {}",
+                "      {}: {}",
                 self.interner.udrv_str(*udrv).unwrap_or("?"),
                 self.format_entries(missing_subset)
             );
