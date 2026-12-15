@@ -28,6 +28,7 @@ permit, we consider that a bug in the machine.
 | [The two Nix build types below](#build-types) | What the inputs and outputs refer to, which [identifiers](#identifiers) v1 producers must include and which parameters a verifier must check. | Additional ways to identify the same inputs and outputs. |
 | [in-toto Envelope v1][envelope] | How to identify the payload as an in-toto statement. | The choice of envelope. in-toto recommends DSSE. |
 | [DSSE v1][dsse], used by `laut` | How to sign the payload type and the serialized statement together. | The signature algorithm and which keys to trust. |
+| [Signing with `laut`](signing.md) | The envelope, signature algorithm and builder IDs that `laut` supports. | Which builders the user trusts. |
 
 For both build types, set `_type` to `https://in-toto.io/Statement/v1` and
 `predicateType` to `https://slsa.dev/provenance/v1`. The latter identifies
