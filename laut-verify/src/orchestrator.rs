@@ -23,7 +23,7 @@ use crate::debug::DebugProbe;
 use crate::string_interner::{StringInterner, UDrv};
 use crate::trust_model::{self, TrustModelSpec, TrustedKey};
 use crate::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation};
-use crate::verifier::{Facts, Subset, TrustModel, Verifier, VerifyResult};
+use crate::verifier::{Facts, TrustModel, Verifier};
 
 mod compute;
 mod report;
@@ -238,15 +238,15 @@ impl<B: Backend> Orchestrator<B> {
         let mut verifier = Verifier::new(&self.facts, &self.trust_model);
 
         let mut verified = Vec::new();
-        let mut successes: Vec<(Subset, VerifyResult)> = Vec::new();
+        let mut successes = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         for subset in candidates {
-            let result = verifier.verify(self.expected_root, subset.clone());
-            if result.verified {
-                verified.push(self.format_subset(&subset));
-                successes.push((subset, result));
-            } else {
-                failures.push(self.format_verification_failure(&subset, &result));
+            match verifier.verify(self.expected_root, subset.clone()) {
+                Ok(evidence) => {
+                    verified.push(self.format_subset(&subset));
+                    successes.push((subset, evidence));
+                }
+                Err(failure) => failures.push(self.format_verification_failure(&subset, &failure)),
             }
         }
 
@@ -255,8 +255,8 @@ impl<B: Backend> Orchestrator<B> {
                 "[laut verify] verification SUCCEEDED for root {}",
                 root_drv_path
             );
-            for (subset, result) in &successes {
-                self.print_success_summary(subset, result);
+            for (subset, evidence) in &successes {
+                self.print_success_summary(subset, evidence);
             }
         } else {
             eprintln!(
