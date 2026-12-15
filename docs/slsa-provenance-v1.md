@@ -1,224 +1,206 @@
-# Laut SLSA Provenance v1
+# SLSA Build Provenance for Nix
 
-This profile describes one completed Nix build attempt, not an aggregation of
-attempts or an unresolved dependency graph. The signed statement maps one
-complete resolved request to named output resources, each with sibling identity
-representations. SLSA schema compliance does not claim a SLSA security level.
+This document defines two SLSA build types for Nix. In both cases a builder
+describes one build of one derivation: which inputs it used and what it
+produced for each named output.
 
-## Plain DSSE v1
+## Who defines what?
 
-Each JSON Lines record contains a single envelope:
+| Specification | What it defines | What it leaves open |
+| --- | --- | --- |
+| [in-toto Statement v1][statement] | `subject` identifies the artifacts. `predicateType` tells you how to interpret `predicate`. | What the statement says about those artifacts. |
+| [SLSA Build Provenance v1][slsa] | `buildDefinition` describes what to build. `runDetails` describes a particular execution. | How to perform the build and interpret its parameters, as identified by `buildType`. |
+| [The two Nix build types below](#build-types) | What the resolved input and the named outputs refer to, and which parameters a verifier must check. | Which identifiers to use for the resolved derivation and its outputs. |
+| [in-toto DigestSet][digests] | How to give several immutable identifiers for the same artifact. | Which schemes [producers and consumers agree to use](#identifiers). |
+| [in-toto Envelope v1][envelope] | How to identify the payload as an in-toto statement. | The choice of envelope. in-toto recommends DSSE. |
+| [DSSE v1][dsse], used by `laut` | How to sign the payload type and the serialized statement together. | The signature algorithm and which keys to trust. |
 
-```json
-{"payloadType":"application/vnd.in-toto+json","payload":"<base64 statement>","signatures":[{"keyid":"sha256:<hex>","sig":"<base64 signature>"}]}
-```
+For both build types, set `_type` to `https://in-toto.io/Statement/v1` and
+`predicateType` to `https://slsa.dev/provenance/v1`. The latter identifies
+the predicate even when using a later minor revision of the SLSA specification.
 
-Serialize the statement once. Sign `DSSEv1 28 application/vnd.in-toto+json N `
-followed by the exact statement bytes, where `N` is their decimal byte length.
-Use pure ML-DSA-65 (FIPS 204, empty context). Verification never reserializes
-the payload. Duplicate keys, unexpected envelope fields, other payload types,
-and signature counts other than one are rejected.
+Neither build type requires a particular envelope, signature algorithm or
+cache layout. Changing any of these leaves all three type identifiers unchanged.
 
-Use RFC 9881 seed-only PKCS#8 private keys and SPKI public keys, both in PEM.
-The optional `keyid` is `sha256:` followed by the lowercase hex SHA-256 of
-DER SPKI. It only selects candidate configured keys; an absent or empty hint
-tries all configured keys. A signature must verify and the signed builder ID
-must match the verifying key.
+## Build types
 
-## Build Definition
+Set `predicate.buildDefinition.buildType` to the URI for the build that
+actually ran. Both types use `/nix/store` as the store root. A verifier
+must check the build type even if the resolved input hash matches.
 
-The statement `_type` is `https://in-toto.io/Statement/v1` and `predicateType`
-is `https://slsa.dev/provenance/v1`. Under `predicate`,
-`buildDefinition.externalParameters` defines only:
+### Content-addressed derivations
 
-- `resolvedInput`: a required ResourceDescriptor for the complete resolved
-  request, with a nonempty `digest` map and optional ResourceDescriptor metadata.
-  Every entry identifies the same complete request, not one of its dependencies.
-- `criticalFeatures`: a set represented as an array of unique strings, declaring
-  departures from baseline assumptions that are unsafe to ignore. It applies
-  to both build types. The initial signer emits `[]`.
+`https://github.com/mschwaig/laut/slsa/build-types/ca/v1`
 
-Reject unknown external parameter fields. `buildType` defines this parameter
-interface, following [SLSA v1.2 externalParameters](https://slsa.dev/spec/v1.2/build-provenance#builddefinition).
+Resolve the dependencies of a floating content-addressed (CA) derivation
+and build the resulting derivation. The statement identifies that resolved
+derivation and the store objects the build produced.
 
-The `digest` map is a DigestSet: nonempty scheme keys with nonempty string values.
-Unknown-only maps are structurally valid; no known scheme is universally
-required. Scheme keys are compared exactly.
+### Input-addressed derivations
 
-The current producer emits `resolvedInput.digest["nix-ca-rdrv"]`:
-the existing 32-character Nix-base32 digest of the resolved derivation store
-path. This scheme uses the existing Nix text-store-path construction, including
-the resolved ATerm, references, store root, and derivation name, followed by
-Nix's 20-byte digest compression. It is not SHA-256 of the ATerm alone.
-Dependencies are already resolved to content identities before hashing; the
-hash neither specifies nor commits to the original unresolved derivation graph.
-Verifiers reconstruct the request from their own graph and candidate resolutions.
+`https://github.com/mschwaig/laut/slsa/build-types/synthetic-ia/v1`
 
-Nix store paths in this profile use `/nix/store`. Changing the store-root semantics
-requires another build type. The following versioned, distinct build types make
-the CA/IA distinction mandatory rather than an ignorable annotation. (If adopted
-upstream in the Nix ecosystem, future revisions may move to a `laut.nixos.org`
-namespace.)
+Build the input-addressed (IA) derivation as usual. To describe the build
+afterwards, construct a synthetic CA derivation using the contents of the
+dependencies that were present at build time.
 
-### CA
+Compute synthetic CA paths recursively for the referenced store objects.
+In the derivation, replace dependency paths with those CA paths and the
+derivation's own output paths with placeholders. In the outputs, rewrite
+references to use the synthetic CA paths. The subjects identify the
+rewritten outputs. In particular, their NAR hashes are **not** hashes of
+the original IA NARs.
 
-Build type: `https://github.com/mschwaig/laut/slsa/build-types/ca/v1`
+See the implementation of [derivation rewriting](../laut-sign/src/constructive_trace.rs)
+and [store object rewriting](../laut-sign/src/ia_closure.rs) for the details.
 
-Execute the resolved, floating content-addressed Nix derivation. Its output
-identities are the realized Nix store paths and the contents serialized as NARs.
-Use the existing resolved-ATerm hashing algorithm in
-`laut-sign/src/constructive_trace.rs`.
+## Build definition
 
-### Synthetic IA
+Both build types define the same two fields in
+`predicate.buildDefinition.externalParameters`. Reject any other field
+directly in `externalParameters`.
 
-Build type: `https://github.com/mschwaig/laut/slsa/build-types/synthetic-ia/v1`
+### `resolvedInput`
 
-Execute an input-addressed derivation, then describe its synthetic CA-equivalent
-request and outputs using the existing IA closure rewriting algorithm. Replace
-dependency paths with synthetic CA paths and own output paths with placeholders
-when computing the input hash. Output subjects describe the rewritten contents,
-not the original IA NAR bytes. CA and synthetic IA evidence are not interchangeable.
+This required [ResourceDescriptor][resource] identifies the whole resolved
+derivation. Its `digest` is a nonempty [DigestSet][digests]. Each entry
+identifies the same derivation, not an individual dependency.
 
-### Critical Features and Admission
+An input you specify directly in `inputSrcs` might be one I obtain by
+resolving an entry in `inputDrvs`. We can end up with the same resolved
+derivation, from which we can no longer tell the difference.
 
-The full signed field is
-`predicate.buildDefinition.externalParameters.criticalFeatures`. Each marker is
-an opaque string compared exactly. Even `""` is a structurally valid marker,
-not an empty set or a supported feature.
+For this reason `laut` doesn't use `resolvedDependencies` to indicate
+which inputs came from `inputDrvs`. The verifier resolves its own
+derivation and checks that `resolvedInput` identifies the result.
 
-Absent, `null`, and `[]` all mean the empty set, following
-[SLSA parsing rules](https://slsa.dev/spec/v1.2/build-provenance#parsing-rules).
-Otherwise the field must be an array of strings without duplicates; wrong types,
-non-string elements, and duplicate strings are malformed. Array order has no
-semantic significance.
+### `criticalFeatures`
 
-Producers MUST truthfully mark departures that would be unsafe to interpret as
-baseline claims. Optional evidence that leaves the baseline claim intact does
-not need a marker merely because some consumers do not understand it.
+If ignoring a feature would cause a verifier to misinterpret the build,
+the builder must list it here. For example, if a build feature grants
+access to a device that the build otherwise couldn't access, an optional
+annotation would let an older verifier overlook that difference.
 
-Shared format validation, signing, and cryptographic verification accept any
-well-formed marker set structurally. This does not authorize it for reasoning.
-Before inserting any facts, the actual verifier separately checks the signed
-set: an unknown or unaccepted marker makes that entire atomic output claim
-ineligible. Other claims, including claims in the same cache object, remain
-eligible for their own checks. The current laut verifier rejects all nonempty
-sets.
+The value is an unordered array of distinct strings. Compare them exactly.
+An absent field, `null` and `[]` all mean the empty set. `[""]` names one
+feature. Neither build type defines any feature names yet.
 
-The Nix resolved input hash and hence its trace lookup do not commit to
-the marker list. The signature covers the list separately, and admission must
-check it even when the input hash matches.
+The resolved input hash does not cover this list. Even when the hash
+matches, a verifier must understand and accept every listed feature to
+use the statement.
+
+In contrast, [SLSA extension fields][extensions] must be safe to ignore.
+For example, adding an annotation cannot change what an output hash means.
 
 ## Subjects
 
-Each subject is one logical named output ResourceDescriptor, with a unique
-nonempty `name` and a nonempty `digest` map following the same DigestSet rules
-as `resolvedInput`.
+`subject` contains one [ResourceDescriptor][resource] for each output of
+the build. There must be at least one. Where in-toto allows an unnamed
+subject, these build types require the Nix output `name`, e.g. `out` or
+`dev`. Names must be nonempty and unique within the statement.
 
-The current producer emits these sibling schemes in each subject's `digest`:
+Each subject requires a nonempty `digest`. Two entries in the `digest` of
+`out` describe one output in two ways. Two subjects named `out` and `dev`
+describe two outputs of the same build.
 
-- `nix-ca-store-path`: the output's absolute CA or synthetic CA `/nix/store` path.
-- `nix-nar-sha256`: lowercase 64-character hexadecimal SHA-256 of the NAR bytes
-  (after rewriting for synthetic IA). Producers convert the existing Nix-base32
-  NAR hash to hex.
-- `snix-castore-entry`: base64 of the existing empty-root-name castore Entry
-  protobuf for that output.
+## Identifiers
 
-Other schemes are allowed as equal siblings. `annotations.laut_output` retains
-other Nix derivation output metadata, excluding `path` and `hash`, which have
-identity representations above. `mediaType` is optional; the current producer
-omits it.
+The set of schemes is open for both inputs and outputs. Neither build type
+requires any particular scheme. To introduce one, document what it
+identifies, how to compute it and how to encode it. Use a nonempty,
+case-sensitive name and a nonempty string for the value in `digest`.
 
-These custom schemes use the standard
-[in-toto DigestSet](https://github.com/in-toto/attestation/blob/main/spec/v1/digest_set.md)
-extension mechanism, including immutable references. Every scheme must define
-what it identifies and how it is encoded.
+If you want other implementations to interoperate with yours, specify
+separately which identifiers you always produce and which you accept.
+For example, if you publish both a NAR hash and a castore entry for `out`,
+you assert that both identify the same output. A consumer can use the NAR
+hash without knowing how to interpret a castore entry, and vice versa.
 
-### Sibling Example
+Consumers ignore schemes they don't recognize or accept. Producer and
+consumer need to agree on at least one scheme for the resolved derivation
+and at least one for each output.
+
+### Interoperating with `laut`
+
+| For | `laut` publishes | The `laut` verifier requires |
+| --- | --- | --- |
+| The resolved derivation | `nix-ca-rdrv` | `nix-ca-rdrv` |
+| Each named output | `nix-ca-store-path`, `nix-nar-sha256`, `snix-castore-entry` | `nix-ca-store-path` |
+
+In particular, you can produce statements for `laut` without computing
+castore entries or including NAR hashes. These are the conventions for
+the four names in the table:
+
+- `nix-ca-rdrv`: the 32-character Nix base32 hash part of the resolved
+  derivation's store path. Compute the Nix text store path from the
+  resolved ATerm, its references, the store root and the derivation name.
+  Use the resulting 20-byte compressed hash, not SHA-256 of the ATerm alone.
+- `nix-ca-store-path`: the absolute CA or synthetic CA store path.
+- `nix-nar-sha256`: SHA-256 of the NAR serialization, as 64 lowercase
+  hexadecimal digits.
+- `snix-castore-entry`: the Snix castore `Entry` protobuf with an empty
+  root name, serialized and encoded in standard base64 with padding.
+
+## Run details
+
+Both types require `predicate.runDetails.builder.id`. Under [SLSA][builder],
+it identifies the build platform, including the people and systems trusted to execute the
+build and report its results. Modes with different security properties
+must have different IDs. A verifier must check that it trusts the signer
+to speak for that builder. These build types prescribe no mapping from
+signing keys to builder IDs and imply no SLSA Build level.
+
+Both types require `runDetails.metadata.invocationId`, which SLSA makes
+optional. Generate a random 128-bit value for each build attempt and
+encode it as 32 lowercase hexadecimal digits. Publishing the same statement
+again does not constitute another build attempt.
+
+## Example
+
+Here is a statement for `bootstrap-tools` from the `laut` test corpus,
+with the optional debugging data in `runDetails.byproducts` omitted.
+There is one output, `out`, and no critical features.
 
 ```json
 {
-  "predicate": {
-    "buildDefinition": {
-      "externalParameters": {
-        "resolvedInput": {
-          "digest": {
-            "nix-ca-rdrv": "00000000000000000000000000000000",
-            "example-request": "immutable-request-reference"
-          }
-        },
-        "criticalFeatures": []
-      }
-    }
-  },
+  "_type": "https://in-toto.io/Statement/v1",
   "subject": [
     {
       "name": "out",
       "digest": {
-        "nix-ca-store-path": "/nix/store/00000000000000000000000000000000-example",
-        "nix-nar-sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-      }
+        "nix-ca-store-path": "/nix/store/n7cxavpfzzz2pb1a71fg5hy1mqf1xlf2-bootstrap-tools",
+        "nix-nar-sha256": "397dae7c565275036841c3e55e2193da0f59f64b8f131edd849850a3440810f0",
+        "snix-castore-entry": "CiUSIG6UlALm2r5oTpcdtB4Rf/8qdh9lsg8eLyfT/ih1SzwFGPgl"
+      },
+      "annotations": { "laut_output": { "hashAlgo": "r:sha256" } }
     }
-  ]
+  ],
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "predicate": {
+    "buildDefinition": {
+      "buildType": "https://github.com/mschwaig/laut/slsa/build-types/ca/v1",
+      "externalParameters": {
+        "resolvedInput": {
+          "digest": { "nix-ca-rdrv": "jy80sl8j6218d6mwnqlyirmhskxibags" }
+        }
+      }
+    },
+    "runDetails": {
+      "builder": {
+        "id": "urn:laut:builder:sha256:f33d1bd8368ee73452cf2aa7d272c9da16beb1a196fe7a05d7abdddfdcbf072b",
+        "version": { "nixFlavor": "lix", "nixVersion": "2.91.1" }
+      },
+      "metadata": { "invocationId": "b79f6e8dc026de19bf76c3c4a437b228" }
+    }
+  }
 }
 ```
 
-### Current Admission
-
-Before inserting facts, the current verifier requires:
-
-- Authentication, required log checks, and critical-feature admission.
-- A well-formed `nix-ca-rdrv` identity matching the locally reconstructed
-  request hash and the cache lookup hash.
-- The matching CA/IA build type.
-- A usable `nix-ca-store-path` for every subject.
-
-Failure excludes the whole claim, not just an unusable output or other claims
-in the cache collection.
-
-## Supplementary Evidence
-
-Unknown signed metadata, annotations, and digest keys are retained,
-not stripped when admitting a claim. Subject to the structural requirements
-above, consumers may ignore what they do not use. This follows the
-[in-toto parsing rules](https://github.com/in-toto/attestation/blob/main/spec/v1/README.md#parsing-rules)
-and [SLSA extension rules](https://slsa.dev/spec/v1.2/build-provenance#extension-fields):
-ignorable extensions must not change the meaning of another field. The closed
-`externalParameters` interface and its checked `criticalFeatures` set are not
-ignorable extensions.
-
-## Run Details
-
-`builder.id` is `urn:laut:builder:sha256:<fingerprint>`, where the fingerprint
-is SHA-256 of the signing key's DER SubjectPublicKeyInfo. It identifies the
-execution trust boundary. This managed-key profile requires the ID to match the
-verifying key, establishing the signer-builder pair explicitly.
-Use separate keys for independently trusted execution boundaries. Under
-[SLSA's builder rules](https://slsa.dev/spec/v1.2/build-provenance#builder), modes
-with different security attributes MUST have different builder IDs. Since this
-profile derives IDs from keys, those modes require separate keys. Neither an
-annotation nor a critical marker substitutes for that separation.
-
-`builder.version` may contain `nixFlavor`, `nixVersion`, and other string-valued
-component versions.
-
-`metadata.invocationId` is a random 128-bit value encoded as 32 lowercase hex
-characters. It identifies a claimed attempt, not an independently verified
-execution or a guarantee of complete disclosure. Publication retries preserve
-the original statement and ID.
-
-When explicitly requested for diagnostics, `byproducts` contains a descriptor
-named `laut-debug-preimage`, media type `application/json`, with base64 `content`
-holding the debugging JSON (derivation name/path and resolved ATerm preimage).
-It is not emitted by default. Debug corpus inspection is deliberately
-unauthenticated and does not admit claims into verification.
-
-## Storage
-
-Trace collections are indexed at `laut/<scheme>/<hash>`. The current signer
-and verifier use `laut/nix-ca-rdrv/<hash>`, where `hash` is the
-corresponding value in the resolved input's digest map. Each collection is one
-JSON Lines object, one complete envelope per line. Conditional create/replacement
-preserves concurrent contributions.
-
-Cache URLs name the cache root. The debug corpus uses that same root and scans
-`laut/nix-ca-rdrv/`, requiring a directory listing for HTTP caches.
+[statement]: https://github.com/in-toto/attestation/blob/main/spec/v1/statement.md
+[resource]: https://github.com/in-toto/attestation/blob/main/spec/v1/resource_descriptor.md
+[digests]: https://github.com/in-toto/attestation/blob/main/spec/v1/digest_set.md
+[slsa]: https://slsa.dev/spec/v1.2/build-provenance#builddefinition
+[builder]: https://slsa.dev/spec/v1.2/build-provenance#builder
+[extensions]: https://slsa.dev/spec/v1.2/build-provenance#extension-fields
+[envelope]: https://github.com/in-toto/attestation/blob/main/spec/v1/envelope.md
+[dsse]: https://github.com/secure-systems-lab/dsse/blob/v1.0.2/protocol.md
