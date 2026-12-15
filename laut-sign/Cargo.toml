@@ -13,7 +13,6 @@ base64 = { workspace = true }
 ureq = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-ed25519-dalek = { workspace = true }
 ml-dsa.workspace = true
 pkcs8.workspace = true
 rand = { workspace = true }

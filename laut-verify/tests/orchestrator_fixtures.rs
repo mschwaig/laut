@@ -74,8 +74,12 @@ fn trust_model_spec() -> TrustModelSpec {
     TrustModelSpec::Threshold {
         threshold: 2,
         of: vec![
-            TrustModelSpec::Key { key: read_key_spec("builderA_key.public") },
-            TrustModelSpec::Key { key: read_key_spec("builderB_key.public") },
+            TrustModelSpec::Key {
+                key: read_key_spec("builderA_key.public"),
+            },
+            TrustModelSpec::Key {
+                key: read_key_spec("builderB_key.public"),
+            },
         ],
     }
 }

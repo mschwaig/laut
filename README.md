@@ -29,7 +29,7 @@ The fundamentals are in place, with a few things still needing work (marked ❎)
 * which can be re-configured over time, ✅ based on ...
 * verifiable provenance data for builders ❎
 * like realizations for CA derivations ✅, and also for IA derivations ✅
-* based on a new proposed signature format on top of JWS ✅, with
+* based on [in-toto/SLSA provenance](docs/slsa-provenance-v1.md) signed with DSSE and ML-DSA-65 ✅, with
 * arbitrary additional ✅ but detachable ❎ metadata
 
 Right now `laut` can resolve the dependencies for and verify a fully
@@ -46,6 +46,19 @@ Hydra instance.
 If you do something that's inspired by this project, please give me a
 shoutout — it helps me demonstrate the relevance of this work in an academic
 context.
+
+### Trace format and migration
+
+Each build produces one [SLSA provenance statement](docs/slsa-provenance-v1.md)
+in a plain DSSE v1 envelope signed with ML-DSA-65. Caches collect envelopes as
+JSON Lines at `laut/nix-ca-rdrv/<input-hash>`.
+
+This replaces JWS and Nix-format trace keys. Generate a new key with
+`laut generate-key PATH` (seed-only PKCS#8 PEM), distribute `PATH.public`
+(SPKI PEM), update the trust model and rebuild to publish fresh evidence.
+Existing keys are never overwritten. For a generated host key, move the old
+key pair aside before starting the new keygen service. Old database entries
+are ignored. Configure Nix narinfo signing separately from laut trace signing.
 
 ### How can I use it
 
@@ -116,8 +129,8 @@ services.laut.verify = {
       {
         threshold = 2;
         of = [
-          { key = "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="; }
-          { key = "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M="; }
+          { key = builtins.readFile ./builderA.public; }
+          { key = builtins.readFile ./builderB.public; }
         ];
       }
       # This host's own builds, signed via services.laut.sign.
@@ -132,8 +145,7 @@ services.laut.verify = {
 The trust model is a recursive structure built from these nodes:
 
 - `key` — a leaf naming a single trusted signing key, as a
-  `name:base64-public-key` string (the same format Nix uses for
-  `trusted-public-keys`).
+  PEM-encoded ML-DSA-65 SubjectPublicKeyInfo string.
 - `{ generated = true; }` — the key `services.laut.sign` generated on this
   host (no `secretKeyFile`), the only key whose public half isn't known when
   the config is written. In `verify.json` it is
@@ -150,24 +162,24 @@ Some canonical shapes:
 
 # Reproducibility, 2-of-2 — both builders must agree
 { threshold = 2; of = [
-    { key = "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="; }
-    { key = "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M="; }
+    { key = builtins.readFile ./builderA.public; }
+    { key = builtins.readFile ./builderB.public; }
   ];
 }
 
 # Any one of these signers suffices
 { threshold = 1; of = [
-    { key = "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="; }
-    { key = "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M="; }
+    { key = builtins.readFile ./builderA.public; }
+    { key = builtins.readFile ./builderB.public; }
   ];
 }
 
 # Nested: I built it AND at least one trusted cache agrees
 { threshold = 2; of = [
-    { key = "self:uzToz0O9Q3B+ob1JSK1ybTX0hg0gFGnE7M7WRe4pLTg="; }
+    { key = builtins.readFile ./self.public; }
     { threshold = 1; of = [
-        { key = "cacheA:C7GpsHKXh8eQ67L1k0esSJDzC+FJWCpSTua3CE9FcV0="; }
-        { key = "cacheB:ruTY7A6q5X3x9FNMV8257H/aA5oPG3j1BiDHZVjxajs="; }
+        { key = builtins.readFile ./cacheA.public; }
+        { key = builtins.readFile ./cacheB.public; }
       ];
     }
   ];
@@ -175,10 +187,10 @@ Some canonical shapes:
 
 # Legacy cache fallback: trust a cache's word OR require the stricter model
 { threshold = 1; of = [
-    { key_legacy = "cache:Yms8BC4ERcaYrdksD+y80B37QILetIlkVd0P27t+IIQ="; }
+    { key_legacy = builtins.readFile ./cache.public; }
     { threshold = 2; of = [
-        { key = "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="; }
-        { key = "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M="; }
+        { key = builtins.readFile ./builderA.public; }
+        { key = builtins.readFile ./builderB.public; }
       ];
     }
   ];
@@ -188,8 +200,8 @@ Some canonical shapes:
 `key_legacy` marks a key that short-circuits upstream verification at the
 point where it signs — useful for trusting an existing cache "as-is". It is
 only permitted as a direct child of a top-level `threshold = 1` (an OR at the
-root of the model). A key may appear once as `key_legacy` and once as `key`
-(under the same name), so a signer can move from legacy to laut trust without
+root of the model). A key may appear once as `key_legacy` and once as `key`,
+so a signer can move from legacy to laut trust without
 switching keys.
 
 The verification semantics are defined in
@@ -226,12 +238,12 @@ It's a Rust workspace (`laut-cli` for argument parsing and dispatch,
 `laut-sign` for sign-side orchestration and the shared core, and
 `laut-verify` for verification). The hashing schemes and ATerm / castore
 encoding come from `nix-compat` / `laut-compat` on the
-`mschwaig/snix#fanfic` branch, and the signature envelope is JWS-based.
+`mschwaig/snix#fanfic` branch, and the signature envelope is DSSE v1.
 NixOS modules under `nixos/` wrap the CLI for end-user deployment.
 
 The signing side is straightforward: it walks the derivation, computes the
 resolved input hash, gathers output content hashes, and assembles a signed
-JWS token. Both content-addressed and input-addressed derivations are
+DSSE envelope. Both content-addressed and input-addressed derivations are
 supported — for IA derivations the signer walks the runtime closure to
 substitute synthetic CA paths and computes the CA-equivalent resolved input
 hash.

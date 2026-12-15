@@ -16,7 +16,7 @@ cache.forward_port(9000, 9000)
 cache.wait_for_unit("http-cache-server")
 cache.wait_for_open_port(cachePort)
 
-cache.succeed("mkdir -p /var/lib/cache/traces /var/lib/cache/nar")
+cache.succeed("mkdir -p /var/lib/cache/laut /var/lib/cache/nar")
 cache.succeed("echo 'StoreDir: /nix/store' > /var/lib/cache/nix-cache-info")
 cache.succeed("echo 'WantMassQuery: 0' >> /var/lib/cache/nix-cache-info")
 cache.succeed("echo 'Priority: 30' >> /var/lib/cache/nix-cache-info")
@@ -34,8 +34,8 @@ nixpkgs_attr = "<nixpkgs-ca>" if addressing == "ca" else "<nixpkgs>"
 
 @run_in_background
 def build_and_upload(builder):
-  # builder.succeed("nix build --expr 'derivation { name = \"test\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo $RANDOM > $out\" ]; system = \"x86_64-linux\"; __contentAddressed = true; }' --secret-key-files \"/etc/nix/private-key\" --no-link --print-out-paths")
-  builder.succeed(f"nix build -f '{nixpkgs_attr}' {packageToBuild} --no-substitute --secret-key-files \"/etc/nix/private-key\" -L")
+  # builder.succeed("nix build --expr 'derivation { name = \"test\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo $RANDOM > $out\" ]; system = \"x86_64-linux\"; __contentAddressed = true; }' --no-link --print-out-paths")
+  builder.succeed(f"nix build -f '{nixpkgs_attr}' {packageToBuild} --no-substitute -L")
 
 if isMemoryConstrained:
   future = boot_and_configure(builderA)

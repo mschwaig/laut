@@ -1,6 +1,6 @@
 //! Integration tests for the hash-divergence debug probe.
 //!
-//! Uses the same `tests/data/traces/signatures/` fixture corpus that the
+//! Uses the same `tests/data/traces/nix-ca-rdrv/` fixture corpus that the
 //! orchestrator tests use. The corpus is loaded via `file://` so the
 //! production code path (cache URL → corpus) gets exercised end-to-end.
 
@@ -11,7 +11,7 @@ use std::process::Command;
 
 use common::{fixture_cache_root, signatures_dir};
 use laut_verify::debug::{
-    build_corpus_from_cache, extract_debug_from_jws, DebugProbe, DifftProbe, Identity,
+    build_corpus_from_cache, extract_debug_from_envelope, DebugProbe, DifftProbe, Identity,
     InMemoryCorpusIndex, LocalWitness, NullProbe, PreimageCandidate,
 };
 
@@ -35,7 +35,7 @@ fn corpus_built_from_file_url_is_non_empty() {
     let index = build_corpus_from_cache(&fixture_cache_url(&root)).expect("corpus build");
     assert!(
         !index.is_empty(),
-        "fixture corpus produced no entries; either fixtures lack debug blocks or extract_debug_from_jws regressed"
+        "fixture corpus produced no entries; either fixtures lack debug blocks or extract_debug_from_envelope regressed"
     );
 }
 
@@ -210,20 +210,19 @@ fn difft_probe_runs_difft_on_bytewise_differs() {
     );
 }
 
-// ---------------- extract_debug_from_jws ----------------
+// ---------------- extract_debug_from_envelope ----------------
 
 #[test]
-fn extract_debug_from_fixture_jws() {
-    // Read one real fixture JWS and confirm we can pull the debug block.
+fn extract_debug_from_fixture_envelope() {
+    // Read one real fixture envelope and confirm we can pull the debug byproduct.
     let any = fs::read_dir(signatures_dir())
         .unwrap()
         .next()
         .unwrap()
         .unwrap();
     let body = fs::read_to_string(any.path()).unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let jws = parsed["signatures"][0].as_str().unwrap();
-    let (name, drv_path, aterm) = extract_debug_from_jws(jws).expect("debug present");
+    let line = body.lines().find(|l| !l.trim().is_empty()).unwrap();
+    let (name, drv_path, aterm) = extract_debug_from_envelope(line).expect("debug present");
     assert!(!name.is_empty());
     assert!(drv_path.starts_with("/nix/store/"));
     assert!(aterm.starts_with("Derive("));
