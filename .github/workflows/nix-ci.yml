@@ -8,12 +8,42 @@ on:
         required: false
         type: boolean
         default: false
-  push: # on push to any branch
+  push:
+    branches: ['**']
   pull_request:
     types: [opened, synchronize, reopened]
 
 jobs:
+  check-pr:
+    name: Select CI run
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      covered: ${{ steps.lookup.outputs.covered }}
+    steps:
+    - id: lookup
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF" == refs/heads/main ]]; then
+          exit 0
+        fi
+
+        # Prefer the PR's merge result. If the lookup fails, keep branch CI.
+        if covered=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+          -f state=open -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" \
+          -F per_page=1 --jq 'length > 0'); then
+          echo "covered=$covered" >> "$GITHUB_OUTPUT"
+        else
+          echo '::warning::Could not check for an open PR; running branch CI.'
+        fi
+
   nix-build:
+    needs: check-pr
+    # The lookup is skipped for main, PRs and manual runs.
+    if: needs.check-pr.outputs.covered != 'true'
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
@@ -46,14 +76,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - test: small-ca-verify
+          # Each verify test consumes its sign test's cache. Let Nix build
+          # that dependency instead of scheduling a second job for it.
+          # These two checks share small-ca-sign. Request both in one build.
+          - test: small-ca-verify debug-probe
           - test: small-ia-verify
           - test: medium-ca-verify
           - test: medium-ia-verify
           - test: large-ca-verify
           - test: large-ia-verify
           - test: local-ca
-          - test: debug-probe
           - test: rust-tests
     name: Check ${{ matrix.test }}
     steps:
@@ -68,21 +100,25 @@ jobs:
       uses: nixbuild/nixbuild-action@v27
       with:
         nixbuild_token: ${{ secrets.nixbuild_token }}
-    - name: Run VM Test
+    - name: Run checks
+      env:
+        CHECK_NAMES: ${{ matrix.test }}
       run: |
+        read -ra checks <<< "$CHECK_NAMES"
         nix build \
+          --keep-going \
           --no-link \
           --print-build-logs \
           --eval-store auto \
           --store ssh-ng://nixbuild \
           --builders "" \
           --max-jobs 2 \
-          ".#checks.x86_64-linux.${{ matrix.test }}"
+          "${checks[@]/#/.#checks.x86_64-linux.}"
 
   summary:
     name: Summary
     needs: [nix-build, vm-test]
-    if: always()
+    if: always() && needs.nix-build.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
     - name: Generate nixbuild.net summary
