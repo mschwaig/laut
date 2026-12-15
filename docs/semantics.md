@@ -62,6 +62,14 @@ expected_outputs:
 
 ## Trust models
 
+Anybody can publish signatures. The verifier chooses which signing keys
+to consider. This lets us avoid the [Sybil problem](https://www.microsoft.com/en-us/research/publication/the-sybil-attack/):
+if I require agreement between three builders, I don't want you to be
+able to satisfy that requirement by generating three keys.
+
+When I choose the keys for my trust model, it's up to me to decide which
+builders I consider sufficiently independent of one another.
+
 A *trust model* is a threshold tree, matching `TrustModel` in
 `laut-verify/src/verifier.rs`:
 
