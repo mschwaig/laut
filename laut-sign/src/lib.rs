@@ -18,6 +18,7 @@ pub mod ia_closure;
 pub mod keyfiles;
 pub mod nix_cmd;
 pub mod sign;
+pub mod statement;
 pub mod store_path;
 pub mod thumbprint;
 pub mod trace_db;
