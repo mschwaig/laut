@@ -10,8 +10,8 @@ produced for each named output.
 | --- | --- | --- |
 | [in-toto Statement v1][statement] | `subject` identifies the artifacts. `predicateType` tells you how to interpret `predicate`. | What the statement says about those artifacts. |
 | [SLSA Build Provenance v1][slsa] | `buildDefinition` describes what to build. `runDetails` describes a particular execution. | How to perform the build and interpret its parameters, as identified by `buildType`. |
-| [The two Nix build types below](#build-types) | What the resolved input and the named outputs refer to, and which parameters a verifier must check. | Which identifiers to use for the resolved derivation and its outputs. |
-| [in-toto DigestSet][digests] | How to give several immutable identifiers for the same artifact. | Which schemes [producers and consumers agree to use](#identifiers). |
+| [in-toto DigestSet][digests] | How to give several immutable identifiers for the same artifact. | Which schemes a build type requires. |
+| [The two Nix build types below](#build-types) | What the inputs and outputs refer to, which [identifiers](#identifiers) v1 producers must include and which parameters a verifier must check. | Additional ways to identify the same inputs and outputs. |
 | [in-toto Envelope v1][envelope] | How to identify the payload as an in-toto statement. | The choice of envelope. in-toto recommends DSSE. |
 | [DSSE v1][dsse], used by `laut` | How to sign the payload type and the serialized statement together. | The signature algorithm and which keys to trust. |
 
@@ -105,31 +105,18 @@ describe two outputs of the same build.
 
 ## Identifiers
 
-The set of schemes is open for both inputs and outputs. Neither build type
-requires any particular scheme. To introduce one, document what it
-identifies, how to compute it and how to encode it. Use a nonempty,
-case-sensitive name and a nonempty string for the value in `digest`.
+For both v1 build types, producers must include the following identifiers.
+Consumers must be able to use statements that contain only these schemes.
 
-If you want other implementations to interoperate with yours, specify
-separately which identifiers you always produce and which you accept.
-For example, if you publish both a NAR hash and a castore entry for `out`,
-you assert that both identify the same output. A consumer can use the NAR
-hash without knowing how to interpret a castore entry, and vice versa.
-
-Consumers ignore schemes they don't recognize or accept. Producer and
-consumer need to agree on at least one scheme for the resolved derivation
-and at least one for each output.
-
-### Interoperating with `laut`
-
-| For | `laut` publishes | The `laut` verifier requires |
+| For | Required in `digest` | What it identifies |
 | --- | --- | --- |
-| The resolved derivation | `nix-ca-rdrv` | `nix-ca-rdrv` |
-| Each named output | `nix-ca-store-path`, `nix-nar-sha256`, `snix-castore-entry` | `nix-ca-store-path` |
+| `resolvedInput` | `nix-ca-rdrv` | The resolved derivation |
+| Each subject | `nix-ca-store-path` | The output's store path |
+| Each subject | `nix-nar-sha256` | The contents of that output serialized as a NAR |
 
-In particular, you can produce statements for `laut` without computing
-castore entries or including NAR hashes. These are the conventions for
-the four names in the table:
+For synthetic IA builds, all three identifiers refer to the synthetic CA
+representation. The original IA store path and NAR hash don't substitute
+for the corresponding synthetic ones.
 
 - `nix-ca-rdrv`: the 32-character Nix base32 hash part of the resolved
   derivation's store path. Compute the Nix text store path from the
@@ -138,8 +125,21 @@ the four names in the table:
 - `nix-ca-store-path`: the absolute CA or synthetic CA store path.
 - `nix-nar-sha256`: SHA-256 of the NAR serialization, as 64 lowercase
   hexadecimal digits.
-- `snix-castore-entry`: the Snix castore `Entry` protobuf with an empty
-  root name, serialized and encoded in standard base64 with padding.
+
+Different consumers can use different parts of the same statement. For
+example, `laut` uses the store path to resolve dependencies. A consumer
+checking a NAR can use the NAR hash directly.
+
+### Additional identifiers
+
+Producers can add schemes independently for the resolved derivation or
+any output. Document what the scheme
+identifies, how to compute it and how to encode it. Use a nonempty,
+case-sensitive name and a nonempty string for the value in `digest`.
+Consumers ignore schemes they don't recognize or accept.
+
+If you change the encoding incompatibly, use a different scheme name so
+that consumers can still interpret older statements.
 
 ## Run details
 
@@ -157,9 +157,9 @@ again does not constitute another build attempt.
 
 ## Example
 
-Here is a statement for `bootstrap-tools` from the `laut` test corpus,
-with the optional debugging data in `runDetails.byproducts` omitted.
-There is one output, `out`, and no critical features.
+This example is based on a build of `bootstrap-tools` from the `laut`
+test corpus. It omits the debugging data and shows only the required
+identifiers. There is one output, `out`, and no critical features.
 
 ```json
 {
@@ -169,8 +169,7 @@ There is one output, `out`, and no critical features.
       "name": "out",
       "digest": {
         "nix-ca-store-path": "/nix/store/n7cxavpfzzz2pb1a71fg5hy1mqf1xlf2-bootstrap-tools",
-        "nix-nar-sha256": "397dae7c565275036841c3e55e2193da0f59f64b8f131edd849850a3440810f0",
-        "snix-castore-entry": "CiUSIG6UlALm2r5oTpcdtB4Rf/8qdh9lsg8eLyfT/ih1SzwFGPgl"
+        "nix-nar-sha256": "397dae7c565275036841c3e55e2193da0f59f64b8f131edd849850a3440810f0"
       },
       "annotations": { "laut_output": { "hashAlgo": "r:sha256" } }
     }
