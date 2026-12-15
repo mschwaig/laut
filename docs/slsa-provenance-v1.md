@@ -4,6 +4,11 @@ This document defines two SLSA build types for Nix. In both cases a builder
 describes one build of one derivation: which inputs it used and what it
 produced for each named output.
 
+We think of a Nix implementation as a machine for executing derivations.
+The machine itself isn't an input to the derivation. If the choice of
+machine affects the result in a way the semantics of the derivation don't
+permit, we consider that a bug in the machine.
+
 ## Who defines what?
 
 | Specification | What it defines | What it leaves open |
@@ -76,10 +81,14 @@ derivation and checks that `resolvedInput` identifies the result.
 
 ### `criticalFeatures`
 
-If ignoring a feature would cause a verifier to misinterpret the build,
-the builder must list it here. For example, if a build feature grants
-access to a device that the build otherwise couldn't access, an optional
-annotation would let an older verifier overlook that difference.
+Suppose I use `extra-sandbox-paths` to make a directory on my build host
+available to a build. You can arrive at the same resolved input hash as
+I did without knowing anything about the contents of that directory.
+
+If a builder uses a feature to let the environment influence a build in
+ways the derivation's semantics don't permit, it must list that feature
+in `criticalFeatures`. In this example I have to report granting access
+to the directory even if the build never read a file from it.
 
 The value is an unordered array of distinct strings. Compare them exactly.
 An absent field, `null` and `[]` all mean the empty set. `[""]` names one
@@ -89,8 +98,14 @@ The resolved input hash does not cover this list. Even when the hash
 matches, a verifier must understand and accept every listed feature to
 use the statement.
 
-In contrast, [SLSA extension fields][extensions] must be safe to ignore.
-For example, adding an annotation cannot change what an output hash means.
+An [optional annotation][extensions] wouldn't suffice. A verifier that
+doesn't recognize it would assume the usual restrictions applied.
+
+The `laut` signer currently emits `[]`. It doesn't check the sandbox
+configuration. For now we rely on the operator to disable such exceptions
+for builds they sign. For each such escape hatch, we'd like each Nix
+implementation to guarantee that, starting with a specific version,
+its use always leaves a trace in the signed statement.
 
 ## Subjects
 
@@ -141,14 +156,26 @@ Consumers ignore schemes they don't recognize or accept.
 If you change the encoding incompatibly, use a different scheme name so
 that consumers can still interpret older statements.
 
-## Run details
+## Builder
 
 Both types require `predicate.runDetails.builder.id`. Under [SLSA][builder],
-it identifies the build platform, including the people and systems trusted to execute the
-build and report its results. Modes with different security properties
-must have different IDs. A verifier must check that it trusts the signer
+it identifies the build platform, including the people and systems trusted
+to execute the build and report its results. Modes with different security
+properties must have different IDs. A verifier must check that it trusts the signer
 to speak for that builder. These build types prescribe no mapping from
 signing keys to builder IDs and imply no SLSA Build level.
+
+Ideally the builder signs its own statements. If a build farm signs on
+behalf of several machines, it can also say which machine ran the build
+and, for example, which NixOS system it booted into. Verifying how that
+system was built and verifying that the machine actually ran it are two
+different problems.
+
+If you can verify the latter independently, you can start requiring that
+evidence from the builders you trust. We hope this gives builders an
+incentive to make more of their claims verifiable.
+
+## Build attempt
 
 Both types require `runDetails.metadata.invocationId`, which SLSA makes
 optional. Generate a random 128-bit value for each build attempt and
