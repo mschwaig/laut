@@ -50,15 +50,12 @@ in {
       default = null;
       example = lib.literalExpression "config.sops.secrets.laut-key.path";
       description = ''
-        Runtime path to a Nix-format secret key file
-        (`name:base64-private-key`) readable by the nix-daemon. Used both
-        for narinfo signing (`nix copy --secret-key-files`) and for laut
-        trace signing.
+        Runtime path to an ML-DSA-65 seed-only PKCS#8 PEM file readable by
+        the nix-daemon. Use the corresponding public PEM in a `key` leaf
+        in `services.laut.verify.trustModel`. Configure Nix narinfo signing
+        separately with `nix.settings.secret-key-files`.
 
-        Trust it by its public key, a `{ key = "name:base64"; }` leaf in
-        `services.laut.verify.trustModel`.
-
-        If null, `laut generate-key` creates a key named `local` at
+        If null, `laut generate-key` creates an ML-DSA-65 key at
         `generatedKeyFile` on first boot, which a `{ generated = true; }`
         leaf stands for.
       '';
@@ -79,7 +76,7 @@ in {
       type = lib.types.bool;
       default = false;
       description = ''
-        Embed the resolved ATerm preimage in the signed JWS debug block.
+        Embed the resolved ATerm preimage in the signed debug byproduct.
         Test/dev only — production signers should keep this off so
         preimages never leak into shared caches.
       '';
@@ -127,7 +124,7 @@ in {
       ${lib.optionalString cfg.copyStorePaths ''
         echo Pushing "$OUT_PATHS" to ${cfg.cacheUrl}
         printf "%s" "$OUT_PATHS" | xargs ${nix} copy --to "${cfg.cacheUrl}" --no-require-sigs
-        printf "%s" "$DRV_PATH"^'*' | xargs ${nix} copy --to "${cfg.cacheUrl}" --secret-key-files "${keyFile}"
+        printf "%s" "$DRV_PATH"^'*' | xargs ${nix} copy --to "${cfg.cacheUrl}" --no-require-sigs
       ''}
 
       ${cfg.package}/bin/laut sign-and-upload ${lib.optionalString cfg.includePreimage "--include-preimage "}"$DRV_PATH" \

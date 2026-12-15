@@ -7,7 +7,7 @@
 //! {
 //!   "caches": ["https://cache.example.org"],
 //!   "trust_model": { "threshold": 1, "of": [
-//!     { "key": "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI=" },
+//!     { "key": "<ML-DSA-65 public key PEM>" },
 //!     { "generated": "/var/lib/laut/local.key" }
 //!   ] }
 //! }
@@ -66,7 +66,7 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             f.path(),
-            br#"{"caches":["file:///srv/cache"],"trust_model":{"key":"a:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="}}"#,
+            br#"{"caches":["file:///srv/cache"],"trust_model":{"key":"<ML-DSA-65 public key PEM>"}}"#,
         )
         .unwrap();
         let cfg = load(f.path()).unwrap();
@@ -79,7 +79,7 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             f.path(),
-            br#"{"caches":["s3://bucket"],"trust_model":{"key":"a:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="}}"#,
+            br#"{"caches":["s3://bucket"],"trust_model":{"key":"<ML-DSA-65 public key PEM>"}}"#,
         )
         .unwrap();
         assert!(matches!(load(f.path()), Err(Error::Json { .. })));

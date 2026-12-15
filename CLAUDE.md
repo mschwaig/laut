@@ -3,7 +3,7 @@
 ## Project Overview
 
 `laut` is a Rust tool for creating and verifying cryptographic signatures for
-Nix build traces. The signature format is JWS-based and supports configurable
+Nix build traces. The signature format is plain DSSE v1 with ML-DSA-65 and supports configurable
 trust models and verifiable provenance data for builds.
 
 ## Workspace layout
@@ -14,8 +14,8 @@ Cargo workspace at the repo root, three members:
   work lives in `laut-sign` and `laut-verify`.
 - `laut-sign/` — sign-side orchestration + everything both sides need:
   derivation-path computation, content hashing, the constructive-trace
-  resolved-input-hash routine, cache URLs and the `traces/` layout (HTTP
-  upload), the local trace DB, JWS assembly, keyfile parsing, `nix`
+  resolved-input-hash routine, cache URLs and the `laut/nix-ca-rdrv/` layout (HTTP
+  upload), the local trace DB, DSSE assembly, keyfile parsing, `nix`
   subprocess wrappers.
 - `laut-verify/` — verify-side only: the orchestrator pipeline (under
   `src/orchestrator/`), the trust-model evaluator, signature verification,
@@ -144,12 +144,12 @@ When a `ct_input_hash` lookup misses, the probe scans the corpus URL for
 signer-side debug preimages with a matching `drv_name` and renders a
 `difft` structural diff between the local and the signer's preimage. The
 corpus URL accepts `http(s)://` (requires the cache to expose
-`GET /traces/`, which most production caches refuse) or `file://`.
+`GET /laut/nix-ca-rdrv/`, which most production caches refuse) or `file://`.
 
 ## Architecture notes
 
-- **Sign-side orchestration**: `laut-sign/src/sign.rs` is the entry; the JWS
-  payload assembly is in `sign/jws.rs`, the `$NIX_CONFIG` regex in
+- **Sign-side orchestration**: `laut-sign/src/sign.rs` is the entry; statement and
+  envelope assembly are in `statement.rs` and `dsse.rs`, the `$NIX_CONFIG` regex in
   `sign/nix_version.rs`.
 - **Verify-side orchestration**: `laut-verify/src/orchestrator.rs` is the
   entry. Sub-modules under `orchestrator/`:
@@ -166,7 +166,7 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 - **Storage**: verify reads local sqlite trace DBs
   (`laut-sign/src/trace_db.rs`) before remote caches. The post-build hook
   writes the host DB. `laut verify` keeps verified signatures fetched from
-  remote caches in a per-user DB. Remote caches use a `traces/<input-hash>`
+  remote caches in a per-user DB. Remote caches use a `laut/nix-ca-rdrv/<input-hash>`
   path layout, over HTTP (`ureq`) or in a read-only `file://` directory
   (`laut-sign/src/cache.rs`). Tests seed an in-memory trace DB. The
   `Backend` trait in `laut-verify/src/backend.rs` only abstracts `nix`
@@ -174,7 +174,7 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 - **NixOS modules**: `nixos/sign.nix` (`services.laut.sign`, post-build hook
   + key generation) and `nixos/verify.nix` (`services.laut.verify`, writes
   `/etc/laut/verify.json`), exported as `nixosModules.laut`.
-- **Snix integration**: ed25519 keyfile parsing, ATerm derivation handling,
+- **Snix integration**: ATerm derivation handling,
   and castore entry encoding come from `nix-compat` / `laut-compat` on the
   `mschwaig/snix#fanfic` branch. The branch hash is pinned in
   `nix/laut.nix` (`snix-hash`) and `Cargo.lock` (`source` field).
@@ -198,13 +198,13 @@ corpus URL accepts `http(s)://` (requires the cache to expose
 
 ## Common tasks
 
-### Adding a new field to the signed JWS payload
-1. Build the field into the payload object in `laut-sign/src/sign/jws.rs`
-   (the `payload = json!({ ... })` block).
+### Adding a new field to the signed statement
+1. Build the field into the payload object in `laut-sign/src/statement.rs`
+   (the `statement = json!({ ... })` block).
 2. If the field surfaces to the verifier, parse it in
    `laut-verify/src/orchestrator/resolutions.rs` (the `for (payload, kid)`
    loop) and feed it into the verifier facts via `add_*_to_facts`.
-3. Add a unit test in `sign/jws.rs` asserting the field round-trips.
+3. Add a unit test in `statement.rs` asserting the field round-trips.
 4. If the field shape affects VM-test behavior, refresh the relevant test
    under `vm-tests/`.
 
@@ -239,7 +239,7 @@ nixos/             NixOS modules (services.laut.{sign,verify})
 nix/laut.nix       Rust binary derivation (sign-only via fileset + postPatch)
 flake.nix          flake outputs (packages.{laut,laut-sign-only}, checks, devShell)
 default.nix        scope wrapper for callPackage convenience
-testkeys/          ed25519 keypairs used by Rust + VM tests
+testkeys/          ML-DSA-65 keypairs used by Rust + VM tests
 tests/data/        Rust integration test fixtures (drv JSONs, signatures, ATerms)
 vm-tests/          NixOS VM tests (small-sign, small-verify, debug-probe, local-ca)
 docs/semantics.md  formal trust-model semantics

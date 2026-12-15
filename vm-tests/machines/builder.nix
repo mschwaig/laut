@@ -118,7 +118,7 @@ in {
   };
 
   environment = {
-    # Test keys live in the store anyway; sign-script.py also uses this path.
+    # Test keys live in the store.
     etc."nix/private-key".source = builderPrivateKey;
     systemPackages = [
       nixPackage
