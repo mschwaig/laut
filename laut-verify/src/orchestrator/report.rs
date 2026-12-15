@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::backend::Backend;
 use crate::string_interner::{KeyId, UDrv};
-use crate::verifier::{Facts, Subset, VerifyResult};
+use crate::verifier::{Evidence, Facts, Failure, Subset};
 
 use super::Orchestrator;
 
@@ -35,7 +35,7 @@ impl<B: Backend> Orchestrator<B> {
             .join(", ")
     }
 
-    pub(super) fn print_success_summary(&self, subset: &Subset, result: &VerifyResult) {
+    pub(super) fn print_success_summary(&self, subset: &Subset, evidence: &Evidence) {
         eprintln!("  verified outputs:");
         for (out, ch) in subset.entries() {
             eprintln!(
@@ -45,9 +45,9 @@ impl<B: Backend> Orchestrator<B> {
             );
         }
 
-        let position_count = result.evidence.len();
+        let position_count = evidence.len();
         let mut all_signers: HashSet<KeyId> = HashSet::new();
-        for keys in result.evidence.values() {
+        for keys in evidence.values() {
             all_signers.extend(keys.iter().copied());
         }
         let mut signer_names: Vec<&str> = all_signers
@@ -56,62 +56,43 @@ impl<B: Backend> Orchestrator<B> {
             .collect();
         signer_names.sort();
         eprintln!(
-            "  trust model satisfied at {} build-step position(s)",
+            "  trust model satisfied across {} build-step position(s)",
             position_count
         );
         eprintln!(
-            "  signers in witness families: {{{}}}",
+            "  signers in grounded builds: {{{}}}",
             signer_names.join(", ")
         );
     }
 
-    /// Render a demand multiset as `out=hash (×n); ...`, grouping repeated
-    /// subsets with a multiplicity marker.
-    fn format_demands(&self, demands: &[Subset]) -> String {
-        let mut groups: Vec<(&Subset, usize)> = Vec::new();
-        for subset in demands {
-            match groups.last_mut() {
-                Some((prev, count)) if *prev == subset => *count += 1,
-                _ => groups.push((subset, 1)),
-            }
-        }
-        groups
-            .iter()
-            .map(|(subset, count)| {
-                let entries = self.format_entries(subset);
-                if *count > 1 {
-                    format!("{entries} (×{count})")
-                } else {
-                    entries
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    }
-
-    pub(super) fn format_verification_failure(
-        &self,
-        subset: &Subset,
-        result: &VerifyResult,
-    ) -> String {
+    pub(super) fn format_verification_failure(&self, subset: &Subset, failure: &Failure) -> String {
         use std::fmt::Write;
         let mut out = String::new();
         let _ = writeln!(out, "  candidate: {}", self.format_subset(subset));
 
-        if result.unservable.is_empty() {
+        if failure.removed_keys.is_empty() {
+            let _ = writeln!(out, "    no grounded build found even with all model keys");
+        } else {
+            let mut removed: Vec<&str> = failure
+                .removed_keys
+                .iter()
+                .map(|k| self.interner.key_str(*k).unwrap_or("?"))
+                .collect();
+            removed.sort();
             let _ = writeln!(
                 out,
-                "    no grounded, linked claims support this candidate"
+                "    counterexample: no grounded build found with {{{}}} excluded",
+                removed.join(", ")
             );
-            return out;
         }
 
-        for (udrv, demands) in &result.unservable {
+        let _ = writeln!(out, "    gaps encountered (including alternative builds):");
+        for (udrv, missing_subset) in &failure.missing {
             let _ = writeln!(
                 out,
-                "    position {}: no distinct, qualified signers for demanded outputs [{}]",
+                "      {}: {}",
                 self.interner.udrv_str(*udrv).unwrap_or("?"),
-                self.format_demands(demands)
+                self.format_entries(missing_subset)
             );
         }
         out
