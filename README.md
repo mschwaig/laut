@@ -260,7 +260,8 @@ nix build -L .#checks.x86_64-linux.local-ca
 ```
 
 See [How the VM tests work](docs/vm-tests.md) for the independent checks
-against Nix, the two-builder CA and IA tests, and interactive debugging.
+against Nix, cross-platform IA tests with Lix, Determinate Nix and Ubuntu,
+the two-builder CA and IA tests, and interactive debugging.
 
 ### FAQ
 

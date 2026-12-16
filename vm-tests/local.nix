@@ -36,24 +36,7 @@ testLib.runTest {
       settings.experimental-features = [ "nix-command" "ca-derivations" ];
     };
 
-    # Build the same chain both ways. No embedded store paths, self-references
-    # or mode-specific environment variables: Nix's native CA results are an
-    # independent oracle for the synthetic IA identities on this graph.
-    environment.etc."laut-chain.nix".text = ''
-      { ca ? true }:
-      let
-        mk = name: script: derivation {
-          inherit name;
-          system = builtins.currentSystem;
-          builder = "/bin/sh";
-          args = [ "-c" script ];
-          __contentAddressed = ca;
-        };
-      in rec {
-        a = mk "laut-local-a" "echo a > $out";
-        b = mk "laut-local-b" "read x < ''${a}; echo \"$x b\" > $out";
-      }
-    '';
+    environment.etc."laut-chain.nix".source = ./chain.nix;
   };
 
   testScript = ''

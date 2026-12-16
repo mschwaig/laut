@@ -10,13 +10,18 @@
     # Pinned so the same drv hashes show up across runs and across the
     # IA/CA modes (which derive both from this same input).
     nixpkgs-under-test.url = "github:nixos/nixpkgs/979daf34c8cacebcd917d540070b52a3c2b9b16e";
+    # Only the test module, not the installers used by upstream's examples.
+    nix-and-match = {
+      url = "github:applicative-systems/nix-and-match";
+      flake = false;
+    };
     bombon = {
       url = "github:nikstur/bombon";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-under-test, bombon }@inputs:
+  outputs = { self, nixpkgs, nixpkgs-under-test, nix-and-match, bombon }@inputs:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -50,7 +55,7 @@
 
 
       checks.${system} = (import ./vm-tests {
-          inherit pkgs nixpkgs-under-test;
+          inherit pkgs nixpkgs-under-test nix-and-match;
           inherit (scope) laut;
         }) // {
           rust-tests = scope.laut.override { with-tests = true; };

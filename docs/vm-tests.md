@@ -79,6 +79,47 @@ output against previously signed traces. When fixing a shared algorithm,
 add a case with a known answer from Nix or a reviewed fixture, rather than
 regenerating the expected answer with the code under test.
 
+## Cross-platform IA checks
+
+```sh
+nix build -L .#checks.x86_64-linux.interop-ia-nixos-lix
+nix build -L .#checks.x86_64-linux.interop-ia-nixos-dix
+nix build -L .#checks.x86_64-linux.interop-ia-ubuntu-nix
+```
+
+Each [interop test](../vm-tests/interop.nix) pairs a NixOS reference machine
+running CppNix with one peer. Both run the current laut. They build the same
+[two-step chain](../vm-tests/chain.nix) **locally in IA mode**, with separate
+stores, daemons and generated keys. Only traces go to the HTTP cache on the
+reference machine. No prebuild, store database or build output is shared.
+
+1. Both machines instantiate `b` and must agree on its IA derivation path.
+   The driver gives each verifier only the **other** machine's public key.
+2. The reference builds `b`. Its own signatures alone must not satisfy its
+   verifier (exit 118). Each verification uses an empty user cache and no
+   local trace database.
+3. The peer builds `b` independently. Its IA output path must match the
+   reference's. Now both machines must verify using the other machine's traces.
+4. Only after both verifications does CppNix build the native CA chain.
+   Both reported synthetic output paths must match that native output.
+   Lix is never asked to evaluate or build CA derivations.
+
+The peers are concrete OS/implementation pairs:
+
+- **NixOS + Lix** uses the NixOS signing module with `pkgs.lix`.
+- **NixOS + Determinate Nix** uses the pinned upstream binary distribution
+  with the distribution's `nix-daemon`. The regular NixOS daemon is disabled.
+- **Ubuntu 24.04 + CppNix** uses the pinned cloud image from
+  [nix-and-match](https://github.com/applicative-systems/nix-and-match),
+  alongside the NixOS reference in the same test driver and network.
+
+The latter two [install offline](../vm-tests/machines/offline.nix) from a
+read-only shared directory into the guest's writable store. The test covers
+the post-build hook and CLI, not a distribution's interactive installer.
+These checks exercise different store implementations with the same laut
+producer and consumer; they do not establish compatibility with a separate
+implementation of the evidence protocol.
+
 ## Two builders and a separate verifier
 
 [`vm-tests/default.nix`](../vm-tests/default.nix) chooses a target and
