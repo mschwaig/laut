@@ -8,6 +8,7 @@
   # from this so their FOD outputs agree, regardless of which the VM ends up
   # building from inside.
   nixpkgs-under-test,
+  nix-and-match,
   scope ? pkgs.callPackage ../default.nix { },
   laut ? scope.laut,
   laut-sign-only ? scope.laut-sign-only,
@@ -113,6 +114,9 @@ let
 in
   smallCaSet // smallIaSet // mediumCaSet // mediumIaSet // largeCaSet // largeIaSet // {
     local-ca = import ./local.nix fullArgs;
+    interop-ia-nixos-lix = import ./interop.nix (fullArgs // { platform = "nixos-lix"; });
+    interop-ia-nixos-dix = import ./interop.nix (fullArgs // { platform = "nixos-dix"; });
+    interop-ia-ubuntu-nix = import ./interop.nix (fullArgs // { platform = "ubuntu-nix"; });
 
     # Exercises the hash-divergence debug probe end-to-end: reuses the
     # small-ca-sign cache (preimages on), tampers one trace's preimage with a

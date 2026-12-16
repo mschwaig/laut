@@ -20,6 +20,22 @@
         "type": "github"
       }
     },
+    "nix-and-match": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795332710,
+        "narHash": "sha256-FA1Gkd0I3WF4Dxl6bSpFmavPyttubIKEWmsVgEdNYjo=",
+        "owner": "applicative-systems",
+        "repo": "nix-and-match",
+        "rev": "1ba538c77c203ef988d61f6723e1b4e19e2674bd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "applicative-systems",
+        "repo": "nix-and-match",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1790185690,
@@ -55,6 +71,7 @@
     "root": {
       "inputs": {
         "bombon": "bombon",
+        "nix-and-match": "nix-and-match",
         "nixpkgs": "nixpkgs",
         "nixpkgs-under-test": "nixpkgs-under-test"
       }
