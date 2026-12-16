@@ -1,9 +1,9 @@
 # How the VM tests work
 
 We start with two derivations, one of which depends on the other. This
-lets us check how `laut` resolves a dependency on one machine. We then
-verify builds from nixpkgs, including the entire build-time closure of
-`hello`.
+lets us check how `laut` resolves a dependency, first on one machine and
+then across different implementations of Nix. Finally we verify builds
+from nixpkgs, including the entire build-time closure of `hello`.
 
 ## Local signing and verification
 
@@ -57,6 +57,43 @@ The IA build must still verify. Verification of the CA build must fail
 with exit code 118. If it succeeded, the verifier could have skipped the
 dependency altogether or used the signature for the IA build in place of
 the one we invalidated.
+
+## Interoperability between Nix implementations
+
+We now want to verify a build using signatures from a machine running
+a different implementation of Nix or a different operating system.
+To make sure neither machine can use its own signatures, each trusts
+only the other's key.
+
+Both machines run the same version of `laut` and have separate Nix
+stores. The first runs CppNix on NixOS. The second depends on the
+[test](../vm-tests/interop.nix):
+
+| Check | Nix implementation | Operating system |
+| --- | --- | --- |
+| `interop-ia-nixos-lix` | Lix | NixOS |
+| `interop-ia-nixos-dix` | Determinate Nix | NixOS |
+| `interop-ia-ubuntu-nix` | CppNix | Ubuntu 24.04 |
+
+The first machine builds `greeting` using IA derivations and publishes
+its signatures to an HTTP cache. At this point verification on that
+machine must fail. The cache has signatures for both build steps, but
+none from a signer it trusts.
+
+The second machine builds `greeting` independently and publishes its
+signatures to the same cache. Now verification must succeed on both
+machines. We also check that they agree on the IA derivation path and
+output path of `greeting`.
+
+Only then do we build `greeting` as a CA derivation on the first machine and
+compare its output path with the synthetic CA output paths both verifiers
+reported. This keeps CA signatures out of the cache during verification.
+The second machine needn't support CA derivations.
+
+We use [nix-and-match](https://github.com/applicative-systems/nix-and-match)
+to run Ubuntu alongside NixOS in the NixOS test driver. We [install Nix
+on Ubuntu and Determinate Nix on NixOS](../vm-tests/machines/offline.nix)
+from a read-only shared directory into each machine's writable store.
 
 ## Bootstrap tests
 
@@ -116,8 +153,9 @@ Updating the `nixpkgs` flake input still repeats it, because that input
 provides QEMU, the test driver and the Nix inside the VMs.
 We do give up some coverage. The hooks now run one at a time, so a bug
 that only occurs when hooks overlap, or when the hook runs while other
-derivations are still compiling, could go unnoticed. In `local-ca` we still build and sign in one VM test, but
-there we only build `recipient` and `greeting`.
+derivations are still compiling, could go unnoticed. In the local and
+interoperability tests we still build and sign in one VM test, but there
+we only build `recipient` and `greeting`.
 
 ## Running the tests
 
@@ -125,6 +163,7 @@ The checks run on `x86_64-linux` with KVM. For example:
 
 ```sh
 nix build -L .#checks.x86_64-linux.local-ca
+nix build -L .#checks.x86_64-linux.interop-ia-nixos-lix
 nix build -L .#checks.x86_64-linux.small-ca-verify
 ```
 

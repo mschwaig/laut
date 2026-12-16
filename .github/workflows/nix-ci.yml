@@ -86,6 +86,9 @@ jobs:
           - test: large-ca-verify
           - test: large-ia-verify
           - test: local-ca
+          - test: interop-ia-nixos-lix
+          - test: interop-ia-nixos-dix
+          - test: interop-ia-ubuntu-nix
           - test: rust-tests
     name: Check ${{ matrix.test }}
     steps:
