@@ -253,18 +253,14 @@ inside a `nix develop` shell with
 cargo test --workspace
 ```
 
-plus NixOS VM tests that exercise the end-to-end signer + verifier flow.
-Build a test driver with, for example,
-```
-nix build .#checks.x86_64-linux.small-ca-sign.driverInteractive
-```
-then run the resulting binary and call `test_script()` inside the driver
-shell. The VM tests come in `{small,medium,large} × {ca,ia}` flavors (the IA
-flavors currently exist as red baselines until IA support is wired up
-end-to-end).
+For a quick end-to-end NixOS VM test, run:
 
-The VM tests use the NixOS module with a `threshold(2, [builderA, builderB])`
-trust model — both builders must sign every build step.
+```sh
+nix build -L .#checks.x86_64-linux.local-ca
+```
+
+See [How the VM tests work](docs/vm-tests.md) for the independent checks
+against Nix, the two-builder CA and IA tests, and interactive debugging.
 
 ### FAQ
 
