@@ -66,10 +66,11 @@ nix build .#laut .#laut-sign-only
 ```
 
 ### NixOS VM tests
-End-to-end integration tests (signer + verifier VMs). Tests come in
-`{small,medium,large} × {ca,ia}` flavors; the IA flavors exist as red
-baselines until IA support is wired up end-to-end.
+Each `{small,medium,large} × {ca,ia}` test has a `prebuild → sign → verify`
+chain. Requesting `verify` builds the earlier stages as needed. See
+`docs/vm-tests.md` for the VM layout and independent reference checks.
 ```bash
+nix build .#checks.x86_64-linux.small-ca-prebuild
 nix build .#checks.x86_64-linux.small-ca-sign
 nix build .#checks.x86_64-linux.small-ca-verify
 nix build .#checks.x86_64-linux.small-ia-sign
@@ -90,12 +91,12 @@ nix build .#checks.x86_64-linux.small-ca-sign.driverInteractive
 ```
 
 ### Rebuild isolation
-Editing a file under `laut-verify/` must not change the
-`.#laut-sign-only` derivation hash. To verify:
+Changes confined to `laut-verify/` must preserve the sign-only and signing
+derivations. Changes to laut itself must preserve the prebuilds. Compare
+these paths before and after a content edit (`touch` alone has no effect):
 ```bash
-P=$(nix path-info .#laut-sign-only)
-touch laut-verify/src/lib.rs
-[ "$P" = "$(nix path-info .#laut-sign-only)" ]
+nix eval --raw .#laut-sign-only.drvPath
+nix eval --json .#checks.x86_64-linux --apply 'c: map (x: x.drvPath) [ c.large-ca-prebuild c.large-ia-prebuild c.large-ca-sign c.large-ia-sign ]'
 ```
 
 ## Key commands
