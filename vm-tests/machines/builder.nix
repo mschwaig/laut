@@ -9,13 +9,16 @@
   nixpkgs-swh,
   packageToBuild,
   fodScanPackage ? packageToBuild,
-  builderPrivateKey,
+  name,
+  stage,
+  prebuild ? null,
   cacheStoreUrl,
   nixPackage,
   ...
 }:
 
 let
+  signing = stage == "sign";
   # Use infra built for collaboration with Software Heritage Foundation
   # to find fixed-output derivations via expression-level traversal.
   # This finds most FODs but misses some hidden behind passthru attributes.
@@ -51,24 +54,36 @@ let
     map (drv: drv.out.outPath) autoDiscoveredFods
     ++ map (drv: drv.out.outPath) supplementaryFods;
 in {
-  imports = [ ../../nixos/sign.nix ];
+  imports = lib.optional signing ../../nixos/sign.nix;
 
   virtualisation.memorySize = 1024 * 6;
   virtualisation.cores = 4;  # Reduced from 6 to lower peak memory usage during parallel GCC builds
-  virtualisation.diskSize = 1024 * 4;
+  # The signer holds both the restored secondary store and the copied outputs.
+  virtualisation.diskSize = 1024 * (if signing then 16 else 8);
   virtualisation.writableStore = true;
+  # Keep copied bootstrap outputs off the signer's RAM-backed overlay.
+  virtualisation.writableStoreUseTmpfs = !signing;
   virtualisation.useNixStoreImage = true;
   systemd.services.nix-daemon.enable = true;
   virtualisation.mountHostNixStore = false;
 
   virtualisation.additionalPaths = prefetchedSources;
 
-  services.laut.sign = {
-    enable = true;
-    package = laut-sign-only;
-    cacheUrl = cacheStoreUrl;
-    secretKeyFile = "/etc/nix/private-key";
-    includePreimage = true;
+  virtualisation.sharedDirectories = lib.optionalAttrs signing {
+    prebuilt = {
+      source = "${prebuild}/${name}";
+      target = "/mnt/prebuilt";
+    };
+  };
+
+  services = lib.optionalAttrs signing {
+    laut.sign = {
+      enable = true;
+      package = laut-sign-only;
+      cacheUrl = cacheStoreUrl;
+      secretKeyFile = "/etc/nix/private-key";
+      includePreimage = true;
+    };
   };
 
   nix = {
@@ -114,15 +129,27 @@ in {
       '';
     settings = {
       trusted-substituters = [ ];
+    } // lib.optionalAttrs signing {
+      max-jobs = 0;
+      # Both the coordinator and localhost's secondary store read nix.conf.
+      # A missing prebuild must fail instead of silently compiling locally.
+      pre-build-hook = pkgs.writeShellScript "unexpected-build" ''
+        echo "Missing prebuilt output for $1" >&2
+        exit 1
+      '';
     };
   };
 
   environment = {
-    # Test keys live in the store anyway; sign-script.py also uses this path.
-    etc."nix/private-key".source = builderPrivateKey;
+    etc = if signing then {
+      "nix/private-key".source = ../../testkeys + "/${name}_key.private";
+    } else {
+      "prebuild-sources".text = lib.concatStringsSep "\n" prefetchedSources + "\n";
+    };
     systemPackages = [
       nixPackage
       pkgs.git
+      pkgs.zstd
     ];
   };
 }
