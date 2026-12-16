@@ -12,6 +12,7 @@
   isMemoryConstrained ? false,
   needsExtraTime ? false,
   testScriptFile,
+  stage ? "verify",
   binaryCacheData? "",
   ...
 }@args:
@@ -29,33 +30,24 @@ let
   test =  testLib.runTest ({
       name = "laut-${testName}";
 
-      # Sign runs build cache + builders only; verify runs build cache +
-      # verifier only. Discriminating on `binaryCacheData` (empty for sign,
-      # set for verify) keeps the two nodes sets disjoint so a change in
-      # verifier.nix doesn't invalidate the sign-test drv hash (and vice
-      # versa). Verify still transitively depends on sign through
-      # `${binaryCacheData}`, so builder-side changes still rebuild verify
-      # — just via the cache derivation, not via eager module evaluation.
-      nodes = {
-        cache = import ./machines/cache.nix (fullArgs);
-      } // (if binaryCacheData == "" then {
-        builderA = import ./machines/builder.nix (fullArgs // {
-          builderPrivateKey = ../testkeys/builderA_key.private;
-        });
-        builderB = import ./machines/builder.nix (fullArgs // {
-          builderPrivateKey = ../testkeys/builderB_key.private;
-        });
-      } else {
-        verifier = import ./machines/verifier.nix (fullArgs);
-      });
+      # Keep the expensive build independent of laut, keys and cache server.
+      nodes = lib.optionalAttrs (stage != "prebuild") {
+        cache = import ./machines/cache.nix fullArgs;
+      } // (if stage == "verify" then {
+        verifier = import ./machines/verifier.nix fullArgs;
+      } else lib.genAttrs [ "builderA" "builderB" ] (name:
+        import ./machines/builder.nix (fullArgs // { inherit name; })
+      ));
 
     testScript = ''
-        cachePort = ${builtins.toString cachePort}
         packageToBuild = "${packageToBuildStr}"
-        cacheStoreUrl = "${cacheStoreUrl}"
         addressing = "${addressing}"
         isMemoryConstrained = ${if isMemoryConstrained then "True" else "False"}
+        ${lib.optionalString (stage != "prebuild") ''
+        cachePort = ${builtins.toString cachePort}
+        cacheStoreUrl = "${cacheStoreUrl}"
         binaryCacheData = "${binaryCacheData}"
+        ''}
 
         ${builtins.readFile testScriptFile}
       '';
