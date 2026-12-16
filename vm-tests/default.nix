@@ -44,17 +44,26 @@ let
     namef = name: part: "${name}-${part}${
       if isMemoryConstrained then "-mem-constrained" else ""
     }";
+    prebuild-name = namef fullName "prebuild";
     sign-test-name = namef fullName "sign";
     verify-test-name = namef fullName "verify";
     common = fullArgs // {
       inherit isMemoryConstrained packageToBuild fodScanPackage addressing;
       needsExtraTime = isLarge;
     };
+    prebuild = import ./test-template.nix ({
+        testName = prebuild-name;
+        testScriptFile = ./prebuild-script.py;
+        stage = "prebuild";
+    } // common);
     sign-test = import ./test-template.nix ({
         testName = sign-test-name;
         testScriptFile = ./sign-script.py;
+        stage = "sign";
+        inherit prebuild;
     } // common);
   in {
+    ${prebuild-name} = prebuild;
     ${sign-test-name} = sign-test;
 
     ${verify-test-name} = import ./test-template.nix ( {
