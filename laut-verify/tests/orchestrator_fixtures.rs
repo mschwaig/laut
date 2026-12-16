@@ -149,14 +149,12 @@ fn verify_ca_drv_small_returns_one_resolution() {
 }
 
 #[test]
-fn verify_ca_drv_large_returns_one_resolution() {
-    let mut orch = make_orchestrator(
-        ca_backend(),
-        "/nix/store/yvixdlqwq3l5ikd0b5c3f39pxmfynwhl-hello-2.12.1.drv",
-    )
-    .expect("orchestrator construction");
-    let verified = orch.verify().expect("verify");
-    assert_eq!(verified.len(), 1);
+fn verify_ca_drv_large_returns_historical_output() {
+    // Keep the expected identity independent of the current signing and parsing code.
+    let root = "/nix/store/yvixdlqwq3l5ikd0b5c3f39pxmfynwhl-hello-2.12.1.drv";
+    let output = "/nix/store/56zjcp964v7lcigv4fjgw0aqgyqpz75h-hello-2.12.1";
+    let mut orch = make_orchestrator(ca_backend(), root).expect("orchestrator construction");
+    assert_eq!(orch.verify().expect("verify"), [format!("{root}: out={output}")]);
 }
 
 /// Signatures only a remote cache has still verify, and end up in the user

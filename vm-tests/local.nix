@@ -1,6 +1,4 @@
-# Tests local signing with default settings. The host enables only
-# services.laut.sign and services.laut.verify, signs its own CA builds into
-# its trace DB, and verifies them against its own key.
+# Test local signing and verification against Nix's native CA identities.
 {
   system,
   pkgs,
@@ -13,6 +11,7 @@ let
 in
 testLib.runTest {
   name = "laut-local-ca";
+  extraPythonPackages = ps: [ ps.cryptography ];
 
   nodes.machine = {
     imports = [ ../nixos ];
@@ -37,28 +36,14 @@ testLib.runTest {
       settings.experimental-features = [ "nix-command" "ca-derivations" ];
     };
 
-    # Two CA derivations. b reads a's output, so verifying b has to resolve a.
-    # The builders use only shell builtins, so they need nothing beyond the
-    # sandbox's /bin/sh.
-    environment.etc."laut-chain.nix".text = ''
-      let
-        mk = name: script: derivation {
-          inherit name;
-          system = builtins.currentSystem;
-          builder = "/bin/sh";
-          args = [ "-c" script ];
-          __contentAddressed = true;
-          outputHashMode = "recursive";
-          outputHashAlgo = "sha256";
-        };
-      in rec {
-        a = mk "laut-local-a" "echo a > $out";
-        b = mk "laut-local-b" "read x < ''${a}; echo \"$x b\" > $out";
-      }
-    '';
+    environment.etc."laut-chain.nix".source = ./chain.nix;
   };
 
   testScript = ''
+    import base64
+    import json
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     db = "/var/lib/laut/traces.sqlite"
     chain = "/etc/laut-chain.nix"
 
@@ -67,26 +52,62 @@ testLib.runTest {
 
     machine.wait_for_file("/var/lib/laut/local.key.public")
     assert machine.succeed("stat -c %a /var/lib/laut/local.key").strip() == "600"
+    public = machine.succeed("cat /var/lib/laut/local.key.public").strip().split(":")[1]
+    public_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(public))
 
-    # a has no input derivations, so building it records exactly one trace.
-    machine.succeed(f"nix-build {chain} -A a --no-out-link")
+    expected = {}
+    for attr in ("recipient", "greeting"):
+        path = machine.succeed(f"nix-build {chain} -A {attr} --no-out-link").strip()
+        # For greeting this is the resolved derivation, not the evaluation-time drv.
+        drv = machine.succeed(f"nix-store -q --deriver {path}").strip()
+        nar_hash = machine.succeed(f"nix-store -q --hash {path}").strip()
+        expected[attr] = (drv.split("/")[-1].split("-")[0], path, nar_hash)
+
+    ca_tokens = set(sql("SELECT signature FROM traces").splitlines())
+    assert len(ca_tokens) == 2
+    ia = "--arg ca false"
+    machine.succeed(f"nix-build {chain} -A greeting {ia} --no-out-link")
     rows = sql("SELECT input_hash, signature FROM traces").splitlines()
-    assert len(rows) == 1, rows
-    a_hash, a_signature = rows[0].split("|")
+    assert len(rows) == 4, rows
+    signatures = {}
+    for row in rows:
+        key, token = row.split("|")
+        header, body, sig = token.split(".")
+        public_key.verify(base64.urlsafe_b64decode(sig + "=="), f"{header}.{body}".encode())
+        payload = json.loads(base64.urlsafe_b64decode(body + "=="))
+        inputs = payload["in"]
+        from_ia = token not in ca_tokens
+        assert inputs.get("from_ia", False) is from_ia, inputs
+        assert inputs["rdrv_aterm_ca"] == key, inputs
+        claim = payload["out"]["nix"]["out"]
+        identity = (key, claim["path"], claim["hash"])
+        assert identity in expected.values(), (identity, expected)
+        signatures[key, from_ia] = token
 
-    machine.succeed(f"nix-build {chain} -A b --no-out-link")
-    b_drv = machine.succeed(f"nix-instantiate {chain} -A b").strip()
-    machine.succeed(f"su - alice -c 'laut verify {b_drv}'")
+    for key, _, _ in expected.values():
+        assert (key, False) in signatures and (key, True) in signatures, signatures.keys()
+
+    ca_greeting = machine.succeed(f"nix-instantiate {chain} -A greeting").strip()
+    ia_greeting = machine.succeed(f"nix-instantiate {chain} -A greeting {ia}").strip()
+    assert ca_greeting != ia_greeting
+
+    def verify(drv):
+        result = machine.succeed(f"su - alice -c 'laut verify {drv}'")
+        assert f"out={expected['greeting'][1]}" in result.split(), result
+
+    verify(ca_greeting)
+    verify(ia_greeting)
 
     def flip_signature(jws):
         signing_input, sig = jws.rsplit(".", 1)
         return f"{signing_input}.{'B' if sig[0] == 'A' else 'A'}{sig[1:]}"
 
-    sql(f"UPDATE traces SET signature = '{flip_signature(a_signature)}' WHERE input_hash = '{a_hash}'")
+    ca_recipient = signatures[expected["recipient"][0], False]
+    sql(f"UPDATE traces SET signature = '{flip_signature(ca_recipient)}' WHERE signature = '{ca_recipient}'")
 
-    # With a's signatures broken, b no longer resolves. laut must report that
-    # as a failed verification (exit 118), not as an error (exit 1).
-    status, out = machine.execute(f"su - alice -c 'laut verify {b_drv}' 2>&1")
+    # A valid IA signature at the same key must not rescue the broken CA chain.
+    verify(ia_greeting)
+    status, out = machine.execute(f"su - alice -c 'laut verify {ca_greeting}' 2>&1")
     assert status == 118, f"expected exit 118, got {status}:\n{out}"
   '';
 }
