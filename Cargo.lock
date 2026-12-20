@@ -1660,8 +1660,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "snix-castore",
+ "snix-store",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "ureq",
 ]
 

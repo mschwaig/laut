@@ -1,10 +1,11 @@
 //! Construction, structural validation and Nix identity selection for SLSA statements.
+use crate::store_path::StoreIdentity;
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -22,29 +23,28 @@ pub const PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
 // can move to `https://laut.nixos.org/slsa/build-types/{ca,synthetic-ia}/v1`.
 pub const CA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/ca/v1";
 pub const IA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/synthetic-ia/v1";
+/// Cache namespace for the compressed lookup key, not a signed digest scheme.
 pub const NIX_RESOLVED_INPUT: &str = "nix-ca-rdrv";
-pub const NIX_CA_STORE_PATH: &str = "nix-ca-store-path";
+pub const NIX_STORE_FINGERPRINT: &str = "nix-store-fingerprint-sha256";
 pub const NIX_NAR_SHA256: &str = "nix-nar-sha256";
 pub const SNIX_CASTORE_ENTRY: &str = "snix-castore-entry";
 
-pub fn nix_input_hash(statement: &Value) -> Option<&str> {
-    let hash = statement
-        .pointer("/predicate/buildDefinition/externalParameters/resolvedInput/digest")?
-        .get(NIX_RESOLVED_INPUT)?
-        .as_str()?;
-    if hash.len() != 32 {
-        return None;
-    }
-    let bytes = nix_compat::nixbase32::decode(hash).ok()?;
-    (bytes.len() == 20 && nix_compat::nixbase32::encode(&bytes) == hash).then_some(hash)
+pub fn input_identity(statement: &Value) -> Option<StoreIdentity> {
+    let params = statement.pointer("/predicate/buildDefinition/externalParameters")?;
+    let name = params["name"].as_str().filter(|s| !s.is_empty())?;
+    let digest = params["resolvedInput"]["digest"][NIX_STORE_FINGERPRINT].as_str()?;
+    StoreIdentity::from_hex(&format!("{name}.drv"), digest)
 }
 
-/// Select an output identity usable for Nix dependency substitution and consensus
-/// in CA / synthetic-IA modes.
-pub fn nix_output_path(subject: &Value) -> Option<&str> {
-    let path = subject.get("digest")?.get(NIX_CA_STORE_PATH)?.as_str()?;
-    crate::store_path::extract_store_hash(path).ok()?;
-    Some(path)
+pub fn output_identity(drv_name: &str, subject: &Value) -> Option<StoreIdentity> {
+    let name = crate::store_path::output_store_name(drv_name, subject["name"].as_str()?);
+    StoreIdentity::from_hex(&name, subject["digest"][NIX_STORE_FINGERPRINT].as_str()?)
+}
+
+pub struct Output {
+    pub identity: StoreIdentity,
+    pub nar_sha256: [u8; 32],
+    pub castore: Option<String>,
 }
 
 pub fn build_type(statement: &Value) -> Option<&str> {
@@ -75,7 +75,7 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
         .ok_or_else(invalid)?;
     if params
         .keys()
-        .any(|name| name != "resolvedInput" && name != "criticalFeatures")
+        .any(|name| name != "name" && name != "resolvedInput" && name != "criticalFeatures")
     {
         return Err(invalid());
     }
@@ -88,6 +88,8 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
         }
     }
     validate_identity_resource(params.get("resolvedInput").ok_or_else(invalid)?)?;
+    input_identity(s).ok_or_else(invalid)?;
+    let drv_name = params["name"].as_str().ok_or_else(invalid)?;
     let run = &s["predicate"]["runDetails"];
     if run["builder"]["id"].as_str().is_none_or(|id| id.is_empty()) {
         return Err(invalid());
@@ -118,6 +120,13 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     let mut names = HashSet::new();
     for subject in subjects {
         validate_identity_resource(subject)?;
+        output_identity(drv_name, subject).ok_or_else(invalid)?;
+        let nar = subject["digest"][NIX_NAR_SHA256]
+            .as_str()
+            .ok_or_else(invalid)?;
+        if nar.len() != 64 || data_encoding::HEXLOWER.decode(nar.as_bytes()).is_err() {
+            return Err(invalid());
+        }
         let name = subject["name"].as_str().ok_or_else(invalid)?;
         if name.is_empty() || !names.insert(name) {
             return Err(invalid());
@@ -162,47 +171,37 @@ fn validate_identity_resource(resource: &Value) -> Result<(), Error> {
 /// Build an unsigned in-toto Statement v1 / SLSA Provenance v1 JSON value.
 #[allow(clippy::too_many_arguments)]
 pub fn build_trace_statement(
-    input_hash: &str,
+    input: &StoreIdentity,
     debug: Option<&Value>,
-    outputs: &Value,
-    castore: &Value,
+    outputs: &BTreeMap<String, Output>,
     invocation: u128,
     flavor: Option<&str>,
     version: Option<&str>,
     builder_id_str: &str,
     from_ia: bool,
 ) -> Result<Value, Error> {
+    // Only remove the suffix Nix appends. The producer of hello.drv can
+    // itself be named hello.drv, with a store name of hello.drv.drv.
+    let drv_name = input
+        .name()
+        .strip_suffix(".drv")
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Invalid("expected a derivation store name"))?;
     let mut subjects = Vec::new();
-    for (name, output) in outputs
-        .as_object()
-        .ok_or(Error::Invalid("outputs must be an object"))?
-    {
-        let hash = output["hash"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("sha256:"))
-            .ok_or(Error::Invalid("expected a SHA-256 NAR hash"))?;
-        let digest =
-            nix_compat::nixbase32::decode(hash).map_err(|_| Error::Invalid("invalid NAR hash"))?;
-        if digest.len() != 32 {
-            return Err(Error::Invalid("expected a SHA-256 NAR hash"));
+    for (name, output) in outputs {
+        if output.identity.name() != crate::store_path::output_store_name(drv_name, name) {
+            return Err(Error::Invalid(
+                "store name does not match derivation and output slot",
+            ));
         }
-        let mut metadata = output
-            .as_object()
-            .ok_or(Error::Invalid("invalid output"))?
-            .clone();
-        metadata.remove("path");
-        metadata.remove("hash");
-        subjects.push(json!({
-            "name": name,
-            "digest": {
-                NIX_CA_STORE_PATH: output["path"],
-                NIX_NAR_SHA256: data_encoding::HEXLOWER.encode(&digest),
-                SNIX_CASTORE_ENTRY: STANDARD.encode(URL_SAFE_NO_PAD.decode(castore[name].as_str().ok_or(Error::Invalid("missing castore entry"))?)?),
-            },
-            "annotations": {
-                "laut_output": metadata,
-            },
-        }));
+        let mut digest = json!({
+            NIX_STORE_FINGERPRINT: output.identity.fingerprint_hex(),
+            NIX_NAR_SHA256: data_encoding::HEXLOWER.encode(&output.nar_sha256),
+        });
+        if let Some(entry) = &output.castore {
+            digest[SNIX_CASTORE_ENTRY] = STANDARD.encode(URL_SAFE_NO_PAD.decode(entry)?).into();
+        }
+        subjects.push(json!({"name": name, "digest": digest}));
     }
     let mut versions = serde_json::Map::new();
     if let Some(f) = flavor {
@@ -219,7 +218,8 @@ pub fn build_trace_statement(
             "buildDefinition": {
                 "buildType": if from_ia { IA_BUILD_TYPE } else { CA_BUILD_TYPE },
                 "externalParameters": {
-                    "resolvedInput": {"digest": {NIX_RESOLVED_INPUT: input_hash}},
+                    "name": drv_name,
+                    "resolvedInput": {"digest": {NIX_STORE_FINGERPRINT: input.fingerprint_hex()}},
                     "criticalFeatures": [],
                 },
             },
@@ -239,20 +239,31 @@ pub fn build_trace_statement(
 }
 
 #[cfg(test)]
+pub(crate) fn test_input() -> StoreIdentity {
+    StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap()
+}
+#[cfg(test)]
+pub(crate) fn test_outputs() -> BTreeMap<String, Output> {
+    BTreeMap::from([(
+        "out".into(),
+        Output {
+            identity: StoreIdentity::from_hex("test", &"0".repeat(64)).unwrap(),
+            nar_sha256: [0; 32],
+            castore: Some("-_8".into()),
+        },
+    )])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn fixture() -> Value {
-        let path = format!("/nix/store/{}-test", "0".repeat(32));
-        let outputs = json!({"out": {
-            "path": path, "hash": format!("sha256:{}", "0".repeat(52)), "size": 7,
-        }});
-        let debug = json!({"drv_name":"test"});
+        let debug = json!({"rdrv_aterm_ca_preimage":"Derive(...)"});
         build_trace_statement(
-            &"0".repeat(32),
+            &test_input(),
             Some(&debug),
-            &outputs,
-            &json!({"out":"-_8"}),
+            &test_outputs(),
             42,
             Some("nix"),
             Some("2.34"),
@@ -265,24 +276,94 @@ mod tests {
     #[test]
     fn synthetic_outputs_and_debug_preimage_use_the_profile_encodings() {
         let statement = fixture();
-        let path = format!("/nix/store/{}-test", "0".repeat(32));
-        let debug = json!({"drv_name":"test"});
+
+        let debug = json!({"rdrv_aterm_ca_preimage":"Derive(...)"});
         validate_statement_structure(&statement).unwrap();
         assert!(from_ia(&statement));
         let subject = &statement["subject"][0];
         assert_eq!(
             subject["digest"],
             json!({
-                NIX_CA_STORE_PATH: path, NIX_NAR_SHA256: "0".repeat(64), SNIX_CASTORE_ENTRY: "+/8=",
+                NIX_STORE_FINGERPRINT: "0".repeat(64), NIX_NAR_SHA256: "0".repeat(64), SNIX_CASTORE_ENTRY: "+/8=",
             })
         );
-        assert_eq!(subject["annotations"]["laut_output"], json!({"size":7}));
+        assert!(subject.get("annotations").is_none());
         let run = &statement["predicate"]["runDetails"];
         assert_eq!(run["metadata"]["invocationId"], format!("{:032x}", 42));
         assert_eq!(
             run["byproducts"][0]["content"],
             STANDARD.encode(debug.to_string())
         );
+    }
+
+    #[test]
+    fn dynamic_producer_preserves_the_drv_suffix_in_its_name() {
+        // Nix-generated text-output producer and a possible generated drv.
+        let input = StoreIdentity::from_hex(
+            "hello.drv.drv",
+            "8e24ffacb887f8bc6d5f96b1a157a7156332c96f478e7a7c73c009e0c31c330e",
+        )
+        .unwrap();
+        let generated = StoreIdentity::from_hex(
+            "hello.drv",
+            "9be1be104fd40f03951ace0c5b7b2c8f274d05b8c8a8f9cd5ea007e5c261d73e",
+        )
+        .unwrap();
+        let output = Output {
+            identity: generated,
+            nar_sha256: data_encoding::HEXLOWER
+                .decode(b"cfc3a5607357890e8195e360966237a4c48600f33ab838eaae34ffee92057dd7")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            castore: None,
+        };
+        let s = build_trace_statement(
+            &input,
+            None,
+            &BTreeMap::from([("out".into(), output)]),
+            1,
+            None,
+            None,
+            "urn:example:builder",
+            false,
+        )
+        .unwrap();
+        validate_statement_structure(&s).unwrap();
+        let name = s["predicate"]["buildDefinition"]["externalParameters"]["name"]
+            .as_str()
+            .unwrap();
+        assert_eq!(name, "hello.drv");
+        assert_eq!(
+            input_identity(&s).unwrap().path().to_absolute_path(),
+            "/nix/store/dz4k4qqmlxbs3gx58fp5rwa7rg88ban9-hello.drv.drv"
+        );
+        assert_eq!(
+            output_identity(name, &s["subject"][0])
+                .unwrap()
+                .path()
+                .to_absolute_path(),
+            "/nix/store/p02ls9wg5ixmnchrgdbyc23l27flfjak-hello.drv"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_misnamed_output_identities() {
+        for (scheme, value) in [
+            (NIX_NAR_SHA256, "A".repeat(64)),
+            (NIX_NAR_SHA256, "0".repeat(63)),
+            (NIX_STORE_FINGERPRINT, "a".repeat(32)),
+            (NIX_STORE_FINGERPRINT, "A".repeat(64)),
+            (
+                NIX_STORE_FINGERPRINT,
+                format!("{}:test-dev", "0".repeat(64)),
+            ),
+            (NIX_STORE_FINGERPRINT, format!("{}:/test", "0".repeat(64))),
+        ] {
+            let mut statement = fixture();
+            statement["subject"][0]["digest"][scheme] = value.into();
+            assert!(validate_statement_structure(&statement).is_err());
+        }
     }
 
     #[test]
@@ -294,6 +375,7 @@ mod tests {
             "/subject",
             "/predicate/buildDefinition/buildType",
             "/predicate/buildDefinition/externalParameters",
+            "/predicate/buildDefinition/externalParameters/name",
             "/predicate/runDetails/builder/id",
             "/predicate/runDetails/metadata/invocationId",
         ] {

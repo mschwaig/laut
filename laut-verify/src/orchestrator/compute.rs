@@ -15,13 +15,13 @@ use crate::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation};
 use super::{Error, Orchestrator, Regime};
 
 impl<B: Backend> Orchestrator<B> {
-    /// Returns `(ct_input_hash, aterm_bytes_string)` for `udrv` under the given
+    /// Returns `(resolved_identity, aterm_bytes_string)` for `udrv` under the given
     /// resolution. `combo` is empty for FODs / leaves.
     pub(super) fn compute_resolved(
         &mut self,
         udrv: &UnresolvedDerivation,
         combo: &BTreeMap<String, TrustlesslyResolvedDerivation>,
-    ) -> Result<(String, String), Error> {
+    ) -> Result<(store_path::StoreIdentity, String), Error> {
         match self.regime {
             Regime::Ca => self.compute_resolved_ca(udrv, combo),
             Regime::Ia => self.compute_resolved_ia(udrv, combo),
@@ -32,17 +32,15 @@ impl<B: Backend> Orchestrator<B> {
         &self,
         udrv: &UnresolvedDerivation,
         combo: &BTreeMap<String, TrustlesslyResolvedDerivation>,
-    ) -> Result<(String, String), Error> {
+    ) -> Result<(store_path::StoreIdentity, String), Error> {
         let str_resolutions = build_string_resolutions(combo);
         let aterm = self.backend.derivation_aterm(&udrv.drv_path)?;
-        let (resolved_drv_path, aterm_bytes) = constructive_trace::compute_resolved_input_hash(
+        constructive_trace::compute_resolved_input_hash(
             &udrv.name,
             aterm.as_bytes(),
             &str_resolutions,
         )
-        .map_err(|e| Error::ConstructiveTrace(format!("{}", e)))?;
-        let ct_input_hash = store_path::extract_store_hash(&resolved_drv_path)?;
-        Ok((ct_input_hash, aterm_bytes))
+        .map_err(|e| Error::ConstructiveTrace(format!("{}", e)))
     }
 
     /// IA branch: substitute IA paths (input drv outputs from combo, this drv's
@@ -53,57 +51,17 @@ impl<B: Backend> Orchestrator<B> {
         &mut self,
         udrv: &UnresolvedDerivation,
         combo: &BTreeMap<String, TrustlesslyResolvedDerivation>,
-    ) -> Result<(String, String), Error> {
+    ) -> Result<(store_path::StoreIdentity, String), Error> {
         let (substitutions, input_sources) = self.build_ia_substitution(udrv, combo)?;
 
         let aterm = self.backend.derivation_aterm(&udrv.drv_path)?;
-        let (resolved_drv_path, aterm_bytes) =
-            constructive_trace::compute_resolved_input_hash_ia(
-                &udrv.name,
-                aterm.as_bytes(),
-                input_sources,
-                &substitutions,
-            )
-            .map_err(|e| Error::ConstructiveTrace(format!("{}", e)))?;
-        let ct_input_hash = store_path::extract_store_hash(&resolved_drv_path)?;
-
-        Ok((ct_input_hash, aterm_bytes))
-    }
-
-    /// Same as `compute_resolved` but returns just the resolved drv path
-    /// (used to populate `TrustlesslyResolvedDerivation.drv_path`).
-    pub(super) fn compute_resolved_drv_path(
-        &mut self,
-        udrv: &UnresolvedDerivation,
-        combo: &BTreeMap<String, TrustlesslyResolvedDerivation>,
-    ) -> Result<String, Error> {
-        match self.regime {
-            Regime::Ca => {
-                let str_resolutions = build_string_resolutions(combo);
-                let aterm = self.backend.derivation_aterm(&udrv.drv_path)?;
-                let (resolved_drv_path, _aterm_bytes) =
-                    constructive_trace::compute_resolved_input_hash(
-                        &udrv.name,
-                        aterm.as_bytes(),
-                        &str_resolutions,
-                    )
-                    .map_err(|e| Error::ConstructiveTrace(format!("{}", e)))?;
-                Ok(resolved_drv_path)
-            }
-            Regime::Ia => {
-                let (substitutions, input_sources) = self.build_ia_substitution(udrv, combo)?;
-                let aterm = self.backend.derivation_aterm(&udrv.drv_path)?;
-                let (resolved_drv_path, _aterm_bytes) =
-                    constructive_trace::compute_resolved_input_hash_ia(
-                        &udrv.name,
-                        aterm.as_bytes(),
-                        input_sources,
-                        &substitutions,
-                    )
-                    .map_err(|e| Error::ConstructiveTrace(format!("{}", e)))?;
-                Ok(resolved_drv_path)
-            }
-        }
+        constructive_trace::compute_resolved_input_hash_ia(
+            &udrv.name,
+            aterm.as_bytes(),
+            input_sources,
+            &substitutions,
+        )
+        .map_err(|e| Error::ConstructiveTrace(format!("{}", e)))
     }
 
     /// Build the IA constructive-trace inputs: a flat IA→replacement path
@@ -124,9 +82,10 @@ impl<B: Backend> Orchestrator<B> {
         let mut input_sources: Vec<StorePath<String>> = Vec::new();
 
         for (dep_drv_path, resolved_dep) in combo {
-            let dep_drv = self.derivations.get(dep_drv_path).ok_or_else(|| {
-                Error::DerivationNotFound(dep_drv_path.clone())
-            })?;
+            let dep_drv = self
+                .derivations
+                .get(dep_drv_path)
+                .ok_or_else(|| Error::DerivationNotFound(dep_drv_path.clone()))?;
             // Only substitute dep outputs that are actually referenced by
             // this drv (listed in its inputDrvs). Substituting unreferenced
             // outputs would change the ATerm bytes and produce a different
@@ -139,7 +98,8 @@ impl<B: Backend> Orchestrator<B> {
                 .flat_map(|ri| ri.inputs.keys())
                 .map(String::as_str)
                 .collect();
-            for (unresolved_output, synthetic_ca_path) in &resolved_dep.outputs {
+            for (unresolved_output, output) in &resolved_dep.outputs {
+                let synthetic_ca_path = output.path();
                 if !referenced_output_names.contains(unresolved_output.output_name.as_str()) {
                     continue;
                 }
@@ -153,10 +113,12 @@ impl<B: Backend> Orchestrator<B> {
                     })?;
                 substitutions.insert(ia_path.clone(), synthetic_ca_path.clone());
                 let sp = StorePath::<String>::from_absolute_path(synthetic_ca_path.as_bytes())
-                    .map_err(|e| Error::ConstructiveTrace(format!(
-                        "synthetic CA path {} parse: {:?}",
-                        synthetic_ca_path, e
-                    )))?;
+                    .map_err(|e| {
+                        Error::ConstructiveTrace(format!(
+                            "synthetic CA path {} parse: {:?}",
+                            synthetic_ca_path, e
+                        ))
+                    })?;
                 input_sources.push(sp);
             }
         }
@@ -173,7 +135,9 @@ impl<B: Backend> Orchestrator<B> {
         // matching how CA nix represents unresolved own outputs in the ATerm.
         for output_name in udrv.outputs.keys() {
             let placeholder = nix_compat::store_path::hash_placeholder(output_name);
-            let ia_outputs: Vec<_> = udrv.outputs.values()
+            let ia_outputs: Vec<_> = udrv
+                .outputs
+                .values()
                 .filter(|o| &o.output_name == output_name)
                 .map(|o| o.unresolved_path.clone())
                 .collect();
@@ -191,8 +155,9 @@ impl<B: Backend> Orchestrator<B> {
     pub(super) fn fetch_and_verify_signatures(
         &mut self,
         input_hash: &str,
+        identity: &store_path::StoreIdentity,
     ) -> Result<Vec<(Value, String)>, Error> {
-        if let Some(cached) = self.sig_memo.get(input_hash) {
+        if let Some(cached) = self.sig_memo.get(identity) {
             return Ok(cached.clone());
         }
 
@@ -209,7 +174,7 @@ impl<B: Backend> Orchestrator<B> {
 
         let trusted = &self.trusted_keys;
         let accept =
-            |s: &str| signature_verify::verify_resolved_trace_signature(input_hash, s, trusted);
+            |s: &str| signature_verify::verify_resolved_trace_signature(identity, s, trusted);
         let mut valid: Vec<_> = local.iter().filter_map(|s| accept(s)).collect();
         let mut kept = Vec::new();
         for signature in &remote {
@@ -222,7 +187,7 @@ impl<B: Backend> Orchestrator<B> {
         if let Err(e) = self.user_db.insert(input_hash, kept) {
             eprintln!("warning: not caching signatures for {input_hash}: {e}");
         }
-        self.sig_memo.insert(input_hash.to_owned(), valid.clone());
+        self.sig_memo.insert(identity.clone(), valid.clone());
         Ok(valid)
     }
 }
@@ -236,7 +201,7 @@ fn build_string_resolutions(
     for (dep_drv_path, resolved) in combo {
         let mut outputs: HashMap<String, String> = HashMap::new();
         for (unresolved_output, content_hash) in &resolved.outputs {
-            outputs.insert(unresolved_output.output_name.clone(), content_hash.clone());
+            outputs.insert(unresolved_output.output_name.clone(), content_hash.path());
         }
         out.insert(dep_drv_path.clone(), outputs);
     }

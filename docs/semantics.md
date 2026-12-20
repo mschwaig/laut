@@ -20,9 +20,14 @@ dependencies on other derivations. *Dependency resolution* turns a udrv into a
 produces an *output map* — a map from each of the derivation's output names
 (such as `out`, `dev`, or `man`) to the *content hash* that was produced.
 
+For signed outputs, agreement on a *content hash* means agreement on the
+full store fingerprint, store name and final NAR SHA-256. Only the derived
+Nix paths enter downstream ATerms. Fixed-output leaves use their declared
+paths. See [identifiers](slsa-provenance-v1.md#identifiers).
+
 A *provenance log entry* is signed by one *signer* (*builder*) and records:
 - the *resolved input hash* identifying a specific rdrv (which fixes the exact
-  *content hash* of every dependency it resolved), and
+  Nix store paths used to resolve its dependencies), and
 - the *output map* the signer claims that rdrv produced.
 
 Concretely, for a package `app` that depends on both `out` and `dev` of `lib`

@@ -4,12 +4,13 @@
 //! We parse with snix's non-validating parser, edit the `Derivation` struct
 //! (drop `inputDrvs`, fold the resolved content-hash paths into `inputSrcs`),
 //! serialize back to ATerm, replace upstream placeholders throughout the bytes,
-//! and hand the result to [`calculate_derivation_path_from_aterm`] for the
+//! and hand the result to [`StoreIdentity::derivation`] for the
 //! final hash.
 
 use std::collections::HashMap;
 
-use nix_compat::derivation::{calculate_derivation_path_from_aterm, CAFloatingAlgo, Derivation};
+use crate::store_path::StoreIdentity;
+use nix_compat::derivation::{CAFloatingAlgo, Derivation};
 use nix_compat::nixhash::HashAlgo;
 use nix_compat::store_path::{self, StorePath};
 
@@ -32,7 +33,7 @@ pub enum Error {
     NonUtf8Aterm,
 }
 
-/// Compute `(resolved_drv_path, resolved_aterm)` for `drv_aterm` under `resolutions`.
+/// Compute `(resolved_identity, resolved_aterm)` for `drv_aterm` under `resolutions`.
 ///
 /// An empty `resolutions` is the "nothing to substitute" case (used for FODs and
 /// for derivations whose `inputDrvs` was already empty). In that case the input
@@ -41,9 +42,9 @@ pub fn compute_resolved_input_hash(
     drv_name: &str,
     drv_aterm: &[u8],
     resolutions: &Resolutions,
-) -> Result<(String, String), Error> {
+) -> Result<(StoreIdentity, String), Error> {
     if resolutions.is_empty() {
-        let path = calculate_derivation_path_from_aterm(drv_name, drv_aterm)
+        let path = StoreIdentity::derivation(drv_name, drv_aterm)
             .map_err(|e| Error::Path(format!("{:?}", e)))?;
         let aterm = std::str::from_utf8(drv_aterm)
             .map_err(|_| Error::NonUtf8Aterm)?
@@ -77,8 +78,8 @@ pub fn compute_resolved_input_hash(
                 ))
             })?;
 
-            let store_path = StorePath::from_absolute_path(content_hash_path.as_bytes())
-                .map_err(|e| {
+            let store_path =
+                StorePath::from_absolute_path(content_hash_path.as_bytes()).map_err(|e| {
                     Error::InvalidContentHashPath(format!(
                         "resolved content-hash path {} is not a valid store path: {:?}",
                         content_hash_path, e
@@ -86,12 +87,9 @@ pub fn compute_resolved_input_hash(
                 })?;
             new_input_sources.push(store_path);
 
-            let placeholder = store_path::hash_upstream_placeholder(
-                "/nix/store/",
-                &input_drv_path,
-                output_name,
-            )
-            .map_err(Error::Placeholder)?;
+            let placeholder =
+                store_path::hash_upstream_placeholder("/nix/store/", &input_drv_path, output_name)
+                    .map_err(Error::Placeholder)?;
             substitutions.push((placeholder, content_hash_path.clone()));
         }
     }
@@ -106,8 +104,8 @@ pub fn compute_resolved_input_hash(
         aterm = replace_bytes(&aterm, placeholder.as_bytes(), content_hash.as_bytes());
     }
 
-    let resolved_path = calculate_derivation_path_from_aterm(drv_name, &aterm)
-        .map_err(|e| Error::Path(format!("{:?}", e)))?;
+    let resolved_path =
+        StoreIdentity::derivation(drv_name, &aterm).map_err(|e| Error::Path(format!("{:?}", e)))?;
     let aterm_str = String::from_utf8(aterm).map_err(|_| Error::NonUtf8Aterm)?;
 
     Ok((resolved_path, aterm_str))
@@ -121,7 +119,7 @@ pub fn compute_resolved_input_hash(
 /// Concretely:
 ///   - Each output's `path` is cleared and `ca_floating` is set to
 ///     `r:sha256` (recursive SHA256), matching the NAR-mode CA that
-///     [`rewrite_to_ca_pass1`] derives.
+///     [`crate::ia_closure::Walker`] derives.
 ///   - `inputDrvs` is cleared; dep synthetic-CA paths are folded into
 ///     `inputSrcs`.
 ///   - After serialization, byte-level substitution replaces:
@@ -134,7 +132,7 @@ pub fn compute_resolved_input_hash_ia(
     drv_aterm: &[u8],
     input_drv_outputs_synthetic_ca: Vec<StorePath<String>>,
     substitutions: &HashMap<String, String>,
-) -> Result<(String, String), Error> {
+) -> Result<(StoreIdentity, String), Error> {
     let mut drv = Derivation::from_aterm_bytes_unchecked(drv_aterm)
         .map_err(|e| Error::Parse(format!("{:?}", e)))?;
 
@@ -160,8 +158,8 @@ pub fn compute_resolved_input_hash_ia(
         aterm = replace_bytes(&aterm, ia_path.as_bytes(), replacement.as_bytes());
     }
 
-    let resolved_path = calculate_derivation_path_from_aterm(drv_name, &aterm)
-        .map_err(|e| Error::Path(format!("{:?}", e)))?;
+    let resolved_path =
+        StoreIdentity::derivation(drv_name, &aterm).map_err(|e| Error::Path(format!("{:?}", e)))?;
     let aterm_str = String::from_utf8(aterm).map_err(|_| Error::NonUtf8Aterm)?;
 
     Ok((resolved_path, aterm_str))
@@ -223,7 +221,10 @@ mod tests {
         let self_placeholder = hash_placeholder("out");
         let mut subs: HashMap<String, String> = HashMap::new();
         // Own output → downstream placeholder (as CA nix does).
-        subs.insert(format!("/nix/store/{}-self", SELF_IA), self_placeholder.clone());
+        subs.insert(
+            format!("/nix/store/{}-self", SELF_IA),
+            self_placeholder.clone(),
+        );
         // Dep output → synthetic CA path.
         subs.insert(
             format!("/nix/store/{}-input-out", INPUT_OUT_IA),
@@ -241,7 +242,7 @@ mod tests {
             compute_resolved_input_hash_ia("self", aterm.as_bytes(), input_sources, &subs)
                 .expect("substitution succeeds");
 
-        assert!(drv_path.ends_with("-self.drv"));
+        assert!(drv_path.path().to_absolute_path().ends_with("-self.drv"));
         // IA hashes are gone.
         assert!(!new_aterm.contains(SELF_IA));
         assert!(!new_aterm.contains(INPUT_OUT_IA));
@@ -261,7 +262,10 @@ mod tests {
         let self_placeholder = hash_placeholder("out");
 
         let mut subs_a: HashMap<String, String> = HashMap::new();
-        subs_a.insert(format!("/nix/store/{}-self", SELF_IA), self_placeholder.clone());
+        subs_a.insert(
+            format!("/nix/store/{}-self", SELF_IA),
+            self_placeholder.clone(),
+        );
         subs_a.insert(
             format!("/nix/store/{}-input-out", INPUT_OUT_IA),
             format!("/nix/store/{}-input-out", INPUT_OUT_CA),
@@ -269,7 +273,10 @@ mod tests {
 
         let alt_input_ca = "11111111111111111111111111111111";
         let mut subs_b: HashMap<String, String> = HashMap::new();
-        subs_b.insert(format!("/nix/store/{}-self", SELF_IA), self_placeholder.clone());
+        subs_b.insert(
+            format!("/nix/store/{}-self", SELF_IA),
+            self_placeholder.clone(),
+        );
         subs_b.insert(
             format!("/nix/store/{}-input-out", INPUT_OUT_IA),
             format!("/nix/store/{}-input-out", alt_input_ca),
@@ -306,14 +313,20 @@ mod tests {
 
         let self_placeholder = hash_placeholder("out");
         let mut subs_a: HashMap<String, String> = HashMap::new();
-        subs_a.insert(format!("/nix/store/{}-self", SELF_IA), self_placeholder.clone());
+        subs_a.insert(
+            format!("/nix/store/{}-self", SELF_IA),
+            self_placeholder.clone(),
+        );
         subs_a.insert(
             format!("/nix/store/{}-input-out", INPUT_OUT_IA),
             format!("/nix/store/{}-input-out", INPUT_OUT_CA),
         );
 
         let mut subs_b: HashMap<String, String> = HashMap::new();
-        subs_b.insert(format!("/nix/store/{}-self", self_ia_alt), self_placeholder.clone());
+        subs_b.insert(
+            format!("/nix/store/{}-self", self_ia_alt),
+            self_placeholder.clone(),
+        );
         subs_b.insert(
             format!("/nix/store/{}-input-out", INPUT_OUT_IA),
             format!("/nix/store/{}-input-out", INPUT_OUT_CA),
@@ -326,10 +339,16 @@ mod tests {
             .expect("valid"),
         ];
 
-        let (drv_a, _) =
-            compute_resolved_input_hash_ia("self", aterm_a.as_bytes(), input_sources.clone(), &subs_a).unwrap();
+        let (drv_a, _) = compute_resolved_input_hash_ia(
+            "self",
+            aterm_a.as_bytes(),
+            input_sources.clone(),
+            &subs_a,
+        )
+        .unwrap();
         let (drv_b, _) =
-            compute_resolved_input_hash_ia("self", aterm_b.as_bytes(), input_sources, &subs_b).unwrap();
+            compute_resolved_input_hash_ia("self", aterm_b.as_bytes(), input_sources, &subs_b)
+                .unwrap();
         assert_eq!(drv_a, drv_b);
     }
 }

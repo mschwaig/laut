@@ -190,15 +190,10 @@ mod tests {
     use crate::statement::*;
     fn fixture() -> (SigningKey, DsseEnvelope) {
         let key = SigningKey::from_seed(&[0x65; 32].into());
-        let outputs = json!({"out": {
-            "path": format!("/nix/store/{}-test", "0".repeat(32)),
-            "hash": format!("sha256:{}", "0".repeat(52)),
-        }});
         let statement = build_trace_statement(
-            &"0".repeat(32),
+            &test_input(),
             None,
-            &outputs,
-            &json!({"out": "CgA"}),
+            &test_outputs(),
             42,
             Some("nix"),
             Some("2.34"),
@@ -312,36 +307,21 @@ mod tests {
             json!({"format": "alternative-tree", "root": "opaque"});
         let signed = DsseEnvelope::sign(&statement, &key).unwrap();
         assert_eq!(signed.verify(&key.verifying_key()).unwrap(), statement);
-        assert_eq!(
-            nix_input_hash(&statement),
-            Some("00000000000000000000000000000000")
-        );
+        assert_eq!(input_identity(&statement), Some(test_input()));
     }
 
     #[test]
-    fn identity_resources_do_not_require_any_current_scheme() {
+    fn only_castore_is_optional_among_emitted_output_identifiers() {
         let (key, envelope) = fixture();
-        let mut statement = envelope.verify(&key.verifying_key()).unwrap();
-        statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"] =
-            json!({"digest": {"future-request": "request-reference"}});
-        statement["subject"] = json!([{
-            "name": "out", "digest": {"future-output": "output-reference"}
-        }]);
-        let signed = DsseEnvelope::sign(&statement, &key).unwrap();
-        assert_eq!(signed.verify(&key.verifying_key()).unwrap(), statement);
-        assert!(nix_input_hash(&statement).is_none());
-        assert!(nix_output_path(&statement["subject"][0]).is_none());
-
-        let original = envelope.verify(&key.verifying_key()).unwrap();
-        for scheme in [NIX_CA_STORE_PATH, NIX_NAR_SHA256, SNIX_CASTORE_ENTRY] {
-            statement["subject"][0]["digest"] =
-                json!({scheme: original["subject"][0]["digest"][scheme]});
+        for scheme in [NIX_STORE_FINGERPRINT, NIX_NAR_SHA256, SNIX_CASTORE_ENTRY] {
+            let mut statement = envelope.verify(&key.verifying_key()).unwrap();
+            statement["subject"][0]["digest"]
+                .as_object_mut()
+                .unwrap()
+                .remove(scheme);
             assert_eq!(
-                DsseEnvelope::sign(&statement, &key)
-                    .unwrap()
-                    .verify(&key.verifying_key())
-                    .unwrap(),
-                statement
+                DsseEnvelope::sign(&statement, &key).is_ok(),
+                scheme == SNIX_CASTORE_ENTRY
             );
         }
     }

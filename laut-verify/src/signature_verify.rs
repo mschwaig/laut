@@ -1,6 +1,7 @@
 //! Fetch DSSE envelopes and admit authenticated build claims.
 use crate::trust_model::TrustedKey;
 use laut_sign::cache::{self, CacheTransport};
+use laut_sign::store_path::StoreIdentity;
 use laut_sign::{
     dsse::{self, DsseEnvelope},
     statement,
@@ -53,7 +54,7 @@ fn fetch_http_traces(base_url: &str, input_scheme: &str, input_hash: &str) -> Op
 
 /// Only the configured key that verified the signature identifies the signer.
 pub fn verify_resolved_trace_signature(
-    input_hash: &str,
+    expected_input: &StoreIdentity,
     serialized: &str,
     trusted_keys: &[TrustedKey],
 ) -> Option<(serde_json::Value, String)> {
@@ -74,17 +75,7 @@ pub fn verify_resolved_trace_signature(
         {
             return None;
         }
-        if statement::nix_input_hash(&statement) != Some(input_hash) {
-            return None;
-        }
-        // Dependency resolution needs a store path for every output.
-        // Decline the whole statement rather than dropping an output.
-        if statement["subject"]
-            .as_array()
-            .expect("validated subjects")
-            .iter()
-            .any(|subject| statement::nix_output_path(subject).is_none())
-        {
+        if statement::input_identity(&statement).as_ref() != Some(expected_input) {
             return None;
         }
         return Some((statement, trusted.kid.clone()));
@@ -106,16 +97,19 @@ mod tests {
         }]
     }
 
-    fn claim(key: &SigningKey, hash: &str, from_ia: bool) -> serde_json::Value {
-        let outputs = json!({"out": {
-            "path": format!("/nix/store/{hash}-test"),
-            "hash": format!("sha256:{}", "0".repeat(52)),
-        }});
+    fn claim(key: &SigningKey, input: &StoreIdentity, from_ia: bool) -> serde_json::Value {
+        let outputs = std::collections::BTreeMap::from([(
+            "out".into(),
+            statement::Output {
+                identity: StoreIdentity::from_hex("test", &"1".repeat(64)).unwrap(),
+                nar_sha256: [2; 32],
+                castore: None,
+            },
+        )]);
         statement::build_trace_statement(
-            hash,
+            input,
             None,
             &outputs,
-            &json!({"out":"CgA"}),
             42,
             None,
             None,
@@ -130,7 +124,7 @@ mod tests {
         let key = SigningKey::from_seed(&[7; 32].into());
         let trusted = trusted_entry(&key);
         let other = trusted_entry(&SigningKey::from_seed(&[8; 32].into()));
-        let hash = "0".repeat(32);
+        let hash = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
         let stmt = claim(&key, &hash, false);
         let mut env = DsseEnvelope::sign(&stmt, &key).unwrap();
         env.signatures[0].keyid.clear();
@@ -148,7 +142,7 @@ mod tests {
     #[test]
     fn critical_features_gate_admission_not_authentication() {
         let key = SigningKey::from_seed(&[7; 32].into());
-        let hash = "0".repeat(32);
+        let hash = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
         let trusted = trusted_entry(&key);
         for from_ia in [false, true] {
             let mut statement = claim(&key, &hash, from_ia);
@@ -190,118 +184,17 @@ mod tests {
     }
 
     #[test]
-    fn identity_selection_gates_whole_claims_not_authentication() {
-        use statement::{NIX_CA_STORE_PATH, NIX_RESOLVED_INPUT};
-
+    fn checks_the_entire_input_identity() {
         let key = SigningKey::from_seed(&[7; 32].into());
-        let hash = "0".repeat(32);
-        let path = format!("/nix/store/{hash}-test");
         let trusted = trusted_entry(&key);
-        let original = claim(&key, &hash, false);
-        let input = json!({NIX_RESOLVED_INPUT: hash});
-        let output = json!({"name": "out", "digest": {NIX_CA_STORE_PATH: path}});
-        let unknown_output = json!({"name": "dev", "digest": {"future-store-path": path}});
-        let malformed_output = json!({
-            "name": "dev",
-            "digest": {NIX_CA_STORE_PATH: "relative/path", "future-store-path": path},
-        });
-        let cases = [
-            (
-                "store path alone, no mediaType",
-                input.clone(),
-                json!([output]),
-                true,
-            ),
-            (
-                "alternative identities only",
-                json!({"future-input": hash}),
-                json!([unknown_output]),
-                false,
-            ),
-            (
-                "input values do not match across schemes",
-                json!({"future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "output values do not match across schemes",
-                input.clone(),
-                json!([unknown_output]),
-                false,
-            ),
-            (
-                "selected input must match cache key",
-                json!({NIX_RESOLVED_INPUT: "1".repeat(32), "future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "selected input must be valid base32",
-                json!({NIX_RESOLVED_INPUT: "e".repeat(32), "future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "selected input must have current length",
-                json!({NIX_RESOLVED_INPUT: "0".repeat(31), "future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "selected path must be absolute",
-                input.clone(),
-                json!([malformed_output]),
-                false,
-            ),
-            (
-                "selected path must be a store path",
-                input.clone(),
-                json!([{"name": "out", "digest": {NIX_CA_STORE_PATH: format!("/tmp/{hash}-test"), "future-store-path": path}}]),
-                false,
-            ),
-            (
-                "unknown output last rejects whole claim",
-                input.clone(),
-                json!([output, unknown_output]),
-                false,
-            ),
-            (
-                "unknown output first rejects whole claim",
-                input.clone(),
-                json!([unknown_output, output]),
-                false,
-            ),
-            (
-                "malformed output last rejects whole claim",
-                input.clone(),
-                json!([output, malformed_output]),
-                false,
-            ),
-            (
-                "malformed output first rejects whole claim",
-                input.clone(),
-                json!([malformed_output, output]),
-                false,
-            ),
-        ];
-        for (label, input, subjects, admitted) in cases {
-            let mut statement = original.clone();
-            statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"] =
-                input;
-            statement["subject"] = subjects;
-            let signed = DsseEnvelope::sign(&statement, &key).unwrap();
-            assert_eq!(
-                signed.verify(&key.verifying_key()).unwrap(),
-                statement,
-                "{label}"
-            );
-            let claim = verify_resolved_trace_signature(
-                &hash,
-                &serde_json::to_string(&signed).unwrap(),
-                &trusted,
-            );
-            assert_eq!(claim.is_some(), admitted, "{label}");
+        let hash = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
+        let env = DsseEnvelope::sign(&claim(&key, &hash, false), &key).unwrap();
+        let serialized = serde_json::to_string(&env).unwrap();
+        for wrong in [
+            StoreIdentity::from_hex("other.drv", &"0".repeat(64)).unwrap(),
+            StoreIdentity::from_hex("test.drv", &"1".repeat(64)).unwrap(),
+        ] {
+            assert!(verify_resolved_trace_signature(&wrong, &serialized, &trusted).is_none());
         }
     }
 }

@@ -161,19 +161,96 @@ pub fn derivation_aterm(drv_path: &str) -> Result<String, Error> {
     )
 }
 
-/// `nix-store --query --hash <path>` - returns the trimmed `hashAlgo:hash` line.
-pub fn output_hash_from_disk(out_path: &str) -> Result<String, Error> {
-    let raw = run_utf8(
-        "nix-store",
-        &["--query", "--hash", out_path],
-        "nix-store --query --hash",
+/// The registered content address (including self-reference handling) and
+/// the final NAR digest are different values. Read both from one store query.
+pub fn output_info(path: &str) -> Result<(crate::store_path::StoreIdentity, [u8; 32]), Error> {
+    let raw = run(
+        "nix",
+        &[NIX_FEATURES, "nix-command", "path-info", "--json", path],
     )?;
-    Ok(raw.trim().to_owned())
+    let info: serde_json::Value = serde_json::from_slice(&raw)?;
+    // Lix and older Nix return an array; Nix also supports path-keyed objects.
+    let entry = match &info {
+        serde_json::Value::Array(entries) => entries.iter().find(|e| e["path"] == path),
+        _ => info.get(path),
+    }
+    .ok_or_else(|| Error::Derivation {
+        path: path.into(),
+        reason: "missing path info".into(),
+    })?;
+    parse_output_info(path, entry)
+}
+
+fn parse_output_info(
+    path: &str,
+    entry: &serde_json::Value,
+) -> Result<(crate::store_path::StoreIdentity, [u8; 32]), Error> {
+    use crate::store_path::{StoreIdentity, extract_store_name};
+    use nix_compat::nixhash::{self, NixHash};
+    use sha2::{Digest, Sha256};
+    let invalid = || Error::Derivation {
+        path: path.into(),
+        reason: "invalid or inconsistent CA path metadata".into(),
+    };
+    let name = extract_store_name(path).map_err(|_| invalid())?;
+    let mut refs: std::collections::BTreeSet<String> =
+        serde_json::from_value(entry["references"].clone())?;
+    let self_ref = refs.remove(path);
+    let ca = entry["ca"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("fixed:"))
+        .ok_or_else(invalid)?;
+    let (prefix, raw) = match ca.strip_prefix("r:") {
+        Some(hash) => ("fixed:out:r", hash),
+        None => ("fixed:out", ca),
+    };
+    let hash = nixhash::from_str(raw, None).map_err(|_| invalid())?;
+    let (kind, digest) = match (prefix, &hash) {
+        ("fixed:out:r", NixHash::Sha256(bytes)) => ("source", *bytes),
+        _ if refs.is_empty() && !self_ref => (
+            "output:out",
+            Sha256::digest(format!("{prefix}:{}:", hash.to_nix_hex_string())).into(),
+        ),
+        _ => return Err(invalid()),
+    };
+    let identity =
+        StoreIdentity::fingerprint(&name, kind, digest, refs, self_ref).map_err(|_| invalid())?;
+    if identity.path().to_absolute_path() != path {
+        return Err(invalid());
+    }
+    let NixHash::Sha256(nar) =
+        nixhash::from_str(entry["narHash"].as_str().ok_or_else(invalid)?, None)
+            .map_err(|_| invalid())?
+    else {
+        return Err(invalid());
+    };
+    Ok((identity, nar))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_self_reference_uses_the_registered_ca_not_the_finished_nar() {
+        let path = "/nix/store/n7cxavpfzzz2pb1a71fg5hy1mqf1xlf2-bootstrap-tools";
+        let mut info = serde_json::json!({
+            "ca":"fixed:r:sha256:0asyng1f449h2bk3dcdwkxyzips956npk2nchm7m83kqqk849ls4",
+            "narHash":"sha256-OX2ufFZSdQNoQcPlXiGT2g9Z9kuPEx7dhJhQo0QIEPA=",
+            "references":[path,"/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox"]
+        });
+        let (id, nar) = parse_output_info(path, &info).unwrap();
+        assert_eq!(
+            id.to_string(),
+            "66f307c9be0bacd90515a02a2bfeffee6ed5d9b1a42219d510ca6f2b592d8a86:bootstrap-tools"
+        );
+        assert_eq!(
+            data_encoding::HEXLOWER.encode(&nar),
+            "397dae7c565275036841c3e55e2193da0f59f64b8f131edd849850a3440810f0"
+        );
+        info["references"].as_array_mut().unwrap().remove(0);
+        assert!(parse_output_info(path, &info).is_err());
+    }
     use crate::drv_json::classify;
     use serde_json::{Value, json};
 

@@ -53,6 +53,11 @@ Each build produces one [SLSA provenance statement](docs/slsa-provenance-v1.md)
 in a [DSSE v1 envelope signed with ML-DSA-65](docs/signing.md). Caches collect envelopes as
 JSON Lines at `laut/nix-ca-rdrv/<input-hash>`.
 
+The cache key is the compressed Nix path hash. Signed identities use the
+full store-path fingerprint SHA-256 and store name, plus the final NAR
+SHA-256 for outputs. Earlier experimental DSSE statements containing only
+the compressed input hash and output paths must be re-signed.
+
 This replaces JWS and Nix-format trace keys. Generate a new key with
 `laut generate-key PATH` (seed-only PKCS#8 PEM), distribute `PATH.public`
 (SPKI PEM), update the trust model and rebuild to publish fresh evidence.

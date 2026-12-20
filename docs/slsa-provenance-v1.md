@@ -71,9 +71,28 @@ and [store object rewriting](../laut-sign/src/ia_closure.rs) for the details.
 
 ## Inputs
 
-Both build types define the same two fields in
+Both build types define the same three fields in
 `predicate.buildDefinition.externalParameters`. Reject any other field
 directly in `externalParameters`.
+
+### `name`
+
+This required string is the Nix derivation name. Obtain it from the
+resolved derivation's store name by removing **exactly one** final `.drv`.
+Preserve the remaining bytes, even if the name itself ends in `.drv`.
+The verifier checks it against the name of the derivation it resolved.
+
+Use this one name throughout the statement, following Nix's
+`BasicDerivation::nameFromPath` and `outputPathName`:
+
+| Object | Store name | Example with `name: "demo"` |
+| --- | --- | --- |
+| Resolved derivation | `name` + `.drv` | `demo.drv` |
+| Subject named `out` | `name` | `demo` |
+| Any other subject | `name` + `-` + `subject.name` | `demo-dev` for `dev` |
+
+The subject's own `name` is always the output slot. The store name is
+still included when computing each fingerprint.
 
 ### `resolvedInput`
 
@@ -88,6 +107,19 @@ derivation, from which we can no longer tell the difference.
 For this reason `laut` doesn't use `resolvedDependencies` to indicate
 which inputs came from `inputDrvs`. The verifier resolves its own
 derivation and checks that `resolvedInput` identifies the result.
+
+#### Independence from the origin of a derivation
+
+The same principle applies to the build recipe itself. You might evaluate
+a Nix expression to obtain a derivation. I might obtain it by running a
+build locally or by verifying another builder's claim that the build
+produced it. If we arrive at the same resolved derivation under the same
+build type, we can use the same statement about its execution.
+
+That statement does not establish how we obtained the recipe. Each of us
+must separately establish its provenance as required by our trust model.
+For [dynamic derivations](#dynamic-derivations), the statement about the
+producing build supplies evidence for that separate step.
 
 ### `criticalFeatures`
 
@@ -140,25 +172,71 @@ Consumers must be able to use statements that contain only these schemes.
 
 | For | Required in `digest` | What it identifies |
 | --- | --- | --- |
-| `resolvedInput` | `nix-ca-rdrv` | The resolved derivation |
-| Each subject | `nix-ca-store-path` | The output's store path |
-| Each subject | `nix-nar-sha256` | The contents of that output serialized as a NAR |
+| `resolvedInput` | `nix-store-fingerprint-sha256` | The resolved derivation |
+| Each subject | `nix-store-fingerprint-sha256` | The store object produced for this output |
+| Each subject | `nix-nar-sha256` | The finished output serialized as a NAR |
 
-For synthetic IA builds, all three identifiers refer to the synthetic CA
-representation. The original IA store path and NAR hash don't substitute
-for the corresponding synthetic ones.
+For synthetic IA builds all three refer to the synthetic CA representation.
 
-- `nix-ca-rdrv`: the 32-character Nix base32 hash part of the resolved
-  derivation's store path. Compute the Nix text store path from the
-  resolved ATerm, its references, the store root and the derivation name.
-  Use the resulting 20-byte compressed hash, not SHA-256 of the ATerm alone.
-- `nix-ca-store-path`: the absolute CA or synthetic CA store path.
-- `nix-nar-sha256`: SHA-256 of the NAR serialization, as 64 lowercase
-  hexadecimal digits.
+### `nix-store-fingerprint-sha256`
 
-Different consumers can use different parts of the same statement. For
-example, `laut` uses the store path to resolve dependencies. A consumer
-checking a NAR can use the NAR hash directly.
+Encode the SHA-256 of the Nix store path fingerprint **before compression**
+as 64 lowercase hexadecimal digits. Derive the store name from the
+[shared name](#name) and the object's role in this statement.
+
+The fingerprint is the byte string Nix hashes when constructing a store path:
+
+```text
+<type>:sha256:<inner digest in lowercase hex>:/nix/store:<store name>
+```
+
+For resolved derivations use `text` and SHA-256 of the resolved ATerm.
+For a text-addressed output use `text` and SHA-256 of the file bytes. For
+recursive SHA-256 outputs use `source` and the registered content address
+(or its synthetic equivalent). For `text` and `source` append each distinct non-self
+reference to the type in lexicographic order, prefixed with `:` and spelled
+as an absolute store path. Append `:self` last only for self-referencing `source` outputs.
+For flat outputs and recursive outputs using algorithms other than SHA-256,
+use `output:out` without references. The inner digest is SHA-256 of
+`fixed:out:<algorithm>:<hex>:` for flat addresses or
+`fixed:out:r:<algorithm>:<hex>:` for recursive ones, using the lowercase
+hexadecimal content address.
+
+To reconstruct the path, decode the 32 digest bytes, apply Nix's
+`compressHash` to 20 bytes, Nix-base32 encode those bytes and append `-`
+and the store name under `/nix/store`. The compressed hash is a lookup key.
+Compare the **full** identifier when checking the resolved input or agreement
+on an output. References embedded in the ATerm are still Nix store paths.
+
+### `nix-nar-sha256`
+
+Encode SHA-256 of the final NAR as 64 lowercase hexadecimal digits.
+This is independent of the store fingerprint. In particular, a self-referencing
+output's content address accounts for the positions of masked self-references;
+the final NAR contains the actual path hash. A consumer checking a downloaded
+NAR can use this digest directly.
+
+### Dynamic derivations
+
+A derivation can produce another derivation. For example, Nix's
+[text-hashed output test](https://github.com/NixOS/nix/blob/master/tests/functional/dyn-drv/text-hashed-output.nix)
+uses a producer named `hello.drv`. Its resolved store name is `hello.drv.drv`.
+Its `out` is a text-addressed file named `hello.drv`. A statement for a
+build of that generated derivation uses `name: "hello"`.
+
+Producing a derivation and executing it are separate build steps. The
+producer's subject identifies the generated file, which may still contain
+unresolved dependencies. A verifier must establish which derivation the
+producer generated and resolve its dependencies before comparing the
+result with the next statement's `resolvedInput`. Matching names alone
+is insufficient; the generated file and the resolved derivation need not
+have the same fingerprint. The `.drv` suffix alone does not select the
+addressing method.
+
+This describes how to represent the individual objects. `laut` does not
+yet support end-to-end dynamic derivations: the pinned parser lacks floating
+`text:sha256` outputs and versioned `DrvWithVersion("xp-dyn-drv", …)` inputs,
+and the verifier does not yet follow nested `builtins.outputOf` dependencies.
 
 ### Additional identifiers
 
@@ -219,10 +297,9 @@ identifiers. There is one output, `out`, and no critical features.
     {
       "name": "out",
       "digest": {
-        "nix-ca-store-path": "/nix/store/n7cxavpfzzz2pb1a71fg5hy1mqf1xlf2-bootstrap-tools",
+        "nix-store-fingerprint-sha256": "66f307c9be0bacd90515a02a2bfeffee6ed5d9b1a42219d510ca6f2b592d8a86",
         "nix-nar-sha256": "397dae7c565275036841c3e55e2193da0f59f64b8f131edd849850a3440810f0"
-      },
-      "annotations": { "laut_output": { "hashAlgo": "r:sha256" } }
+      }
     }
   ],
   "predicateType": "https://slsa.dev/provenance/v1",
@@ -230,8 +307,9 @@ identifiers. There is one output, `out`, and no critical features.
     "buildDefinition": {
       "buildType": "https://github.com/mschwaig/laut/slsa/build-types/ca/v1",
       "externalParameters": {
+        "name": "bootstrap-tools",
         "resolvedInput": {
-          "digest": { "nix-ca-rdrv": "jy80sl8j6218d6mwnqlyirmhskxibags" }
+          "digest": { "nix-store-fingerprint-sha256": "7f73a6bb1b6a9d4e6e197a4e86823012510d909785dab340cfda7ba647afc6d4" }
         }
       }
     },

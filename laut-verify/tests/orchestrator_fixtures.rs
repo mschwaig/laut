@@ -15,7 +15,7 @@ use common::{data_dir, fixture_cache_root, signatures_dir};
 use laut_sign::cache::{self, CacheTransport};
 use laut_sign::trace_db::TraceDb;
 use laut_verify::backend::InMemoryBackend;
-use laut_verify::orchestrator::{cartesian_product, Config, Error, Orchestrator};
+use laut_verify::orchestrator::{Config, Error, Orchestrator, cartesian_product};
 use laut_verify::trust_model::TrustModelSpec;
 use laut_verify::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation};
 
@@ -40,7 +40,8 @@ fn fixture_trace_db() -> TraceDb {
         let path = entry.unwrap().path();
         let input_hash = path.file_name().unwrap().to_str().unwrap();
         let signatures = cache::parse_signatures(&fs::read(&path).unwrap());
-        db.insert(input_hash, signatures.iter().map(String::as_str)).unwrap();
+        db.insert(input_hash, signatures.iter().map(String::as_str))
+            .unwrap();
     }
     db
 }
@@ -142,6 +143,79 @@ fn ca_drv_tree_large_builds() {
 // ---------------- test_verify equivalents ----------------
 
 #[test]
+fn agreement_requires_all_slots_and_both_output_digests() {
+    use laut_sign::{
+        dsse::DsseEnvelope,
+        keyfiles,
+        statement::{self, Output},
+        store_path::StoreIdentity,
+    };
+    use ml_dsa::Keypair;
+    let aterm = r#"Derive([("dev","","r:sha256",""),("out","","r:sha256","")],[],[],"x86_64-linux","/bin/sh",[],[])"#;
+    let input = StoreIdentity::derivation("demo", aterm.as_bytes()).unwrap();
+    let root = input.path().to_absolute_path();
+    let verify = |omit_dev: bool, disagree: bool| {
+        let db = TraceDb::in_memory().unwrap();
+        for builder in ["builderA", "builderB"] {
+            let path = data_dir()
+                .join("../../testkeys")
+                .join(format!("{builder}_key.private"));
+            let key = keyfiles::parse_private_key_file(&path).unwrap();
+            let mut outputs = BTreeMap::new();
+            for (slot, name) in [("out", "demo"), ("dev", "demo-dev")] {
+                if slot == "dev" && omit_dev {
+                    continue;
+                }
+                let different = disagree && builder == "builderB" && slot == "dev";
+                outputs.insert(
+                    slot.to_owned(),
+                    Output {
+                        identity: StoreIdentity::from_hex(name, &"a".repeat(64)).unwrap(),
+                        nar_sha256: [different as u8; 32],
+                        castore: None,
+                    },
+                );
+            }
+            let s = statement::build_trace_statement(
+                &input,
+                None,
+                &outputs,
+                1,
+                None,
+                None,
+                &keyfiles::builder_id(&key.verifying_key()).unwrap(),
+                false,
+            )
+            .unwrap();
+            let envelope = serde_json::to_string(&DsseEnvelope::sign(&s, &key).unwrap()).unwrap();
+            db.insert(&input.lookup_hash(), [envelope.as_str()])
+                .unwrap();
+        }
+        let backend = InMemoryBackend {
+            recursive_json: serde_json::json!({(root.clone()):{"name":"demo","inputDrvs":{},"outputs":{"dev":{},"out":{}}}}).to_string(),
+            aterms: HashMap::from([(root.clone(),aterm.to_owned())]),
+        };
+        Orchestrator::new(
+            backend,
+            Config {
+                root_drv_path: root.clone(),
+                caches: vec![],
+                read_dbs: vec![db],
+                user_db: TraceDb::in_memory().unwrap(),
+                trust_model: trust_model_spec(),
+                debug_probe: Box::new(laut_verify::debug::NullProbe),
+            },
+        )
+        .unwrap()
+        .verify()
+        .unwrap()
+    };
+    assert_eq!(verify(false, false).len(), 1);
+    assert!(verify(true, false).is_empty());
+    assert!(verify(false, true).is_empty());
+}
+
+#[test]
 fn verify_ca_drv_small_returns_one_resolution() {
     let mut orch = make_orchestrator(
         ca_backend(),
@@ -238,8 +312,14 @@ fn cartesian_multiple_keys_multiply() {
     let a = mk_dep("a");
     let x = mk_dep("x");
     let combos = cartesian_product(&[
-        (a.clone(), vec![mk_resolved(a.clone(), "b"), mk_resolved(a.clone(), "c")]),
-        (x.clone(), vec![mk_resolved(x.clone(), "y"), mk_resolved(x.clone(), "z")]),
+        (
+            a.clone(),
+            vec![mk_resolved(a.clone(), "b"), mk_resolved(a.clone(), "c")],
+        ),
+        (
+            x.clone(),
+            vec![mk_resolved(x.clone(), "y"), mk_resolved(x.clone(), "z")],
+        ),
     ]);
     assert_eq!(combos.len(), 4);
 }
@@ -256,7 +336,9 @@ fn cartesian_three_keys_three_values_each() {
     // 3^3 = 27 combos
     let mk_set = |name: &str| {
         let dep = mk_dep(name);
-        let opts: Vec<_> = (0..3).map(|i| mk_resolved(dep.clone(), &format!("{}_{}", name, i))).collect();
+        let opts: Vec<_> = (0..3)
+            .map(|i| mk_resolved(dep.clone(), &format!("{}_{}", name, i)))
+            .collect();
         (dep, opts)
     };
     let combos = cartesian_product(&[mk_set("k0"), mk_set("k1"), mk_set("k2")]);

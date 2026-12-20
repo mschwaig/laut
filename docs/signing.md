@@ -58,7 +58,9 @@ requires separate keys.
 
 ## Binary caches
 
-`laut` looks up statements by resolved input hash. Neither SLSA nor DSSE
+`laut` looks up statements by the 32-character Nix base32 hash part of
+the resolved derivation path, derived from the signed full fingerprint.
+`nix-ca-rdrv` names this cache layout, not a signed digest scheme. Neither SLSA nor DSSE
 defines this cache layout. Relative to the cache root, `laut` uses
 `laut/<scheme>/<hash>`. For the [example statement](slsa-provenance-v1.md#example)
 the path is:
@@ -78,14 +80,15 @@ conditional writes to avoid overwriting concurrent additions.
 statement and checking its structure, `laut` requires:
 
 - The expected build type (CA or synthetic IA).
-- A `nix-ca-rdrv` matching the hash computed locally for the proposed
-  resolution and used for the lookup.
-- A `nix-ca-store-path` for every output.
+- The `name` and complete `nix-store-fingerprint-sha256` of the locally resolved derivation.
+- Exactly the declared output slots, each with the expected store name,
+  a full `nix-store-fingerprint-sha256` and a `nix-nar-sha256`.
 - An empty set of `criticalFeatures`. `laut` doesn't support any yet.
 
-The [v1 build types](slsa-provenance-v1.md#identifiers) also require producers
-to include NAR hashes. The verifier uses store paths for dependency resolution
-and does not check for the presence of NAR hashes.
+Builders agree on an output only when both required identifiers match.
+`laut` derives paths for dependency substitution. It also checks locally
+computed synthetic IA store identities when available. Comparing signed
+NAR hashes does not itself check the bytes of a downloaded NAR.
 
 If any check fails, `laut` skips the statement, including all its outputs.
 Other statements in the same file can still contribute to [verification
@@ -94,12 +97,12 @@ under the user's trust model](semantics.md).
 ## Optional metadata
 
 `laut` records Nix component versions in `builder.version` when available
-and puts output metadata other than `path` and `hash` in each subject's
-`annotations.laut_output`.
+and may include an experimental castore identifier. Verification does not
+require or compare it.
 
 With `--include-preimage`, `runDetails.byproducts` includes a descriptor
 named `laut-debug-preimage`. Its `content` is base64-encoded JSON with the
-derivation name, path and resolved ATerm. The debug probe reads these
+derivation path and resolved ATerm. The name comes from `externalParameters.name`. The debug probe reads these
 records without authenticating them. It needs a directory listing of
 `laut/nix-ca-rdrv/` to scan an HTTP cache. Normal verification doesn't.
 

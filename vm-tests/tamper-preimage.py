@@ -42,7 +42,8 @@ def tamper_envelope(envelope, marker):
         json.dumps(payload, separators=(",", ":")).encode()
     ).decode()
     envelope["payload"] = encoded
-    return envelope, debug.get("drv_name")
+    build = payload["predicate"]["buildDefinition"]
+    return envelope, build["externalParameters"]["name"]
 
 
 def main(trace_dir, marker):

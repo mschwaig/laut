@@ -24,7 +24,7 @@ use serde_json::Value;
 /// when the exact-hash lookup misses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Identity {
-    /// `drv_name` in the `laut-debug-preimage` byproduct on the signer side,
+    /// `externalParameters.name` on the signer side,
     /// `udrv.name` locally.
     DrvName,
 }
@@ -282,7 +282,7 @@ pub fn extract_debug_from_envelope(envelope_json: &str) -> Option<(String, Strin
     let content_b64 = descriptor.get("content")?.as_str()?;
     let debug_bytes = dsse::decode(content_b64).ok()?;
     let debug: Value = serde_json::from_slice(&debug_bytes).ok()?;
-    let drv_name = debug.get("drv_name")?.as_str()?.to_owned();
+    let drv_name = statement.pointer("/predicate/buildDefinition/externalParameters/name")?.as_str()?.to_owned();
     let drv_path = debug.get("rdrv_path")?.as_str()?.to_owned();
     let aterm = debug.get("rdrv_aterm_ca_preimage")?.as_str()?.to_owned();
     Some((drv_name, drv_path, aterm))
@@ -434,12 +434,12 @@ mod tests {
     #[test]
     fn extract_debug_from_well_formed_envelope() {
         let debug = serde_json::json!({
-            "drv_name": "hello",
             "rdrv_path": "/nix/store/abc-hello.drv",
             "rdrv_aterm_ca_preimage": "Derive(...)",
         });
         let statement = serde_json::json!({
             "predicate": {
+                "buildDefinition": {"externalParameters": {"name":"hello"}},
                 "runDetails": {
                     "byproducts": [{
                         "name": "laut-debug-preimage",

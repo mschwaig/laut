@@ -116,9 +116,9 @@ pub struct Orchestrator<B: Backend> {
     tree_memo: HashMap<String, Arc<UnresolvedDerivation>>,
     /// `drv_path -> set of plausible resolutions`. Replaces the Python `@cache`.
     resolutions_memo: HashMap<String, Vec<TrustlesslyResolvedDerivation>>,
-    /// `input_hash -> fetched-and-verified (payload, kid)` pairs. Caches a
+    /// Full input identity → fetched-and-verified (payload, kid) pairs. Caches a
     /// network + crypto cost across resolution combinations.
-    sig_memo: HashMap<String, Vec<(Value, String)>>,
+    sig_memo: HashMap<store_path::StoreIdentity, Vec<(Value, String)>>,
     /// IA closure walker shared across the whole verify run; pass-1 + pass-2
     /// results memoize by IA store path so a path scanned for one udrv's
     /// resolution does not get scanned again for another's. CA runs leave
@@ -207,9 +207,9 @@ impl<B: Backend> Orchestrator<B> {
         let root_udrv = self.build_unresolved(&root_drv_path)?;
 
         // In IA mode, walk the root's runtime closure before the resolution
-        // pipeline. The walker independently computes synthetic CA paths from
+        // pipeline. The walker independently computes synthetic CA identities from
         // on-disk content for all outputs in the runtime closure. These are
-        // compared against the signed paths during resolution as a consistency
+        // compared against the signed identities during resolution as a consistency
         // check.
         if matches!(self.regime, Regime::Ia) && !root_udrv.is_fixed_output {
             let walker = self

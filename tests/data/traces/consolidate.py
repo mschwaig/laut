@@ -27,12 +27,14 @@ def process_json_files(input_dir, output_dir, key_field="drv_path", allow_duplic
             predicate = statement["predicate"]
             hint = envelope["signatures"][0].get("keyid", "")
             if key_field == "in":
-                key = predicate["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"]["nix-ca-rdrv"]
+                key = predicate["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"]["nix-store-fingerprint-sha256"]
+            elif key_field == "drv_name":
+                key = predicate["buildDefinition"]["externalParameters"]["name"]
             else:
                 byproduct = next(v for v in predicate["runDetails"].get("byproducts", [])
                                  if v["name"] == "laut-debug-preimage")
                 metadata = decode_json(byproduct["content"])
-                key = metadata["drv_name" if key_field == "drv_name" else "rdrv_path"]
+                key = metadata["rdrv_path"]
             if groups[hint][key] and not allow_duplicate_keys:
                 raise ValueError(f"multiple claims for {key!r}; use --allow-duplicate-keys")
             groups[hint][key].append(statement)

@@ -44,6 +44,34 @@ pub struct UnresolvedDerivation {
     pub fod_out_path: Option<String>,
 }
 
+/// The Nix path is only a projection for ATerm substitution. Agreement
+/// includes the full store identity and the digest of the finished NAR.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResolvedOutput {
+    Fixed(String),
+    Signed {
+        identity: laut_sign::store_path::StoreIdentity,
+        nar_sha256: String,
+    },
+}
+impl ResolvedOutput {
+    pub fn path(&self) -> String {
+        match self {
+            Self::Fixed(path) => path.clone(),
+            Self::Signed { identity, .. } => identity.path().to_absolute_path(),
+        }
+    }
+    pub fn agreement_key(&self) -> String {
+        match self {
+            Self::Fixed(path) => path.clone(),
+            Self::Signed {
+                identity,
+                nar_sha256,
+            } => format!("{identity}:nar:{nar_sha256}"),
+        }
+    }
+}
+
 /// A trustlessly resolved derivation: the unresolved derivation, the computed
 /// resolved drv path (when applicable), the resolved input hash, and the
 /// content-hash map for the outputs we observed.
@@ -54,5 +82,5 @@ pub struct TrustlesslyResolvedDerivation {
     pub input_hash: String,
     /// Maps each `UnresolvedOutput` (i.e. a `(drv_path, output_name)` of the
     /// unresolved derivation) to the content hash claimed for it.
-    pub outputs: BTreeMap<UnresolvedOutput, String>,
+    pub outputs: BTreeMap<UnresolvedOutput, ResolvedOutput>,
 }
