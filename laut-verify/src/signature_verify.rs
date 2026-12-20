@@ -67,6 +67,12 @@ pub fn verify_resolved_trace_signature(
         let Ok(statement) = envelope.verify(&trusted.key) else {
             continue;
         };
+        // The local fingerprint and path computations use this logical store.
+        if statement["predicate"]["buildDefinition"]["externalParameters"]["storeDir"]
+            != nix_compat::store_path::STORE_DIR
+        {
+            return None;
+        }
         // No critical features are supported yet. Signature authentication
         // alone must not turn an unfamiliar execution contract into a vote.
         if statement["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"]
@@ -180,6 +186,21 @@ mod tests {
                 )
                 .is_some()
             );
+        }
+    }
+
+    #[test]
+    fn another_logical_store_is_not_admitted_even_with_matching_digests() {
+        let key = SigningKey::from_seed(&[7; 32].into());
+        let trusted = trusted_entry(&key);
+        let input = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
+        for from_ia in [false, true] {
+            let mut statement = claim(&key, &input, from_ia);
+            statement["predicate"]["buildDefinition"]["externalParameters"]["storeDir"] =
+                json!("/other/store");
+            let env = DsseEnvelope::sign(&statement, &key).unwrap();
+            let serialized = serde_json::to_string(&env).unwrap();
+            assert!(verify_resolved_trace_signature(&input, &serialized, &trusted).is_none());
         }
     }
 

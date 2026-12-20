@@ -2,7 +2,7 @@
 
 use data_encoding::HEXLOWER;
 use nix_compat::nixbase32;
-use nix_compat::store_path::{StorePath, compress_hash};
+use nix_compat::store_path::{STORE_DIR, StorePath, compress_hash};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -88,7 +88,7 @@ impl StoreIdentity {
         if self_ref {
             ty.push_str(":self");
         }
-        let fingerprint = format!("{ty}:sha256:{}:/nix/store:{name}", HEXLOWER.encode(&hash));
+        let fingerprint = format!("{ty}:sha256:{}:{STORE_DIR}:{name}", HEXLOWER.encode(&hash));
         let digest: [u8; 32] = Sha256::digest(fingerprint).into();
         StorePath::<&str>::from_name_and_digest_fixed(name, compress_hash(&digest)).map_err(
             |source| Error::Parse {

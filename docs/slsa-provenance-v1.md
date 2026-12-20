@@ -40,8 +40,8 @@ cache layout. Changing any of these leaves all three type identifiers unchanged.
 ## Build types
 
 Set `predicate.buildDefinition.buildType` to the URI for the build that
-actually ran. Both types use `/nix/store` as the store root. A verifier
-must check the build type even if the resolved input hash matches.
+actually ran. A verifier must check the build type even if the resolved
+input hash matches.
 
 ### Content-addressed derivations
 
@@ -71,9 +71,12 @@ and [store object rewriting](../laut-sign/src/ia_closure.rs) for the details.
 
 ## Inputs
 
-Both build types define the same three fields in
+Both build types define the same four fields in
 `predicate.buildDefinition.externalParameters`. Reject any other field
 directly in `externalParameters`.
+
+The required `storeDir` must match the verifier's logical store directory
+(an absolute path such as `/nix/store`).
 
 ### `name`
 
@@ -179,7 +182,7 @@ as 64 lowercase hexadecimal digits. Derive the store name from the
 The fingerprint is the byte string Nix hashes when constructing a store path:
 
 ```text
-<type>:sha256:<inner digest in lowercase hex>:/nix/store:<store name>
+<type>:sha256:<inner digest in lowercase hex>:<storeDir>:<store name>
 ```
 
 For resolved derivations use `text` and SHA-256 of the resolved ATerm.
@@ -196,7 +199,7 @@ hexadecimal content address.
 
 To reconstruct the path, decode the 32 digest bytes, apply Nix's
 `compressHash` to 20 bytes, Nix-base32 encode those bytes and append `-`
-and the store name under `/nix/store`. The compressed hash is a lookup key.
+and the store name under `storeDir`. The compressed hash is a lookup key.
 Compare the **full** identifier when checking the resolved input or agreement
 on an output. References embedded in the ATerm are still Nix store paths.
 
@@ -299,6 +302,7 @@ identifiers. There is one output, `out`, and no critical features.
     "buildDefinition": {
       "buildType": "https://github.com/mschwaig/laut/slsa/build-types/ca/v1",
       "externalParameters": {
+        "storeDir": "/nix/store",
         "name": "bootstrap-tools",
         "resolvedInput": {
           "digest": { "nix-store-fingerprint-sha256": "7f73a6bb1b6a9d4e6e197a4e86823012510d909785dab340cfda7ba647afc6d4" }

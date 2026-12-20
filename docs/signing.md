@@ -80,6 +80,7 @@ conditional writes to avoid overwriting concurrent additions.
 statement and checking its structure, `laut` requires:
 
 - The expected build type (CA or synthetic IA).
+- A `storeDir` of `/nix/store`, the logical store directory `laut` supports.
 - The `name` and complete `nix-store-fingerprint-sha256` of the locally resolved derivation.
 - Exactly the declared output slots, each with the expected store name,
   a full `nix-store-fingerprint-sha256` and a `nix-nar-sha256`.

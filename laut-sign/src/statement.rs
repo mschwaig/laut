@@ -73,10 +73,19 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     let params = build["externalParameters"]
         .as_object()
         .ok_or_else(invalid)?;
-    if params
-        .keys()
-        .any(|name| name != "name" && name != "resolvedInput" && name != "criticalFeatures")
-    {
+    if params.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "storeDir" | "name" | "resolvedInput" | "criticalFeatures"
+        )
+    }) {
+        return Err(invalid());
+    }
+    let store_dir = params
+        .get("storeDir")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if !store_dir.starts_with('/') || store_dir.contains('\0') {
         return Err(invalid());
     }
     if let Some(features) = params.get("criticalFeatures").filter(|v| !v.is_null()) {
@@ -218,6 +227,7 @@ pub fn build_trace_statement(
             "buildDefinition": {
                 "buildType": if from_ia { IA_BUILD_TYPE } else { CA_BUILD_TYPE },
                 "externalParameters": {
+                    "storeDir": nix_compat::store_path::STORE_DIR,
                     "name": drv_name,
                     "resolvedInput": {"digest": {NIX_STORE_FINGERPRINT: input.fingerprint_hex()}},
                     "criticalFeatures": [],
@@ -362,6 +372,24 @@ mod tests {
         ] {
             let mut statement = fixture();
             statement["subject"][0]["digest"][scheme] = value.into();
+            assert!(validate_statement_structure(&statement).is_err());
+        }
+    }
+
+    #[test]
+    fn requires_an_explicit_absolute_store_directory() {
+        let mut statement = fixture();
+        let params = "/predicate/buildDefinition/externalParameters";
+        assert_eq!(statement.pointer(params).unwrap()["storeDir"], "/nix/store");
+        statement
+            .pointer_mut(params)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("storeDir");
+        assert!(validate_statement_structure(&statement).is_err());
+        for invalid in [json!(null), json!(1), json!(""), json!("nix/store")] {
+            statement.pointer_mut(params).unwrap()["storeDir"] = invalid;
             assert!(validate_statement_structure(&statement).is_err());
         }
     }
