@@ -100,26 +100,18 @@ This required [ResourceDescriptor][resource] identifies the whole resolved
 derivation. Its `digest` is a nonempty [DigestSet][digests]. Each entry
 identifies the same derivation, not an individual dependency.
 
-An input you specify directly in `inputSrcs` might be one I obtain by
-resolving an entry in `inputDrvs`. We can end up with the same resolved
-derivation, from which we can no longer tell the difference.
-
-For this reason `laut` doesn't use `resolvedDependencies` to indicate
-which inputs came from `inputDrvs`. The verifier resolves its own
-derivation and checks that `resolvedInput` identifies the result.
+The statement omits the dependency list because different dependency
+graphs can resolve to the same Nix derivation. Producers and consumers can
+therefore use the same statement with different but equally accurate views
+of the dependencies. You can inspect the associated `.drv` files or
+evaluate Nix code to obtain your own perspective.
 
 #### Independence from the origin of a derivation
 
-The same principle applies to the build recipe itself. You might evaluate
-a Nix expression to obtain a derivation. I might obtain it by running a
-build locally or by verifying another builder's claim that the build
-produced it. If we arrive at the same resolved derivation under the same
-build type, we can use the same statement about its execution.
-
-That statement does not establish how we obtained the recipe. Each of us
-must separately establish its provenance as required by our trust model.
-For [dynamic derivations](#dynamic-derivations), the statement about the
-producing build supplies evidence for that separate step.
+The same statement applies to the same resolved derivation and build type
+regardless of how you obtained the recipe. Its provenance is a separate
+question. For [dynamic derivations](#dynamic-derivations), the statement
+about the build that produced the recipe provides evidence of its origin.
 
 ### `criticalFeatures`
 
