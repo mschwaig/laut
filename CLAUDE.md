@@ -77,6 +77,10 @@ nix build .#checks.x86_64-linux.small-ia-sign
 nix build .#checks.x86_64-linux.small-ia-verify
 nix build .#checks.x86_64-linux.debug-probe
 nix build .#checks.x86_64-linux.local-ca  # one host, zero-config sign + verify
+# IA traces exchanged with a Lix, Determinate Nix or Ubuntu peer
+nix build .#checks.x86_64-linux.interop-ia-nixos-lix
+nix build .#checks.x86_64-linux.interop-ia-nixos-dix
+nix build .#checks.x86_64-linux.interop-ia-ubuntu-nix
 ```
 
 The `debug-probe` test exercises `laut verify --debug-preimage-corpus` by
@@ -242,7 +246,8 @@ flake.nix          flake outputs (packages.{laut,laut-sign-only}, checks, devShe
 default.nix        scope wrapper for callPackage convenience
 testkeys/          ed25519 keypairs used by Rust + VM tests
 tests/data/        Rust integration test fixtures (drv JSONs, signatures, ATerms)
-vm-tests/          NixOS VM tests (bootstrap prebuild/sign/verify, debug-probe, local-ca)
+vm-tests/          NixOS VM tests (bootstrap prebuild/sign/verify, debug-probe, local-ca,
+                   interop-ia-{nixos-lix,nixos-dix,ubuntu-nix})
 docs/vm-tests.md   how the VM tests work
 docs/semantics.md  formal trust-model semantics
 ```
