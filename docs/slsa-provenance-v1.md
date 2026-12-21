@@ -172,6 +172,12 @@ it. Use a nonempty, case-sensitive name and a nonempty string for the
 value in `digest`. An incompatible change to the encoding requires a new
 scheme name.
 
+The `laut` signer currently adds one such scheme to each subject:
+
+- `snix-castore-entry`: the snix castore `Entry` protobuf for the output,
+  with an empty root name, in standard base64 with padding. For synthetic
+  IA builds it describes the rewritten output.
+
 ## Builder
 
 Both types require `predicate.runDetails.builder.id`. Under [SLSA][builder],
