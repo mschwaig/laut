@@ -67,7 +67,8 @@ only the other's key.
 
 Both machines run the same version of `laut` and have separate Nix
 stores. The first runs CppNix on NixOS. The second depends on the
-[test](../vm-tests/interop.nix):
+[test](../vm-tests/interop.nix), which checks its Nix version and its
+`ID` in `/etc/os-release`:
 
 | Check | Nix implementation | Operating system |
 | --- | --- | --- |
@@ -75,15 +76,15 @@ stores. The first runs CppNix on NixOS. The second depends on the
 | `interop-ia-nixos-dix` | Determinate Nix | NixOS |
 | `interop-ia-ubuntu-nix` | CppNix | Ubuntu 24.04 |
 
-The first machine builds `greeting` using IA derivations and publishes
-its signatures to an HTTP cache. At this point verification on that
-machine must fail. The cache has signatures for both build steps, but
-none from a signer it trusts.
+Both machines build `greeting` independently using IA derivations and
+publish their signatures to an HTTP cache, each under its own prefix.
+We check that they agree on the IA derivation path and output path of
+`greeting`.
 
-The second machine builds `greeting` independently and publishes its
-signatures to the same cache. Now verification must succeed on both
-machines. We also check that they agree on the IA derivation path and
-output path of `greeting`.
+Given only the prefix with its own signatures, verification on either
+machine must fail. That prefix has signatures for both build steps, but
+none from a signer it trusts. Given both prefixes, verification must
+succeed on both machines.
 
 Only then do we build `greeting` as a CA derivation on the first machine and
 compare its output path with the synthetic CA output paths both verifiers
@@ -92,7 +93,7 @@ The second machine needn't support CA derivations.
 
 We use [nix-and-match](https://github.com/applicative-systems/nix-and-match)
 to run Ubuntu alongside NixOS in the NixOS test driver. We [install Nix
-on Ubuntu and Determinate Nix on NixOS](../vm-tests/machines/offline.nix)
+on Ubuntu and Determinate Nix on NixOS](../vm-tests/offline-bundle.nix)
 from a read-only shared directory into each machine's writable store.
 
 ## Bootstrap tests
