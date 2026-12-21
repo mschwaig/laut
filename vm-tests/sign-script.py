@@ -37,9 +37,13 @@ def build_and_upload(builder):
   builder.succeed("mkdir /prebuilt", "tar --zstd -C /prebuilt -xf /mnt/prebuilt/store.tar.zst")
   # The primary store must see a remote build, not a substitution: that is
   # what invokes the real post-build hook on every returned derivation.
+  # Nix starts `localhost` builders directly, without ssh. Keep one job: two
+  # CA derivations can share an output path, and copying it back twice at
+  # once fails with "already exists". Local max-jobs is 0, so this builder
+  # must list every feature that a derivation may require.
   builder.succeed(
       f"nix build -f '{nixpkgs_attr}' {packageToBuild} --no-substitute "
-      "--builders 'ssh-ng://localhost?remote-store=/prebuilt - - 1 1 ca-derivations' "
+      "--builders 'ssh-ng://localhost?remote-store=/prebuilt - - 1 1 big-parallel,ca-derivations' "
       "--secret-key-files /etc/nix/private-key -L"
   )
 

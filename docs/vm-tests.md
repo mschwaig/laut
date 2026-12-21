@@ -112,9 +112,11 @@ three derivations:
    synthetic CA paths from the contents of the outputs.
 
 We can now change any part of `laut` without repeating the bootstrap.
-We do give up some coverage. For example, a bug that only occurs when
-the hook runs while other derivations are still compiling could go
-unnoticed. In `local-ca` we still build and sign in one VM test, but
+Updating the `nixpkgs` flake input still repeats it, because that input
+provides QEMU, the test driver and the Nix inside the VMs.
+We do give up some coverage. The hooks now run one at a time, so a bug
+that only occurs when hooks overlap, or when the hook runs while other
+derivations are still compiling, could go unnoticed. In `local-ca` we still build and sign in one VM test, but
 there we only build `recipient` and `greeting`.
 
 ## Running the tests

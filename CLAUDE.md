@@ -242,6 +242,7 @@ flake.nix          flake outputs (packages.{laut,laut-sign-only}, checks, devShe
 default.nix        scope wrapper for callPackage convenience
 testkeys/          ed25519 keypairs used by Rust + VM tests
 tests/data/        Rust integration test fixtures (drv JSONs, signatures, ATerms)
-vm-tests/          NixOS VM tests (small-sign, small-verify, debug-probe, local-ca)
+vm-tests/          NixOS VM tests (bootstrap prebuild/sign/verify, debug-probe, local-ca)
+docs/vm-tests.md   how the VM tests work
 docs/semantics.md  formal trust-model semantics
 ```
