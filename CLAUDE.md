@@ -180,9 +180,8 @@ corpus URL accepts `http(s)://` (requires the cache to expose
   + key generation) and `nixos/verify.nix` (`services.laut.verify`, writes
   `/etc/laut/verify.json`), exported as `nixosModules.laut`.
 - **Snix integration**: ATerm derivation handling,
-  and castore entry encoding come from `nix-compat` / `laut-compat` on the
-  `mschwaig/snix#fanfic` branch. The branch hash is pinned in
-  `nix/laut.nix` (`snix-hash`) and `Cargo.lock` (`source` field).
+  and castore entry encoding come from `nix-compat` / `laut-compat` at the
+  `mschwaig/snix` revision pinned in `Cargo.toml`, `Cargo.lock` and `nix/laut.nix`.
 
 ## Development guidelines
 
@@ -223,7 +222,7 @@ the orchestrator's resolution combinatorics, run
 
 ### Bumping snix
 1. Push the new commit to `mschwaig/snix` (branch `fanfic`).
-2. Update `rev` in `nix/laut.nix` to the new hash.
+2. Update both `rev` entries in `Cargo.toml` and `rev` in `nix/laut.nix`.
 3. Run `cargo update -p laut-compat` to refresh the `source =` line in
    `Cargo.lock` to the new rev.
 4. `nix build .#laut .#laut-sign-only` will fail with a hash mismatch — first

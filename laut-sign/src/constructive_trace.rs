@@ -241,18 +241,15 @@ mod tests {
             compute_resolved_input_hash_ia("self", aterm.as_bytes(), input_sources, &subs)
                 .expect("substitution succeeds");
 
-        assert!(drv_path.ends_with("-self.drv"));
-        // IA hashes are gone.
-        assert!(!new_aterm.contains(SELF_IA));
-        assert!(!new_aterm.contains(INPUT_OUT_IA));
-        // Own output path replaced by downstream placeholder.
-        assert!(new_aterm.contains(&self_placeholder));
-        // Dep output replaced by synthetic CA path.
-        assert!(new_aterm.contains(INPUT_OUT_CA));
-        // Output tuple has floating-CA shape: empty path, r:sha256.
-        assert!(new_aterm.contains(r#"("out","","r:sha256","")"#));
-        // inputDrvs cleared, synthetic CA folded into inputSrcs.
-        assert!(!new_aterm.contains(&format!("/nix/store/{}-inp.drv", INPUT_DRV)));
+        // Independent text-path vector: see docs/synthetic-input-hashing.md.
+        assert_eq!(new_aterm, concat!(
+            r#"Derive([("out","","r:sha256","")],[],"#,
+            r#"["/nix/store/ffffffffffffffffffffffffffffffff-input-out"],"#,
+            r#""x86_64-linux","/bin/sh",[],"#,
+            r#"[("dep","/nix/store/ffffffffffffffffffffffffffffffff-input-out"),"#,
+            r#"("out","/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9")])"#,
+        ));
+        assert_eq!(drv_path, "/nix/store/s0nvh6mgl5784bbsfvxc8wy0csgp6km4-self.drv");
     }
 
     #[test]
@@ -331,5 +328,38 @@ mod tests {
         let (drv_b, _) =
             compute_resolved_input_hash_ia("self", aterm_b.as_bytes(), input_sources, &subs_b).unwrap();
         assert_eq!(drv_a, drv_b);
+    }
+
+    #[test]
+    fn ia_normalization_preserves_explicit_hash_environment() {
+        // Native CA supports absent attributes too. Preserve builder-visible
+        // recipe differences rather than injecting or erasing hash settings.
+        let placeholder = hash_placeholder("out");
+        let ia_path = format!("/nix/store/{SELF_IA}-self");
+        let substitutions = HashMap::from([(ia_path.clone(), placeholder.clone())]);
+        let mut paths = Vec::new();
+        for extra_env in [
+            "",
+            r#",("outputHashAlgo","sha256"),("outputHashMode","recursive")"#,
+            r#",("outputHashAlgo","sha256"),("outputHashMode","nar")"#,
+        ] {
+            let ia = format!(
+                r#"Derive([("out","{ia_path}","","")],[],[],"x86_64-linux","/bin/sh",[],[("out","{ia_path}"){extra_env}])"#
+            );
+            let native = format!(
+                r#"Derive([("out","","r:sha256","")],[],[],"x86_64-linux","/bin/sh",[],[("out","{placeholder}"){extra_env}])"#
+            );
+            let normalized =
+                compute_resolved_input_hash_ia("self", ia.as_bytes(), vec![], &substitutions)
+                    .unwrap();
+            let expected =
+                compute_resolved_input_hash("self", native.as_bytes(), &Resolutions::new())
+                    .unwrap();
+            assert_eq!(normalized, expected);
+            paths.push(normalized.0);
+        }
+        assert_ne!(paths[0], paths[1]);
+        assert_ne!(paths[1], paths[2]);
+        assert_ne!(paths[0], paths[2]);
     }
 }
