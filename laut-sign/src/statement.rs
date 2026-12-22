@@ -25,7 +25,8 @@ pub const IA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-typ
 pub const NIX_RESOLVED_INPUT: &str = "nix-ca-rdrv";
 pub const NIX_CA_STORE_PATH: &str = "nix-ca-store-path";
 pub const NIX_NAR_SHA256: &str = "nix-nar-sha256";
-pub const SNIX_CASTORE_ENTRY: &str = "snix-castore-entry";
+// TODO: replace with `snix-castore-entry-cl31566` when we update Snix to use CL 31566
+pub const SNIX_CASTORE_ENTRY: &str = "snix-castore-entry-tvl-cl12216";
 
 pub fn nix_input_hash(statement: &Value) -> Option<&str> {
     let hash = statement
@@ -273,7 +274,9 @@ mod tests {
         assert_eq!(
             subject["digest"],
             json!({
-                NIX_CA_STORE_PATH: path, NIX_NAR_SHA256: "0".repeat(64), SNIX_CASTORE_ENTRY: "+/8=",
+                NIX_CA_STORE_PATH: path,
+                NIX_NAR_SHA256: "0".repeat(64),
+                "snix-castore-entry-tvl-cl12216": "+/8=",
             })
         );
         assert_eq!(subject["annotations"]["laut_output"], json!({"size":7}));
