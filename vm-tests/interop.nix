@@ -125,7 +125,9 @@ in pkgs.testers.runNixOSTest {
     with subtest("neither machine can verify with its own evidence"):
         for machine, other, signer in pairs:
             # Exit 118 alone would also pass on an empty prefix.
-            reference.succeed(f"test -n \"$(ls /var/lib/cache/{signer}/traces)\"")
+            reference.succeed(
+                f"test -n \"$(ls /var/lib/cache/{signer}/laut/nix-ca-rdrv)\""
+            )
             status, message = verify(machine, other, [cache(signer)])
             assert status == 118, (status, message)
 
