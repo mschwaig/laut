@@ -67,8 +67,7 @@ only the other's key.
 
 Both machines run the same version of `laut` and have separate Nix
 stores. The first runs CppNix on NixOS. The second depends on the
-[test](../vm-tests/interop.nix), which checks its Nix version and its
-`ID` in `/etc/os-release`:
+[test](../vm-tests/interop.nix):
 
 | Check | Nix implementation | Operating system |
 | --- | --- | --- |
@@ -76,15 +75,19 @@ stores. The first runs CppNix on NixOS. The second depends on the
 | `interop-ia-nixos-dix` | Determinate Nix | NixOS |
 | `interop-ia-ubuntu-nix` | CppNix | Ubuntu 24.04 |
 
-Both machines build `greeting` independently using IA derivations and
-publish their signatures to an HTTP cache, each under its own prefix.
-We check that they agree on the IA derivation path and output path of
-`greeting`.
+Both machines build `greeting` independently using IA derivations.
+We check that they agree on its derivation path and output path.
 
-Given only the prefix with its own signatures, verification on either
-machine must fail. That prefix has signatures for both build steps, but
-none from a signer it trusts. Given both prefixes, verification must
-succeed on both machines.
+We'd like to see what happens when each machine has only its own
+signatures to go on. So we have the two machines publish their
+signatures to the same HTTP cache, but under different prefixes.
+
+We first give each verifier just the prefix its own machine published
+to. It can find signatures for both build steps, but none from a signer
+it trusts. Verification must fail on both machines.
+
+We now give both verifiers both prefixes. Each can find the other
+machine's signatures and verification must succeed on both machines.
 
 Only then do we build `greeting` as a CA derivation on the first machine and
 compare its output path with the synthetic CA output paths both verifiers
