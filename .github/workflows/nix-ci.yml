@@ -90,6 +90,8 @@ jobs:
           - test: interop-ia-nixos-dix
           - test: interop-ia-ubuntu-nix
           - test: rust-tests
+          - test: small-ca-oracle
+          - test: nix-seeded-store
     name: Check ${{ matrix.test }}
     steps:
     - uses: actions/checkout@v4

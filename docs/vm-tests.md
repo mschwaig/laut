@@ -161,6 +161,16 @@ derivations are still compiling, could go unnoticed. In the local and
 interoperability tests we still build and sign in one VM test, but there
 we only build `recipient` and `greeting`.
 
+## Native CA output checks
+
+[`small-ca-oracle`](../vm-tests/small-ca-oracle.nix) builds seven small CA
+outputs and checks that applying the synthetic rewrite to them preserves
+their native identities. It uses the experimental `nix-seeded` package,
+whose self-reference position patch is also tested by `nix-seeded-store`.
+Neither check changes the Nix used by the bootstrap or local signing tests.
+See [IA rewrite comparisons](ia-rewrite.md) for the separate experiments
+that convert existing IA outputs and compare the results with `laut`.
+
 ## Running the tests
 
 The checks run on `x86_64-linux` with KVM. For example:
