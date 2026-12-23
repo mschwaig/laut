@@ -53,6 +53,12 @@ Each build produces one [SLSA provenance statement](docs/slsa-provenance-v1.md)
 in a plain DSSE v1 envelope signed with ML-DSA-65. Caches collect envelopes as
 JSON Lines at `laut/nix-ca-rdrv/<input-hash>`.
 
+**This is a design in progress. There are no compatibility guarantees.**
+The CLI, NixOS module and caches use DSSE today. We are experimenting with
+[Sigstore Bundle v2](docs/managed-bundle-v2.md) in the library as our preferred
+successor if the draft stabilizes and meets our needs for offline signing and
+interoperability.
+
 This replaces JWS and Nix-format trace keys. Generate a new key with
 `laut generate-key PATH` (seed-only PKCS#8 PEM), distribute `PATH.public`
 (SPKI PEM), update the trust model and rebuild to publish fresh evidence.
@@ -206,6 +212,8 @@ switching keys.
 
 The verification semantics are defined in
 [docs/semantics.md](docs/semantics.md).
+For the distinction between authenticating a workflow and trusting a build,
+see [What does a builder vouch for?](docs/build-evidence.md).
 
 #### CLI
 

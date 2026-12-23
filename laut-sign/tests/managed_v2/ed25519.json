@@ -1,0 +1,37 @@
+{
+  "statement": {
+    "_type": "https://in-toto.io/Statement/v1",
+    "predicateType": "https://slsa.dev/provenance/v1",
+    "subject": [
+      {
+        "name": "out",
+        "digest": {
+          "nix-ca-store-path": "/nix/store/00000000000000000000000000000000-example",
+          "nix-nar-sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    ],
+    "predicate": {
+      "buildDefinition": {
+        "buildType": "https://github.com/mschwaig/laut/slsa/build-types/ca/v1",
+        "externalParameters": {
+          "resolvedInput": {
+            "digest": {
+              "nix-ca-rdrv": "00000000000000000000000000000000"
+            }
+          },
+          "criticalFeatures": []
+        }
+      },
+      "runDetails": {
+        "builder": {
+          "id": "urn:laut:builder:sha256:5e3dc044c49e00e0a435a277126d8a4e1fced3d0b1f781686df24139ac528a4b"
+        },
+        "metadata": {
+          "invocationId": "11111111111111111111111111111111"
+        }
+      }
+    }
+  },
+  "signature": "yeU119zw7vPVc3xOo8PgRvqGyW6V+3K0+clP5YIKQe2Vq0hjP2Rg2bSk2IyH2IoDzBPbWupXWX9OPj64cqWtDw=="
+}

@@ -6,6 +6,13 @@
 Nix build traces. The signature format is plain DSSE v1 with ML-DSA-65 and supports configurable
 trust models and verifiable provenance data for builds.
 
+DSSE is the only CLI/cache path. No compatibility guarantees yet; prioritize
+the design over preserving old formats. Sigstore Bundle v2 is the preferred successor
+if the draft stabilizes. Keep `experimental-bundle-v2` library-only pending the
+[format decision](docs/managed-bundle-v2.md); do not add format detection or
+dual publication. Exercise the experiment with
+`cargo test -p laut-sign --features experimental-bundle-v2`.
+
 ## Workspace layout
 
 Cargo workspace at the repo root, three members:

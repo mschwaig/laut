@@ -6,6 +6,8 @@
 //!
 //! Verification-specific logic lives in `laut-verify`.
 
+#[cfg(feature = "experimental-bundle-v2")]
+pub mod bundle_v2;
 pub mod cache;
 pub mod constructive_trace;
 pub mod content_hash;

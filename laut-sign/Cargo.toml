@@ -3,7 +3,12 @@ name = "laut-sign"
 version.workspace = true
 edition.workspace = true
 
+[features]
+experimental-bundle-v2 = ["dep:ed25519-dalek", "dep:serde_json_canonicalizer"]
+
 [dependencies]
+ed25519-dalek = { version = "2", features = ["pkcs8"], optional = true }
+serde_json_canonicalizer = { version = "0.4", optional = true }
 nix-compat = { workspace = true }
 laut-compat = { workspace = true }
 sha2 = { workspace = true }
