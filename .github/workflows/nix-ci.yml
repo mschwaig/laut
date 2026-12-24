@@ -86,6 +86,7 @@ jobs:
           - test: large-ca-verify
           - test: large-ia-verify
           - test: local-ca
+          - test: local-cache-ia
           - test: interop-ia-nixos-lix
           - test: interop-ia-nixos-dix
           - test: interop-ia-ubuntu-nix
