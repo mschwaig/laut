@@ -297,8 +297,17 @@ Under `Threshold(1, [KeyLegacy(cache), Threshold(2, [Key(alice), Key(bob)])])`:
   untrusted `{alice}` leaves `{cache, bob}`, where `cache`'s `lib_good` does
   not link to `bob`'s `app(lib: lib_evil)`. Verification fails.
 
-In the concrete configuration `key_legacy` uses Ed25519, while `key` and
-`generated` use ML-DSA-65. Nix signs the IA store path, NAR hash, size and
+The abstract trust model permits the same key to appear once as `KeyLegacy`
+and once as `Key` in a stricter sub-model. Both leaves represent one signer.
+This allows a cache operator to retain an existing key during a migration if
+its signature algorithm remains trusted and both formats support it. Removing
+the `KeyLegacy` leaf then removes the shortcut while keeping the key in the
+stricter sub-model.
+
+Today's configuration cannot express that overlap: `key_legacy` uses Ed25519,
+while `key` and `generated` use ML-DSA-65.
+
+Nix signs the IA store path, NAR hash, size and
 references. For a cache claim, one configured cache key must authenticate
 all outputs requested from that derivation. Each runtime reference must
 also be signed by a configured cache key: an IA reference alone does not
