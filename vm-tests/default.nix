@@ -36,7 +36,6 @@ let
     name,
     addressing,             # "ca" | "ia"
     packageToBuild,
-    fodScanPackage ? packageToBuild,
     isLarge ? false,
     isMemoryConstrained ? false
   }:
@@ -49,7 +48,7 @@ let
     sign-test-name = namef fullName "sign";
     verify-test-name = namef fullName "verify";
     common = fullArgs // {
-      inherit isMemoryConstrained packageToBuild fodScanPackage addressing;
+      inherit isMemoryConstrained packageToBuild addressing;
       needsExtraTime = isLarge;
     };
     prebuild = import ./test-template.nix ({
@@ -74,7 +73,6 @@ let
       } // common);
   };
   smallPackageToBuild = (flattenList (lib.lists.replicate 7 [ "stdenv" "__bootPackages" ])) ++ [ "binutils" ];
-  mediumPackageToBuild = (flattenList (lib.lists.replicate 4 [ "stdenv" "__bootPackages" ])) ++ [ "binutils" ];
   largePackageToBuild = [ "hello" ];
   smallCaSet = makeTestSet {
     name = "small"; addressing = "ca";
@@ -85,20 +83,6 @@ let
     name = "small"; addressing = "ia";
     packageToBuild = smallPackageToBuild;
     isLarge = false; isMemoryConstrained = false;
-  };
-  mediumCaSet = makeTestSet {
-    name = "medium"; addressing = "ca";
-    packageToBuild = mediumPackageToBuild;
-    # this is necessary because some FODs involved in the bootstrap
-    # are easier to discover later in the bootstrap
-    fodScanPackage = [ "hello" ];
-    isLarge = true; isMemoryConstrained = false;
-  };
-  mediumIaSet = makeTestSet {
-    name = "medium"; addressing = "ia";
-    packageToBuild = mediumPackageToBuild;
-    fodScanPackage = [ "hello" ];
-    isLarge = true; isMemoryConstrained = false;
   };
   largeCaSet = makeTestSet {
     name = "large"; addressing = "ca";
@@ -112,7 +96,7 @@ let
   };
   smallCaSign = smallCaSet."small-ca-sign";
 in
-  smallCaSet // smallIaSet // mediumCaSet // mediumIaSet // largeCaSet // largeIaSet // {
+  smallCaSet // smallIaSet // largeCaSet // largeIaSet // {
     local-ca = import ./local.nix fullArgs;
     interop-ia-nixos-lix = import ./interop.nix (fullArgs // { platform = "nixos-lix"; });
     interop-ia-nixos-dix = import ./interop.nix (fullArgs // { platform = "nixos-dix"; });

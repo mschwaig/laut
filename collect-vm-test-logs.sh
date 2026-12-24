@@ -5,7 +5,7 @@
 #   ./collect-vm-test-logs.sh <test-name> [output-zip]
 #
 # Examples:
-#   ./collect-vm-test-logs.sh medium-ia-verify
+#   ./collect-vm-test-logs.sh small-ia-verify
 #   ./collect-vm-test-logs.sh large-ia-verify /tmp/my-diagnostics.zip
 #
 # Collects:
@@ -25,7 +25,7 @@ VERIFY_TEST="${VERIFY_TEST#checks.x86_64-linux.}"
 
 OUTPUT="${2:-$(pwd)/${VERIFY_TEST}-diagnostics.zip}"
 
-# Derive sign test name: "medium-ia-verify" -> "medium-ia-sign"
+# Derive sign test name: "small-ia-verify" -> "small-ia-sign"
 SIGN_TEST="${VERIFY_TEST/-verify/-sign}"
 
 TMPDIR=$(mktemp -d)

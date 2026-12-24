@@ -8,7 +8,6 @@
   pkgsCA,
   nixpkgs-swh,
   packageToBuild,
-  fodScanPackage ? packageToBuild,
   name,
   stage,
   prebuild ? null,
@@ -32,7 +31,7 @@ let
     patches = [ ../../patches/nixpkgs-swh/0001-make-find-tarballs.nix-return-drvs-and-be-pure.patch ];
   };
   findTarballFods = import (nixpkgs-swh-patched + "/scripts/find-tarballs.nix");
-  autoDiscoveredFods = findTarballFods { pkgs = pkgsIA; expr = lib.getAttrFromPath fodScanPackage pkgsIA; };
+  autoDiscoveredFods = findTarballFods { pkgs = pkgsIA; expr = lib.getAttrFromPath packageToBuild pkgsIA; };
 
   # FODs that find-tarballs never discovers (hidden in let-bindings
   # or behind inaccessible passthru paths).

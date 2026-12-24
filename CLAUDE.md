@@ -66,7 +66,7 @@ nix build .#laut .#laut-sign-only
 ```
 
 ### NixOS VM tests
-Each `{small,medium,large} × {ca,ia}` test has a `prebuild → sign → verify`
+Each `{small,large} × {ca,ia}` test has a `prebuild → sign → verify`
 chain. Requesting `verify` builds the earlier stages as needed. See
 `docs/vm-tests.md` for the VM layout and independent reference checks.
 ```bash

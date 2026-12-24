@@ -114,7 +114,6 @@ the same `nixpkgs-under-test` revision.
 | Target | What we build |
 | --- | --- |
 | `small` | `binutils` after following `stdenv.__bootPackages` seven times |
-| `medium` | `binutils` after following `stdenv.__bootPackages` four times |
 | `large` | `hello` |
 
 ### Reusing build results
