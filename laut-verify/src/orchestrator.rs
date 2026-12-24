@@ -21,7 +21,7 @@ use laut_sign::store_path;
 use crate::backend::{self, Backend};
 use crate::debug::DebugProbe;
 use crate::string_interner::{StringInterner, UDrv};
-use crate::trust_model::{self, TrustModelSpec, TrustedKey};
+use crate::trust_model::{self, TrustModelSpec, TrustedKeys};
 use crate::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation};
 use crate::verifier::{Facts, TrustModel, Verifier};
 
@@ -101,7 +101,7 @@ pub struct Orchestrator<B: Backend> {
     read_dbs: Vec<TraceDb>,
     user_db: TraceDb,
     /// Keys of the trust model's leaves, for signature verification.
-    trusted_keys: Vec<TrustedKey>,
+    trusted_keys: TrustedKeys,
     pub(crate) regime: Regime,
     debug_probe: Box<dyn DebugProbe>,
 
@@ -202,7 +202,7 @@ impl<B: Backend> Orchestrator<B> {
             }
         }
 
-        let _ = self.collect_resolutions(&root_udrv)?;
+        let _ = self.collect_resolutions(&root_udrv, &root_udrv.outputs)?;
 
         let candidates = collect_candidate_output_maps(&self.facts, self.expected_root);
         if candidates.is_empty() {

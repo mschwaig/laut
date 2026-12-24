@@ -7,6 +7,11 @@ from nixpkgs, including the entire build-time closure of `hello`.
 
 ## Local signing and verification
 
+[`local-cache-ia`](../vm-tests/local-cache-ia.nix) builds one local IA step
+using the pinned `iana-etc` as a build-only input. It imports the original
+cache.nixos.org signature from a checked-in narinfo using `nix store copy-sigs`
+so the test runs offline. Run `nix build -L .#checks.x86_64-linux.local-cache-ia`.
+
 For [`local-ca`](../vm-tests/local.nix) we wrote [two derivations](../vm-tests/chain.nix):
 
 - `recipient` writes `world` to a file.

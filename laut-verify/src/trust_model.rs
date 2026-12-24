@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use nix_compat::narinfo::VerifyingKey;
 use serde::Deserialize;
 
 use crate::string_interner::{KeyId, StringInterner};
@@ -64,13 +65,18 @@ pub struct TrustedKey {
     pub key: keyfiles::VerifyingKey,
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct TrustedKeys {
+    pub dsse: Vec<TrustedKey>,
+    pub legacy: Vec<(KeyId, VerifyingKey)>,
+}
+
 /// Resolve a [`TrustModelSpec`] into a validated [`TrustModel`], interning
-/// each leaf's kid. Also returns one [`TrustedKey`] per distinct laut key
-/// for DSSE verification.
+/// each leaf's kid and separating DSSE keys from Nix cache keys.
 pub fn resolve_spec(
     spec: &TrustModelSpec,
     interner: &mut StringInterner,
-) -> Result<(TrustModel, Vec<TrustedKey>), Error> {
+) -> Result<(TrustModel, TrustedKeys), Error> {
     resolve_validated(spec, interner, true)
 }
 
@@ -85,10 +91,10 @@ fn resolve_validated(
     spec: &TrustModelSpec,
     interner: &mut StringInterner,
     read_generated: bool,
-) -> Result<(TrustModel, Vec<TrustedKey>), Error> {
+) -> Result<(TrustModel, TrustedKeys), Error> {
     let mut resolver = Resolver {
         interner,
-        keys: Vec::new(),
+        keys: TrustedKeys::default(),
         read_generated,
     };
     let model = resolver.resolve(spec)?;
@@ -98,7 +104,7 @@ fn resolve_validated(
 
 struct Resolver<'a> {
     interner: &'a mut StringInterner,
-    keys: Vec<TrustedKey>,
+    keys: TrustedKeys,
     read_generated: bool,
 }
 
@@ -107,11 +113,13 @@ impl Resolver<'_> {
         Ok(match spec {
             TrustModelSpec::Key { key } => TrustModel::Key(self.resolve_key(key)?),
             TrustModelSpec::KeyLegacy { key_legacy } => {
-                let key = nix_compat::narinfo::VerifyingKey::parse(key_legacy.trim())?;
+                let key = VerifyingKey::parse(key_legacy.trim())?;
                 // Nix key names are aliases. Count the same key material only once,
                 // and keep it out of the DSSE verification key set.
                 let material = data_encoding::BASE64.encode(key.verifying_key().as_bytes());
-                TrustModel::KeyLegacy(self.interner.key(&format!("ed25519:{material}")))
+                let id = self.interner.key(&format!("ed25519:{material}"));
+                self.keys.legacy.push((id, key));
+                TrustModel::KeyLegacy(id)
             }
             TrustModelSpec::Generated { generated } if self.read_generated => {
                 let path = keyfiles::public_key_path(generated);
@@ -139,8 +147,8 @@ impl Resolver<'_> {
         };
         let key = keyfiles::parse_public_key(spec).map_err(invalid)?;
         let kid = keyfiles::key_id(&key).map_err(invalid)?;
-        if !self.keys.iter().any(|k| k.kid == kid) {
-            self.keys.push(TrustedKey {
+        if !self.keys.dsse.iter().any(|k| k.kid == kid) {
+            self.keys.dsse.push(TrustedKey {
                 kid: kid.clone(),
                 key,
             });
@@ -220,7 +228,8 @@ mod tests {
         };
         let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
         assert!(matches!(tm, TrustModel::Threshold(1, _)));
-        assert_eq!(keys.len(), 1);
+        assert_eq!(keys.dsse.len(), 1);
+        assert_eq!(keys.legacy.len(), 1);
     }
 
     #[test]

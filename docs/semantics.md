@@ -297,10 +297,14 @@ Under `Threshold(1, [KeyLegacy(cache), Threshold(2, [Key(alice), Key(bob)])])`:
   untrusted `{alice}` leaves `{cache, bob}`, where `cache`'s `lib_good` does
   not link to `bob`'s `app(lib: lib_evil)`. Verification fails.
 
-The same key may appear in both a `KeyLegacy` leaf and a `Key` leaf in the
-stricter sub-model so a signer can migrate without switching keys. While
-`KeyLegacy(cache)` is present at the top level, `{cache}` is trusted on its
-own; once `KeyLegacy(cache)` is removed, only the stricter sub-model remains.
+In the concrete configuration `key_legacy` uses Ed25519, while `key` and
+`generated` use ML-DSA-65. Nix signs the IA store path, NAR hash, size and
+references. For a cache claim, one configured cache key must authenticate
+all outputs requested from that derivation. Each runtime reference must
+also be signed by a configured cache key: an IA reference alone does not
+identify its contents. The verifier checks the local NARs and computes the
+synthetic CA paths that downstream laut statements use. A missing cache
+claim leaves the ordinary laut trace check in effect.
 
 ## Implementation
 
