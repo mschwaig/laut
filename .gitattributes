@@ -1,1 +1,3 @@
 tests/data/traces/nix-ca-rdrv/* linguist-generated=true
+# Unified diffs use a single space for an empty context line.
+nix/rewriting-sink-positions.patch whitespace=-blank-at-eol

@@ -15,13 +15,16 @@
       url = "github:applicative-systems/nix-and-match";
       flake = false;
     };
+    nix-seeded = {
+      url = "github:mschwaig/nix/40ab933003b7f0bc9fd9270fd95aca2d2dc34c24";
+    };
     bombon = {
       url = "github:nikstur/bombon";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-under-test, nix-and-match, bombon }@inputs:
+  outputs = { self, nixpkgs, nixpkgs-under-test, nix-and-match, nix-seeded, bombon }@inputs:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -46,10 +49,33 @@
       '';
 
       scope = pkgs.callPackage ./default.nix { nixpkgs = null; };
+      # Patch the component scope so the CLI and its libraries share the fix.
+      # Keep this Nix revision's own dependency set (not the infra nixpkgs).
+      seededPkgs = import nix-seeded.inputs.nixpkgs {
+        inherit system;
+        overlays = [ nix-seeded.overlays.internal ];
+      };
+      seededPatch = ./nix/rewriting-sink-positions.patch;
+      seededComponents = seededPkgs.nixComponents2.appendPatches [ seededPatch ];
+      nixSeededPackage = seededComponents.nix-cli;
+      nixSeededPatches = [ {
+        name = "rewriting-sink-positions.patch";
+        sha256 = builtins.hashFile "sha256" seededPatch;
+      } ];
+      caIdentityProbe = scope.laut-sign-only.overrideAttrs (old: {
+        pname = "laut-ca-identity-probe";
+        cargoBuildFlags = [ "--no-default-features" "--package" "laut-sign" "--example" "ca_identity_probe" ];
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/examples/ca_identity_probe $out/bin/ca_identity_probe
+          runHook postInstall
+        '';
+      });
     in {
       packages.${system} = {
         inherit nix nix-vsbom test-drv-json;
         inherit (scope) laut laut-sign-only;
+        nix-seeded = nixSeededPackage;
         default = scope.laut;
       };
 
@@ -58,6 +84,14 @@
           inherit pkgs nixpkgs-under-test nix-and-match;
           inherit (scope) laut;
         }) // {
+          nix-seeded-store = seededComponents.nix-store-tests.tests.run;
+          small-ca-oracle = import ./vm-tests/small-ca-oracle.nix {
+            inherit pkgs system;
+            nixPackage = nixSeededPackage;
+            nixRevision = nix-seeded.rev;
+            patches = nixSeededPatches;
+            probe = caIdentityProbe;
+          };
           rust-tests = scope.laut.override { with-tests = true; };
         };
 

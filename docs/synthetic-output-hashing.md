@@ -52,7 +52,8 @@ and occurrence order are irrelevant to the set, but every occurrence still
 matters to the bytes. A dependency found only in a child name contributes to
 `D(p)`. Preserve external hashes in names. For self references, the modulo
 hash commits to positions throughout the NAR, including child names. These
-positions must therefore also receive the final self hash.
+positions must therefore also receive the final self hash. See the
+[conversion matrix](ia-rewrite.md#conversion-matrix).
 
 Use **only file bytes and symlink targets** for external substitution. Compute
 matches on the original fields, then replace all non-self matches `h(q)` by
@@ -155,7 +156,7 @@ self masking together within each range, recording absolute offsets. Pass 2
 matches the original filesystem fields during ingestion instead, inserting the
 final self hash. This also avoids representing a masked symlink target with
 NUL bytes in castore. Rescanning after external substitution was **not**
-equivalent: a replacement can introduce a match that was absent in the input.
+equivalent: see the [63-byte counterexample](ia-rewrite.md#a-self-match-created-by-substitution).
 
 **Implementation obligations.** Show that candidate construction agrees at
 both ends, scanning and rewriting implement the same field-local selection,
@@ -204,7 +205,8 @@ in `R`.
 
 The [Rust regression](../laut-sign/src/ia_closure.rs) checks the path and
 final NAR vectors with `cargo test -p laut-sign independent_regular_file_vectors`.
-It uses temporary files and a precomputed leaf memo entry.
+It uses temporary files and a precomputed leaf memo entry; the [closure
+experiment](ia-rewrite.md) exercises the complete walker on real store paths.
 
 ### Directory vector: one empty file named after its output
 
