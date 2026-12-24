@@ -77,16 +77,6 @@ pub fn verify_resolved_trace_signature(
         if statement::nix_input_hash(&statement) != Some(input_hash) {
             return None;
         }
-        // The format does not require these schemes. This reasoner does:
-        // decline the whole atomic claim rather than dropping an output.
-        if statement["subject"]
-            .as_array()
-            .expect("validated subjects")
-            .iter()
-            .any(|subject| statement::nix_output_path(subject).is_none())
-        {
-            return None;
-        }
         return Some((statement, trusted.kid.clone()));
     }
     None
@@ -190,118 +180,16 @@ mod tests {
     }
 
     #[test]
-    fn identity_selection_gates_whole_claims_not_authentication() {
-        use statement::{NIX_CA_STORE_PATH, NIX_RESOLVED_INPUT};
-
+    fn nix_ca_rdrv_must_match_cache_key_even_if_another_scheme_matches() {
         let key = SigningKey::from_seed(&[7; 32].into());
         let hash = "0".repeat(32);
-        let path = format!("/nix/store/{hash}-test");
-        let trusted = trusted_entry(&key);
-        let original = claim(&key, &hash, false);
-        let input = json!({NIX_RESOLVED_INPUT: hash});
-        let output = json!({"name": "out", "digest": {NIX_CA_STORE_PATH: path}});
-        let unknown_output = json!({"name": "dev", "digest": {"future-store-path": path}});
-        let malformed_output = json!({
-            "name": "dev",
-            "digest": {NIX_CA_STORE_PATH: "relative/path", "future-store-path": path},
-        });
-        let cases = [
-            (
-                "store path alone, no mediaType",
-                input.clone(),
-                json!([output]),
-                true,
-            ),
-            (
-                "alternative identities only",
-                json!({"future-input": hash}),
-                json!([unknown_output]),
-                false,
-            ),
-            (
-                "input values do not match across schemes",
-                json!({"future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "output values do not match across schemes",
-                input.clone(),
-                json!([unknown_output]),
-                false,
-            ),
-            (
-                "selected input must match cache key",
-                json!({NIX_RESOLVED_INPUT: "1".repeat(32), "future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "selected input must be valid base32",
-                json!({NIX_RESOLVED_INPUT: "e".repeat(32), "future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "selected input must have current length",
-                json!({NIX_RESOLVED_INPUT: "0".repeat(31), "future-input": hash}),
-                json!([output]),
-                false,
-            ),
-            (
-                "selected path must be absolute",
-                input.clone(),
-                json!([malformed_output]),
-                false,
-            ),
-            (
-                "selected path must be a store path",
-                input.clone(),
-                json!([{"name": "out", "digest": {NIX_CA_STORE_PATH: format!("/tmp/{hash}-test"), "future-store-path": path}}]),
-                false,
-            ),
-            (
-                "unknown output last rejects whole claim",
-                input.clone(),
-                json!([output, unknown_output]),
-                false,
-            ),
-            (
-                "unknown output first rejects whole claim",
-                input.clone(),
-                json!([unknown_output, output]),
-                false,
-            ),
-            (
-                "malformed output last rejects whole claim",
-                input.clone(),
-                json!([output, malformed_output]),
-                false,
-            ),
-            (
-                "malformed output first rejects whole claim",
-                input.clone(),
-                json!([malformed_output, output]),
-                false,
-            ),
-        ];
-        for (label, input, subjects, admitted) in cases {
-            let mut statement = original.clone();
-            statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"] =
-                input;
-            statement["subject"] = subjects;
-            let signed = DsseEnvelope::sign(&statement, &key).unwrap();
-            assert_eq!(
-                signed.verify(&key.verifying_key()).unwrap(),
-                statement,
-                "{label}"
-            );
-            let claim = verify_resolved_trace_signature(
-                &hash,
-                &serde_json::to_string(&signed).unwrap(),
-                &trusted,
-            );
-            assert_eq!(claim.is_some(), admitted, "{label}");
-        }
+        let mut statement = claim(&key, &"1".repeat(32), false);
+        statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"]
+            ["future-input"] = json!(hash);
+        let signed = DsseEnvelope::sign(&statement, &key).unwrap();
+        let serialized = serde_json::to_string(&signed).unwrap();
+        assert!(
+            verify_resolved_trace_signature(&hash, &serialized, &trusted_entry(&key)).is_none()
+        );
     }
 }

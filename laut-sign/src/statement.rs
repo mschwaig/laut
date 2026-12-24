@@ -58,9 +58,9 @@ pub fn from_ia(statement: &Value) -> bool {
     build_type(statement) == Some(IA_BUILD_TYPE)
 }
 
-/// Validate the envelope-agnostic in-toto/SLSA statement structure without
-/// binding `builder.id` to a specific managed signing key or imposing a
-/// consumer's feature policy.
+/// Validate the statement structure and the Nix identifiers laut relies on.
+/// The build types themselves leave the choice of identifier schemes open.
+/// Builder key binding and feature policy are checked separately.
 pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     let invalid = || Error::Invalid("statement does not match laut's SLSA v1 profile");
     if s["_type"] != STATEMENT_TYPE || s["predicateType"] != PREDICATE_TYPE {
@@ -89,6 +89,7 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
         }
     }
     validate_identity_resource(params.get("resolvedInput").ok_or_else(invalid)?)?;
+    nix_input_hash(s).ok_or(Error::Invalid("missing or invalid nix-ca-rdrv"))?;
     let run = &s["predicate"]["runDetails"];
     if run["builder"]["id"].as_str().is_none_or(|id| id.is_empty()) {
         return Err(invalid());
@@ -119,6 +120,13 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     let mut names = HashSet::new();
     for subject in subjects {
         validate_identity_resource(subject)?;
+        nix_output_path(subject).ok_or(Error::Invalid("missing or invalid nix-ca-store-path"))?;
+        let nar = subject["digest"][NIX_NAR_SHA256]
+            .as_str()
+            .unwrap_or_default();
+        if nar.len() != 64 || data_encoding::HEXLOWER.decode(nar.as_bytes()).is_err() {
+            return Err(Error::Invalid("missing or invalid nix-nar-sha256"));
+        }
         let name = subject["name"].as_str().ok_or_else(invalid)?;
         if name.is_empty() || !names.insert(name) {
             return Err(invalid());
