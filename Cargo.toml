@@ -11,8 +11,8 @@ version = "0.4.0"
 edition = "2024"
 
 [workspace.dependencies]
-nix-compat = { git = "https://github.com/mschwaig/snix", branch = "fanfic", package = "nix-compat" }
-laut-compat = { git = "https://github.com/mschwaig/snix", branch = "fanfic", package = "laut-compat" }
+nix-compat = { git = "https://github.com/mschwaig/snix", rev = "0c2bbdcd6da0c2756b326f3890d85655fba9212a", package = "nix-compat" }
+laut-compat = { git = "https://github.com/mschwaig/snix", rev = "0c2bbdcd6da0c2756b326f3890d85655fba9212a", package = "laut-compat" }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 ml-dsa = "0.1"
 pkcs8 = { version = "0.11", features = ["pem"] }
