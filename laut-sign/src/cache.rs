@@ -11,7 +11,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// Top-level directory inside binary caches holding laut signature collections.
+/// Use the project name so users browsing a shared Nix cache can identify laut’s data.
 pub const CACHE_PREFIX: &str = "laut";
 
 #[derive(Debug, thiserror::Error)]

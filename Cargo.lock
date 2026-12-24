@@ -1669,6 +1669,7 @@ dependencies = [
 name = "laut-verify"
 version = "0.4.0"
 dependencies = [
+ "data-encoding",
  "laut-sign",
  "ml-dsa",
  "nix-compat",

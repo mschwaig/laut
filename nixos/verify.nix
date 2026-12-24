@@ -97,11 +97,14 @@ in
       '';
       description = ''
         Trust model: a `{ key = "ML-DSA-65 public key PEM"; }` leaf, a
-        `{ key_legacy = "ML-DSA-65 public key PEM"; }` leaf (only as a direct child of a
-        top-level `threshold = 1`), a `{ generated = true; }` leaf (the key
+        `{ generated = true; }` leaf (the key
         `services.laut.sign` generated on this host), or
-        `{ threshold = n; of = [ ... ]; }`. Each key may appear in at most
-        one `key` and one `key_legacy` leaf.
+        `{ threshold = n; of = [ ... ]; }`. Each key may appear only once.
+
+        `{ key_legacy = "name:base64"; }` is reserved for Nix cache
+        signatures and takes a Nix Ed25519 public key. It is only allowed
+        directly under a top-level `threshold = 1`. The verifier does not
+        yet read Nix cache signatures.
 
         The default trusts only this host's own builds, so enabling both
         `services.laut.sign` and `services.laut.verify` works without

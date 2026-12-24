@@ -47,19 +47,6 @@ If you do something that's inspired by this project, please give me a
 shoutout — it helps me demonstrate the relevance of this work in an academic
 context.
 
-### Trace format and migration
-
-Each build produces one [SLSA provenance statement](docs/slsa-provenance-v1.md)
-in a plain DSSE v1 envelope signed with ML-DSA-65. Caches collect envelopes as
-JSON Lines at `laut/nix-ca-rdrv/<input-hash>`.
-
-This replaces JWS and Nix-format trace keys. Generate a new key with
-`laut generate-key PATH` (seed-only PKCS#8 PEM), distribute `PATH.public`
-(SPKI PEM), update the trust model and rebuild to publish fresh evidence.
-Existing keys are never overwritten. For a generated host key, move the old
-key pair aside before starting the new keygen service. Old database entries
-are ignored. Configure Nix narinfo signing separately from laut trace signing.
-
 ### How can I use it
 
 `laut` ships as two things: a CLI tool and a NixOS module.
@@ -184,25 +171,12 @@ Some canonical shapes:
     }
   ];
 }
-
-# Legacy cache fallback: trust a cache's word OR require the stricter model
-{ threshold = 1; of = [
-    { key_legacy = builtins.readFile ./cache.public; }
-    { threshold = 2; of = [
-        { key = builtins.readFile ./builderA.public; }
-        { key = builtins.readFile ./builderB.public; }
-      ];
-    }
-  ];
-}
 ```
 
-`key_legacy` marks a key that short-circuits upstream verification at the
-point where it signs — useful for trusting an existing cache "as-is". It is
-only permitted as a direct child of a top-level `threshold = 1` (an OR at the
-root of the model). A key may appear once as `key_legacy` and once as `key`,
-so a signer can move from legacy to laut trust without
-switching keys.
+`key_legacy` is reserved for Nix cache signatures. It accepts an Ed25519
+public key in Nix's `name:base64` format as a direct child of a top-level
+`threshold = 1`. The verifier currently reads only laut traces, so a legacy
+key cannot yet satisfy the threshold.
 
 The verification semantics are defined in
 [docs/semantics.md](docs/semantics.md).

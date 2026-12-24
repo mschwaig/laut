@@ -3,12 +3,6 @@
 //! The trust model is the `trust_model` field of the verify config file (see
 //! [`crate::config`]). It deserializes into [`TrustModelSpec`], which is then
 //! resolved into a [`TrustModel`] the verifier understands.
-//!
-//! `key` and `key_legacy` carry ML-DSA-65 public keys in SPKI PEM.
-//! The identity of a signer is the SHA-256 fingerprint of its DER SPKI.
-//! `generated` names the secret key `laut generate-key` created on this host
-//! (the only key not known when the config is written); its public half is
-//! read at resolution time and it then counts as a plain `key`.
 //! [`check_spec`] validates a spec without reading generated keys.
 
 use std::path::PathBuf;
@@ -27,6 +21,8 @@ pub enum Error {
         #[source]
         source: keyfiles::Error,
     },
+    #[error("invalid Nix Ed25519 public key (expected 'name:base64'): {0}")]
+    InvalidLegacyKey(#[from] nix_compat::narinfo::VerifyingKeyError),
     #[error("trust model validation: {0}")]
     Validation(String),
     #[error("reading generated public key {path:?}: {source}")]
@@ -38,7 +34,7 @@ pub enum Error {
 }
 
 /// A declarative trust-model spec, isomorphic to [`TrustModel`] but with
-/// keys expressed as `ML-DSA-65 SPKI PEM` strings instead of interned
+/// keys expressed as strings instead of interned
 /// [`KeyId`]s. Unknown fields are rejected so e.g. `{key, of}` doesn't
 /// silently parse as a single key.
 #[derive(Debug, Clone, Deserialize)]
@@ -69,8 +65,8 @@ pub struct TrustedKey {
 }
 
 /// Resolve a [`TrustModelSpec`] into a validated [`TrustModel`], interning
-/// each leaf's kid. Also returns one [`TrustedKey`] per distinct key for
-/// signature verification.
+/// each leaf's kid. Also returns one [`TrustedKey`] per distinct laut key
+/// for DSSE verification.
 pub fn resolve_spec(
     spec: &TrustModelSpec,
     interner: &mut StringInterner,
@@ -111,7 +107,11 @@ impl Resolver<'_> {
         Ok(match spec {
             TrustModelSpec::Key { key } => TrustModel::Key(self.resolve_key(key)?),
             TrustModelSpec::KeyLegacy { key_legacy } => {
-                TrustModel::KeyLegacy(self.resolve_key(key_legacy)?)
+                let key = nix_compat::narinfo::VerifyingKey::parse(key_legacy.trim())?;
+                // Nix key names are aliases. Count the same key material only once,
+                // and keep it out of the DSSE verification key set.
+                let material = data_encoding::BASE64.encode(key.verifying_key().as_bytes());
+                TrustModel::KeyLegacy(self.interner.key(&format!("ed25519:{material}")))
             }
             TrustModelSpec::Generated { generated } if self.read_generated => {
                 let path = keyfiles::public_key_path(generated);
@@ -163,6 +163,8 @@ mod tests {
         (dir, secret, public)
     }
 
+    const NIX_KEY: &str = "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI=";
+
     fn key_spec(seed: &[u8; 32]) -> String {
         use ml_dsa::Keypair;
         use pkcs8::EncodePublicKey;
@@ -209,15 +211,16 @@ mod tests {
             threshold: 1,
             of: vec![
                 TrustModelSpec::KeyLegacy {
-                    key_legacy: key_spec(&[3u8; 32]),
+                    key_legacy: NIX_KEY.into(),
                 },
                 TrustModelSpec::Key {
                     key: key_spec(&[4u8; 32]),
                 },
             ],
         };
-        let (tm, _) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
+        let (tm, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
         assert!(matches!(tm, TrustModel::Threshold(1, _)));
+        assert_eq!(keys.len(), 1);
     }
 
     #[test]
@@ -227,7 +230,7 @@ mod tests {
             of: vec![TrustModelSpec::Threshold {
                 threshold: 1,
                 of: vec![TrustModelSpec::KeyLegacy {
-                    key_legacy: key_spec(&[3u8; 32]),
+                    key_legacy: NIX_KEY.into(),
                 }],
             }],
         };
@@ -273,32 +276,23 @@ mod tests {
         }
     }
 
-    /// A signer migrating from legacy to laut trust keeps its key: one
-    /// `key_legacy` and one `key` leaf with the same material resolve to one
-    /// trusted key.
     #[test]
-    fn same_key_as_legacy_and_key_resolves() {
-        let spec = TrustModelSpec::Threshold {
-            threshold: 1,
-            of: vec![
-                TrustModelSpec::KeyLegacy {
-                    key_legacy: key_spec(&[1u8; 32]),
-                },
-                TrustModelSpec::Threshold {
-                    threshold: 2,
-                    of: vec![
-                        TrustModelSpec::Key {
-                            key: key_spec(&[1u8; 32]),
-                        },
-                        TrustModelSpec::Key {
-                            key: key_spec(&[2u8; 32]),
-                        },
-                    ],
-                },
-            ],
+    fn legacy_rejects_laut_keys_and_duplicate_nix_key_aliases() {
+        let legacy = |key_legacy| TrustModelSpec::KeyLegacy { key_legacy };
+        let check_pair = |second| {
+            check_spec(&TrustModelSpec::Threshold {
+                threshold: 1,
+                of: vec![legacy(NIX_KEY.into()), legacy(second)],
+            })
         };
-        let (_, keys) = resolve_spec(&spec, &mut StringInterner::new()).unwrap();
-        assert_eq!(keys.len(), 2);
+        assert!(matches!(
+            check_pair(key_spec(&[1; 32])),
+            Err(Error::InvalidLegacyKey(_))
+        ));
+        assert!(matches!(
+            check_pair(NIX_KEY.replace("builderA", "alias")),
+            Err(Error::Validation(_))
+        ));
     }
 
     /// Signer sets are u64 bitmasks in the verifier.
