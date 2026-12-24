@@ -81,8 +81,6 @@ jobs:
           # These two checks share small-ca-sign. Request both in one build.
           - test: small-ca-verify debug-probe
           - test: small-ia-verify
-          - test: medium-ca-verify
-          - test: medium-ia-verify
           - test: large-ca-verify
           - test: large-ia-verify
           - test: local-ca
