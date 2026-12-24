@@ -90,18 +90,21 @@ in
         {
           threshold = 2;
           of = [
-            { key = "builderA:diZIhvLSthXHFH+qz5dY/Fegz/u7Z+8aMekjrabc+fI="; }
-            { key = "builderB:Dwxy6SpfvApt2NHfA8luc1Lj6sobZoX99epUTo3im6M="; }
+            { key = builtins.readFile ./builderA.public; }
+            { key = builtins.readFile ./builderB.public; }
           ];
         }
       '';
       description = ''
-        Trust model: a `{ key = "name:base64"; }` leaf, a
-        `{ key_legacy = "name:base64"; }` leaf (only as a direct child of a
-        top-level `threshold = 1`), a `{ generated = true; }` leaf (the key
+        Trust model: a `{ key = "ML-DSA-65 public key PEM"; }` leaf, a
+        `{ generated = true; }` leaf (the key
         `services.laut.sign` generated on this host), or
-        `{ threshold = n; of = [ ... ]; }`. Each key may appear in at most
-        one `key` and one `key_legacy` leaf, under the same name.
+        `{ threshold = n; of = [ ... ]; }`. Each key may appear only once.
+
+        `{ key_legacy = "name:base64"; }` is reserved for Nix cache
+        signatures and takes a Nix Ed25519 public key. It is only allowed
+        directly under a top-level `threshold = 1`. The verifier does not
+        yet read Nix cache signatures.
 
         The default trusts only this host's own builds, so enabling both
         `services.laut.sign` and `services.laut.verify` works without
@@ -121,7 +124,7 @@ in
       }
       {
         assertion = !(hasGenerated cfg.trustModel) || (signEnabled && signCfg.secretKeyFile == null);
-        message = "services.laut.verify.trustModel: a `generated` leaf needs `services.laut.sign` enabled on this host without `secretKeyFile`. For a provided key, use `{ key = \"name:base64-public-key\"; }`.";
+        message = "services.laut.verify.trustModel: a `generated` leaf needs `services.laut.sign` enabled on this host without `secretKeyFile`. For a provided key, use `{ key = \"ML-DSA-65 public key PEM\"; }`.";
       }
     ];
 

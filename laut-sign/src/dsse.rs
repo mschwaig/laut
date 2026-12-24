@@ -1,5 +1,5 @@
 //! DSSE v1: sign the exact in-toto payload bytes with pure ML-DSA-65.
-use crate::mldsa::{SigningKey, VerifyingKey, builder_id, key_id};
+use crate::keyfiles::{SigningKey, VerifyingKey, builder_id, key_id};
 use crate::statement::validate_statement_structure;
 use base64::{
     Engine as _, alphabet,
@@ -26,7 +26,7 @@ pub enum Error {
     #[error("base64: {0}")]
     Base64(#[from] base64::DecodeError),
     #[error("key/signature: {0}")]
-    Key(#[from] crate::mldsa::Error),
+    Key(#[from] crate::keyfiles::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,30 +319,43 @@ mod tests {
     }
 
     #[test]
-    fn identity_resources_do_not_require_any_current_scheme() {
+    fn laut_requires_nix_identifiers_for_the_input_and_every_output() {
         let (key, envelope) = fixture();
         let mut statement = envelope.verify(&key.verifying_key()).unwrap();
-        statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"] =
-            json!({"digest": {"future-request": "request-reference"}});
-        statement["subject"] = json!([{
-            "name": "out", "digest": {"future-output": "output-reference"}
-        }]);
+        let digest = &mut statement["subject"][0]["digest"];
+        digest.as_object_mut().unwrap().remove(SNIX_CASTORE_ENTRY);
+        let mut dev = statement["subject"][0].clone();
+        dev["name"] = json!("dev");
+        statement["subject"].as_array_mut().unwrap().push(dev);
         let signed = DsseEnvelope::sign(&statement, &key).unwrap();
         assert_eq!(signed.verify(&key.verifying_key()).unwrap(), statement);
-        assert!(nix_input_hash(&statement).is_none());
-        assert!(nix_output_path(&statement["subject"][0]).is_none());
 
-        let original = envelope.verify(&key.verifying_key()).unwrap();
-        for scheme in [NIX_CA_STORE_PATH, NIX_NAR_SHA256, SNIX_CASTORE_ENTRY] {
-            statement["subject"][0]["digest"] =
-                json!({scheme: original["subject"][0]["digest"][scheme]});
-            assert_eq!(
-                DsseEnvelope::sign(&statement, &key)
-                    .unwrap()
-                    .verify(&key.verifying_key())
-                    .unwrap(),
-                statement
-            );
+        for (resource, scheme, malformed) in [
+            (
+                "/predicate/buildDefinition/externalParameters/resolvedInput",
+                NIX_RESOLVED_INPUT,
+                "e".repeat(32),
+            ),
+            (
+                "/predicate/buildDefinition/externalParameters/resolvedInput",
+                NIX_RESOLVED_INPUT,
+                "0".repeat(31),
+            ),
+            ("/subject/0", NIX_CA_STORE_PATH, "relative/path".into()),
+            (
+                "/subject/1",
+                NIX_CA_STORE_PATH,
+                format!("/tmp/{}-test", "0".repeat(32)),
+            ),
+            ("/subject/1", NIX_NAR_SHA256, "A".repeat(64)),
+            ("/subject/0", NIX_NAR_SHA256, "0".repeat(63)),
+        ] {
+            let mut bad = statement.clone();
+            let digest = &mut bad.pointer_mut(resource).unwrap()["digest"];
+            digest["future-id"] = digest.as_object_mut().unwrap().remove(scheme).unwrap();
+            assert!(DsseEnvelope::sign(&bad, &key).is_err(), "missing {scheme}");
+            bad.pointer_mut(resource).unwrap()["digest"][scheme] = json!(malformed);
+            assert!(DsseEnvelope::sign(&bad, &key).is_err(), "invalid {scheme}");
         }
     }
 

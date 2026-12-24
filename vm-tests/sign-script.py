@@ -16,7 +16,7 @@ cache.forward_port(9000, 9000)
 cache.wait_for_unit("http-cache-server")
 cache.wait_for_open_port(cachePort)
 
-cache.succeed("mkdir -p /var/lib/cache/traces /var/lib/cache/nar")
+cache.succeed("mkdir -p /var/lib/cache/laut /var/lib/cache/nar")
 cache.succeed("echo 'StoreDir: /nix/store' > /var/lib/cache/nix-cache-info")
 cache.succeed("echo 'WantMassQuery: 0' >> /var/lib/cache/nix-cache-info")
 cache.succeed("echo 'Priority: 30' >> /var/lib/cache/nix-cache-info")
@@ -44,7 +44,7 @@ def build_and_upload(builder):
   builder.succeed(
       f"nix build -f '{nixpkgs_attr}' {packageToBuild} --no-substitute "
       "--builders 'ssh-ng://localhost?remote-store=/prebuilt - - 1 1 big-parallel,ca-derivations' "
-      "--secret-key-files /etc/nix/private-key -L"
+      "-L"
   )
 
 if isMemoryConstrained:
