@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::backend::Backend;
 use crate::debug::LocalWitness;
-use crate::string_interner::{ContentHash, OutputName, UDrv};
+use crate::string_interner::{ContentHash, KeyId, OutputName, UDrv};
 use crate::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation, UnresolvedOutput};
 
 use super::{Error, Orchestrator, Regime};
@@ -16,7 +16,23 @@ impl<B: Backend> Orchestrator<B> {
     pub(super) fn collect_resolutions(
         &mut self,
         udrv: &Arc<UnresolvedDerivation>,
+        required: &BTreeMap<String, UnresolvedOutput>,
     ) -> Result<Vec<TrustlesslyResolvedDerivation>, Error> {
+        // Nix signs individual IA paths, not a resolved derivation. Different
+        // parents may require different subsets of a multi-output package.
+        if self.regime == Regime::Ia && !udrv.is_fixed_output && !self.trusted_keys.legacy.is_empty() {
+            // Keep terminal claims disjoint from DSSE resolved-input hashes.
+            let names = required.keys().map(String::as_str).collect::<Vec<_>>();
+            let id = format!("legacy:{}:{}", udrv.drv_path, names.join(","));
+            if !self.resolutions_memo.contains_key(&id) {
+                let result = self.legacy_resolution(udrv, required, &id)?;
+                self.resolutions_memo.insert(id.clone(), result.into_iter().collect());
+            }
+            let cached = &self.resolutions_memo[&id];
+            if !cached.is_empty() {
+                return Ok(cached.clone());
+            }
+        }
         if let Some(existing) = self.resolutions_memo.get(&udrv.drv_path) {
             return Ok(existing.clone());
         }
@@ -53,7 +69,7 @@ impl<B: Backend> Orchestrator<B> {
         let mut dep_resolutions: Vec<(Arc<UnresolvedDerivation>, Vec<TrustlesslyResolvedDerivation>)> =
             Vec::with_capacity(udrv.inputs.len());
         for input in &udrv.inputs {
-            let child = self.collect_resolutions(&input.derivation)?;
+            let child = self.collect_resolutions(&input.derivation, &input.inputs)?;
             if child.is_empty() {
                 self.resolutions_memo
                     .insert(udrv.drv_path.clone(), Vec::new());
@@ -134,7 +150,8 @@ impl<B: Backend> Orchestrator<B> {
                 if !consistent {
                     continue;
                 }
-                self.add_claim_to_facts(&ct_input_hash, &kid, &outputs);
+                let signer = self.interner.key(&kid);
+                self.add_claim_to_facts(&ct_input_hash, signer, &outputs);
 
                 let dedup_key = format!(
                     "{}:{}",
@@ -163,6 +180,44 @@ impl<B: Backend> Orchestrator<B> {
         self.resolutions_memo
             .insert(udrv.drv_path.clone(), plausible.clone());
         Ok(plausible)
+    }
+
+    fn legacy_resolution(
+        &mut self,
+        udrv: &Arc<UnresolvedDerivation>,
+        required: &BTreeMap<String, UnresolvedOutput>,
+        id: &str,
+    ) -> Result<Option<TrustlesslyResolvedDerivation>, Error> {
+        let paths: Vec<_> = required.values()
+            .map(|o| o.unresolved_path.as_str())
+            .collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let signers = self.backend.cache_signers(&paths, &self.trusted_keys.legacy)?;
+        if signers.is_empty() {
+            return Ok(None);
+        }
+
+        // A local build consumes synthetic CA identities, even for build-only
+        // inputs outside the root's runtime closure. Derive them from the
+        // verified store contents, never from the IA path or raw NAR hash.
+        let walker = self.walker.as_mut().expect("IA walker");
+        let mut outputs = BTreeMap::new();
+        for output in required.values() {
+            let ca = walker.synthetic_ca_path(&output.unresolved_path)?;
+            outputs.insert(output.clone(), ca.to_absolute_path());
+        }
+        self.add_resolved_to_facts(udrv, id, &BTreeMap::new());
+        for signer in signers {
+            self.add_claim_to_facts(id, signer, &outputs);
+        }
+        Ok(Some(TrustlesslyResolvedDerivation {
+            resolves: udrv.clone(),
+            drv_path: None,
+            input_hash: id.to_owned(),
+            outputs,
+        }))
     }
 
     fn add_fod_to_facts(&mut self, udrv: &UnresolvedDerivation, out_path: &str) {
@@ -202,11 +257,10 @@ impl<B: Backend> Orchestrator<B> {
     fn add_claim_to_facts(
         &mut self,
         ct_input_hash: &str,
-        kid: &str,
+        signer: KeyId,
         outputs: &BTreeMap<UnresolvedOutput, String>,
     ) {
         let rdrv = self.interner.rdrv(ct_input_hash);
-        let signer = self.interner.key(kid);
         let mut interned_outputs: HashMap<OutputName, ContentHash> = HashMap::new();
         for (udrv_output, content_hash) in outputs {
             let out = self.interner.output_name(&udrv_output.output_name);

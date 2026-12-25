@@ -207,7 +207,7 @@ impl<B: Backend> Orchestrator<B> {
             .filter(|s| !local.contains(s))
             .collect();
 
-        let trusted = &self.trusted_keys;
+        let trusted = &self.trusted_keys.dsse;
         let accept =
             |s: &str| signature_verify::verify_resolved_trace_signature(input_hash, s, trusted);
         let mut valid: Vec<_> = local.iter().filter_map(|s| accept(s)).collect();

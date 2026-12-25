@@ -114,6 +114,7 @@ let
 in
   smallCaSet // smallIaSet // mediumCaSet // mediumIaSet // largeCaSet // largeIaSet // {
     local-ca = import ./local.nix fullArgs;
+    local-cache-ia = import ./local-cache-ia.nix fullArgs;
     interop-ia-nixos-lix = import ./interop.nix (fullArgs // { platform = "nixos-lix"; });
     interop-ia-nixos-dix = import ./interop.nix (fullArgs // { platform = "nixos-dix"; });
     interop-ia-ubuntu-nix = import ./interop.nix (fullArgs // { platform = "ubuntu-nix"; });

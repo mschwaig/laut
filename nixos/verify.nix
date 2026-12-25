@@ -101,10 +101,10 @@ in
         `services.laut.sign` generated on this host), or
         `{ threshold = n; of = [ ... ]; }`. Each key may appear only once.
 
-        `{ key_legacy = "name:base64"; }` is reserved for Nix cache
-        signatures and takes a Nix Ed25519 public key. It is only allowed
-        directly under a top-level `threshold = 1`. The verifier does not
-        yet read Nix cache signatures.
+        `{ key_legacy = "name:base64"; }` trusts a Nix Ed25519 cache key
+        for input-addressed outputs present in the local store. Verification
+        stops at outputs authenticated by the cache. This leaf is only
+        allowed directly under a top-level `threshold = 1`.
 
         The default trusts only this host's own builds, so enabling both
         `services.laut.sign` and `services.laut.verify` works without

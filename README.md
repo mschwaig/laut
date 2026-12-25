@@ -173,10 +173,29 @@ Some canonical shapes:
 }
 ```
 
-`key_legacy` is reserved for Nix cache signatures. It accepts an Ed25519
-public key in Nix's `name:base64` format as a direct child of a top-level
-`threshold = 1`. The verifier currently reads only laut traces, so a legacy
-key cannot yet satisfy the threshold.
+To verify local input-addressed builds on top of cache.nixos.org, enable
+local signing and trust either the generated key or the Nix cache key:
+
+```nix
+services.laut.sign.enable = true;
+services.laut.verify = {
+  enable = true;
+  trustModel = {
+    threshold = 1;
+    of = [
+      { generated = true; }
+      { key_legacy = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="; }
+    ];
+  };
+};
+```
+
+`key_legacy` accepts a Nix Ed25519 public key only directly under a top-level
+`threshold = 1`. For IA outputs the verifier checks signatures recorded by
+Nix and the contents of the local runtime closure. A verified cache output
+ends the build-history check there. Keep cached inputs (including build-only
+inputs) in the local store until verification. `caches` is for laut traces;
+there is no need to add cache.nixos.org there.
 
 The verification semantics are defined in
 [docs/semantics.md](docs/semantics.md).
