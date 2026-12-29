@@ -161,8 +161,8 @@ testLib.runTest {
             assert annotations['resolvedOutput']['referenceHashes'] == [
                 expected[name][1].split('/')[-1][:32] for name in ('greeting', 'recipient')
             ]
-        machine.succeed(f"echo {shlex.quote(token)} > /tmp/{mode}.jsonl")
-    report = machine.succeed(f"laut compare-outputs --db {db} /tmp/ca.jsonl /tmp/ia.jsonl")
+        machine.succeed(f"echo {shlex.quote(token)} > /tmp/{mode}.json")
+    report = machine.succeed(f"laut compare-outputs --db {db} /tmp/ca.json /tmp/ia.json")
     assert 'local=same  resolved=same  nar=different' in report, report
     assert report.count('local=same  resolved=same  nar=same') == 2, report
     assert 'incomplete' not in report, report

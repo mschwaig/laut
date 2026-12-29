@@ -19,10 +19,7 @@ def process_json_files(input_dir, output_dir, key_field="drv_path", allow_duplic
     for path in sorted(Path(input_dir).iterdir()):
         if not path.is_file():
             continue
-        for line in path.read_text().splitlines():
-            if not line.strip():
-                continue
-            envelope = json.loads(line)
+        for envelope in json.loads(path.read_text())["provenance"]:
             statement = decode_json(envelope["payload"])
             predicate = statement["predicate"]
             hint = envelope["signatures"][0].get("keyid", "")

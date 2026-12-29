@@ -175,6 +175,18 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
     Ok(Some(SignedTrace {
         resolved,
         masked,
+        registered_nars: build
+            .outputs
+            .into_iter()
+            .map(|(slot, output)| {
+                let path = if from_ia {
+                    drv.outputs[&slot].path.clone().expect("checked IA path")
+                } else {
+                    output.resolved.identity.path().to_absolute_path()
+                };
+                (path, output.registered.hash)
+            })
+            .collect(),
         envelope: serde_json::to_string(&envelope)?,
     }))
 }
@@ -183,6 +195,7 @@ pub struct SignedTrace {
     pub resolved: String,
     pub masked: Option<String>,
     pub envelope: String,
+    registered_nars: Vec<(String, [u8; 32])>,
 }
 
 fn sign_ia_outputs(
@@ -346,9 +359,22 @@ pub fn sign_and_upload(cfg: &SignConfig, db: &Path, to: Option<&str>) -> Result<
         return Ok(());
     };
     if let Some(url) = to {
-        http_cache::upload_signature(url, &trace.resolved, &trace.envelope)?;
+        let nars = http_cache::downloads(url, &trace.registered_nars);
+        http_cache::upload_signature_for_scheme(
+            url,
+            crate::statement::NIX_RESOLVED_INPUT,
+            &trace.resolved,
+            &trace.envelope,
+            &nars,
+        )?;
         if let Some(masked) = &trace.masked {
-            http_cache::upload_signature_for_scheme(url, IA_MASKED, masked, &trace.envelope)?;
+            http_cache::upload_signature_for_scheme(
+                url,
+                IA_MASKED,
+                masked,
+                &trace.envelope,
+                &nars,
+            )?;
         }
     }
     if let Err(e) = TraceDb::open(db).and_then(|db| db.insert_trace(&trace)) {

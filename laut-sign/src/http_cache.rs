@@ -1,4 +1,4 @@
-//! HTTP signature cache: parse the cache URL and upload JSON Lines envelope
+//! HTTP signature cache: parse the cache URL and upload JSON envelope
 //! collections.
 //!
 //! `upload_signature` performs a conditional create (`If-None-Match: *`)
@@ -9,8 +9,10 @@
 
 use std::io::Read;
 
-use crate::cache;
+use crate::cache::{self, Collection, Nars};
 use crate::dsse::{self, parse_json};
+use data_encoding::HEXLOWER;
+use serde_json::json;
 
 const MAX_RETRIES: u32 = 5;
 
@@ -61,7 +63,7 @@ pub fn parse_http_cache_url(store_url: &str) -> Result<String, Error> {
     }
 }
 
-/// Fetch the JSON Lines collection and its exact strong ETag, or None on 404.
+/// Fetch the JSON collection and its exact strong ETag, or None on 404.
 fn get_existing(url: &str) -> Result<Option<(String, String)>, Error> {
     match ureq::get(url).call() {
         Ok(resp) => {
@@ -84,15 +86,58 @@ fn get_existing(url: &str) -> Result<Option<(String, String)>, Error> {
     }
 }
 
+/// `nix copy` may have published some or all outputs before the hook runs.
+/// Only index representations of the original, registered NARs (never the
+/// synthetic IA hashes). A trace-only cache need not serve narinfo at all.
+pub(crate) fn downloads(base: &str, outputs: &[(String, [u8; 32])]) -> Nars {
+    let mut nars = Nars::new();
+    for (path, hash) in outputs {
+        let Ok(key) = crate::store_path::extract_store_hash(path) else {
+            continue;
+        };
+        let Ok(response) = ureq::get(&format!("{base}/{key}.narinfo")).call() else {
+            continue;
+        };
+        let mut body = String::new();
+        if response
+            .into_reader()
+            .take(1024 * 1024 + 1)
+            .read_to_string(&mut body)
+            .is_err()
+            || body.len() > 1024 * 1024
+        {
+            continue;
+        }
+        let Ok(info) = nix_compat::narinfo::NarInfo::parse(&body) else {
+            continue;
+        };
+        if info.store_path.to_absolute_path() != *path || info.nar_hash != *hash {
+            continue;
+        }
+        let mut file = json!({"url":info.url,"compression":info.compression.unwrap_or("none")});
+        if let Some(hash) = info.file_hash {
+            file["fileHash"] = format!("sha256:{}", HEXLOWER.encode(&hash)).into();
+        }
+        if let Some(size) = info.file_size {
+            file["fileSize"] = size.into();
+        }
+        nars.entry(HEXLOWER.encode(&info.nar_hash))
+            .or_default()
+            .push(file);
+    }
+    nars
+}
+
 /// Upload `signature` (a serialized DSSE envelope JSON object) to
 /// `<store_url>/laut/<input_scheme>/<input_hash>`. If another builder is
 /// publishing the same input hash concurrently, ETag-based optimistic
-/// concurrency merges the JSON Lines collections across retries.
-pub fn upload_signature_for_scheme(
+/// concurrency merges the JSON collections across retries.
+pub(crate) fn upload_signature_for_scheme(
     store_url: &str,
     input_scheme: &str,
     input_hash: &str,
     signature: &str,
+    nars: &Nars,
 ) -> Result<(), Error> {
     let base_url = parse_http_cache_url(store_url)?;
     let url = format!(
@@ -103,40 +148,23 @@ pub fn upload_signature_for_scheme(
 
     let incoming = parse_json(signature.as_bytes())?;
     dsse::DsseEnvelope::parse(signature.as_bytes())?;
-    let line = serde_json::to_string(&incoming)?;
     for _ in 0..MAX_RETRIES {
-        let response = match get_existing(&url)? {
-            None => {
-                // No collection file yet — conditional create. If a concurrent
-                // builder created it between our GET and PUT, the server
-                // returns 412 and we retry through the merge path.
-                let body = format!("{line}\n");
-                ureq::request("PUT", &url)
-                    .set("Content-Type", "application/x-ndjson")
-                    .set("If-None-Match", "*")
-                    .send_string(&body)
-            }
-            Some((mut body, etag)) => {
-                for existing in body.lines().filter(|s| !s.trim().is_empty()) {
-                    if parse_json(existing.as_bytes())? == incoming {
-                        return Ok(());
-                    }
-                }
-                if !body.is_empty() && !body.ends_with('\n') {
-                    body.push('\n');
-                }
-                body.push_str(&line);
-                body.push('\n');
-                if body.len() as u64 > dsse::MAX_OBJECT_BYTES {
-                    return Err(Error::Http("cache object too large".into()));
-                }
-                ureq::request("PUT", &url)
-                    .set("Content-Type", "application/x-ndjson")
-                    .set("If-Match", &etag)
-                    .send_string(&body)
-            }
+        let put = ureq::request("PUT", &url).set("Content-Type", "application/json");
+        let (mut collection, put) = match get_existing(&url)? {
+            None => (Collection::empty(), put.set("If-None-Match", "*")),
+            Some((body, etag)) => (
+                Collection::parse(body.as_bytes())?,
+                put.set("If-Match", &etag),
+            ),
         };
-
+        if !collection.merge(nars, &incoming) {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&collection)?;
+        if body.len() as u64 > dsse::MAX_OBJECT_BYTES {
+            return Err(Error::Http("cache object too large".into()));
+        }
+        let response = put.send_bytes(&body);
         match response {
             Ok(_) => return Ok(()),
             Err(ureq::Error::Status(412, _)) | Err(ureq::Error::Status(409, _)) => continue,
@@ -153,6 +181,7 @@ pub fn upload_signature(store_url: &str, input_hash: &str, signature: &str) -> R
         crate::statement::NIX_RESOLVED_INPUT,
         input_hash,
         signature,
+        &Nars::new(),
     )
 }
 
@@ -160,6 +189,47 @@ pub fn upload_signature(store_url: &str, input_hash: &str, signature: &str) -> R
 mod tests {
     use super::*;
     use ml_dsa::Keypair;
+
+    #[test]
+    fn indexes_only_matching_registered_nars() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/cache", listener.local_addr().unwrap());
+        let key = "0".repeat(32);
+        let path = format!("/nix/store/{key}-example");
+        let body = format!(
+            "StorePath: {path}\nURL: nar/example.nar.xz\nCompression: xz\nFileHash: sha256:{}\nFileSize: 123\nNarHash: sha256:{}\nNarSize: 456\nReferences: \n",
+            nix_compat::nixbase32::encode(&[7; 32]),
+            nix_compat::nixbase32::encode(&[8; 32])
+        );
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&socket).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("GET /cache/{key}.narinfo HTTP/1.1")
+                );
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let index = downloads(&base, &[(path.clone(), [8; 32])]);
+        assert!(downloads(&base, &[(path, [9; 32])]).is_empty());
+        server.join().unwrap();
+        assert_eq!(
+            index[&"08".repeat(32)],
+            [json!({
+                "url":"nar/example.nar.xz", "compression":"xz", "fileSize":123,
+                "fileHash":format!("sha256:{}", "07".repeat(32))
+            })]
+        );
+    }
 
     #[test]
     fn conditional_conflict_merges_without_losing_other_publishers() {
@@ -179,23 +249,21 @@ mod tests {
         .unwrap();
         let envelope = dsse::DsseEnvelope::sign(&statement, &key).unwrap();
         let serialized = serde_json::to_string(&envelope).unwrap();
-        let expected = serialized.clone();
+        let other = json!({"version":1,"nars":{"a".repeat(64):[{"url":"nar/a","compression":"xz"}]},"provenance":[{"preserve":true}]});
+        let mut merged = other.clone();
+        merged["provenance"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(envelope));
+        let expected = merged.clone();
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
             for (status, headers, body) in [
                 ("404 Not Found", "", String::new()),
                 ("412 Precondition Failed", "", String::new()),
-                (
-                    "200 OK",
-                    "ETag: \"other\"\r\n",
-                    "{\"preserve\":true}\n".into(),
-                ),
+                ("200 OK", "ETag: \"other\"\r\n", other.to_string()),
                 ("200 OK", "", String::new()),
-                (
-                    "200 OK",
-                    "ETag: \"merged\"\r\n",
-                    format!("{{\"preserve\":true}}\n{expected}\n"),
-                ),
+                ("200 OK", "ETag: \"merged\"\r\n", expected.to_string()),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -246,11 +314,18 @@ mod tests {
         }
         assert!(requests[1].0.to_lowercase().contains("if-none-match: *"));
         assert!(requests[3].0.to_lowercase().contains("if-match: \"other\""));
-        assert!(requests[3].1.starts_with("{\"preserve\":true}\n"));
-        assert_eq!(
-            parse_json(requests[3].1.lines().nth(1).unwrap().as_bytes()).unwrap(),
-            parse_json(serialized.as_bytes()).unwrap()
+        assert!(
+            requests[1]
+                .0
+                .to_lowercase()
+                .contains("content-type: application/json")
         );
+        assert!(
+            requests[1]
+                .1
+                .starts_with(r#"{"version":1,"nars":{},"provenance":["#)
+        );
+        assert_eq!(parse_json(requests[3].1.as_bytes()).unwrap(), merged);
     }
 
     #[test]

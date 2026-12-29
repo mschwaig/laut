@@ -22,37 +22,18 @@ def extract_json_from_xl_meta(xl_meta_path):
         # Convert to string, handling non-UTF8 bytes
         content_str = content.decode('utf-8', errors='ignore')
         
-        # Look for JSON structure in the file
-        # The JSON typically starts with {"signatures": 
-        json_match = re.search(r'(\{"signatures":\s*\[[^\0]+\]\})', content_str)
-        
-        if json_match:
-            json_str = json_match.group(1)
-            # Validate it's proper JSON
-            json_data = json.loads(json_str)
-            return json_data
-        else:
-            # Try to find JSON using a different pattern
-            # Sometimes the JSON might be embedded differently
-            start_idx = content_str.find('{"signatures":')
-            if start_idx != -1:
-                # Find the end of the JSON
-                bracket_count = 0
-                end_idx = start_idx
-                for i in range(start_idx, len(content_str)):
-                    if content_str[i] == '{':
-                        bracket_count += 1
-                    elif content_str[i] == '}':
-                        bracket_count -= 1
-                        if bracket_count == 0:
-                            end_idx = i + 1
-                            break
-                
-                if end_idx > start_idx:
-                    json_str = content_str[start_idx:end_idx]
-                    json_data = json.loads(json_str)
-                    return json_data
-        
+        # The cache writes version first. Decode just the embedded document,
+        # leaving the rest of MinIO's binary metadata alone.
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r'\{\s*"version"\s*:', content_str):
+            try:
+                doc, _ = decoder.raw_decode(content_str, match.start())
+            except json.JSONDecodeError:
+                continue
+            if (doc.get("version") == 1 and isinstance(doc.get("nars"), dict)
+                    and isinstance(doc.get("provenance"), list)):
+                return doc
+
         print(f"Warning: No JSON found in {xl_meta_path}")
         return None
         
@@ -115,7 +96,7 @@ def process_minio_traces(input_dir, output_dir):
 def main():
     if len(sys.argv) != 3:
         print("Usage: extract_traces_from_minio.py <input_dir> <output_dir>")
-        print("Example: extract_traces_from_minio.py result/data/binary-cache/traces /tmp/extracted_traces")
+        print("Example: extract_traces_from_minio.py result/data/binary-cache/laut/nix-ca-rdrv /tmp/extracted_traces")
         sys.exit(1)
     
     input_dir = sys.argv[1]

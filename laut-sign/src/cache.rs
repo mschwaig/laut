@@ -1,12 +1,14 @@
 //! Remote signature caches, shared by signer and verifier: cache URL parsing,
-//! the scheme-qualified `laut/<scheme>/<input_hash>` layout, and JSON Lines
-//! envelope collections (one DSSE envelope JSON object per line).
+//! the scheme-qualified `laut/<scheme>/<input_hash>` layout, and versioned JSON collections.
 //!
 //! `http(s)://` caches are uploaded to by [`crate::http_cache`]. `file://`
 //! directories in the same layout (e.g. a copied cache) are read-only
 //! sources for verification. A host's own signatures go to
 //! [`crate::trace_db`] instead.
 
+use crate::dsse;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -91,17 +93,94 @@ pub fn read_file_traces(cache_dir: &Path, input_hash: &str) -> Result<Option<Vec
     read_file_traces_for_scheme(cache_dir, crate::statement::NIX_RESOLVED_INPUT, input_hash)
 }
 
-/// Split a JSON Lines envelope collection into individual non-empty envelope lines.
-/// Returns empty if `body` is not valid UTF-8.
+pub(crate) type Nars = BTreeMap<String, Vec<Value>>;
+
+/// Field order lets streaming clients read the download index before provenance.
+/// Envelope objects are opaque here: a cache can contain other signers' profiles.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Collection {
+    version: u8,
+    pub(crate) nars: Nars,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outputs: Option<serde_json::Map<String, Value>>,
+    pub provenance: Vec<Value>,
+}
+
+impl Collection {
+    pub(crate) fn empty() -> Self {
+        Self {
+            version: 1,
+            nars: Nars::new(),
+            outputs: None,
+            provenance: Vec::new(),
+        }
+    }
+
+    pub fn parse(body: &[u8]) -> Result<Self, dsse::Error> {
+        if body.len() as u64 > dsse::MAX_OBJECT_BYTES {
+            return Err(dsse::Error::Invalid("cache collection too large"));
+        }
+        Self::from_value(dsse::parse_json(body)?)
+    }
+
+    pub fn from_value(doc: Value) -> Result<Self, dsse::Error> {
+        if !doc.is_object() || doc.get("outputs").is_some_and(|v| !v.is_object()) {
+            return Err(dsse::Error::Invalid("invalid cache collection"));
+        }
+        let collection: Self = serde_json::from_value(doc)?;
+        if collection.version != 1
+            || (collection.outputs.is_some() && !collection.provenance.is_empty())
+            || !collection.provenance.iter().all(Value::is_object)
+        {
+            return Err(dsse::Error::Invalid("invalid cache collection"));
+        }
+        for (hash, files) in &collection.nars {
+            if hash.len() != 64
+                || data_encoding::HEXLOWER.decode(hash.as_bytes()).is_err()
+                || files.is_empty()
+                || files
+                    .iter()
+                    .any(|f| !f["url"].is_string() || !f["compression"].is_string())
+            {
+                return Err(dsse::Error::Invalid("invalid NAR index"));
+            }
+        }
+        Ok(collection)
+    }
+
+    /// Refresh a URL in place, keeping the cache's preferred formats first.
+    pub(crate) fn merge(&mut self, nars: &Nars, envelope: &Value) -> bool {
+        let mut changed = false;
+        for (hash, additions) in nars {
+            let files = self.nars.entry(hash.clone()).or_default();
+            for file in additions {
+                if let Some(old) = files.iter_mut().find(|old| old["url"] == file["url"]) {
+                    if old != file {
+                        *old = file.clone();
+                        changed = true;
+                    }
+                } else {
+                    files.push(file.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !self.provenance.contains(envelope) {
+            // An explicit output map is only valid for unattested collections.
+            self.outputs = None;
+            self.provenance.push(envelope.clone());
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Only provenance enters verification. A malformed cache object is a miss.
 pub fn parse_signatures(body: &[u8]) -> Vec<String> {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return Vec::new();
-    };
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
+    Collection::parse(body)
+        .map(|c| c.provenance.into_iter().map(|v| v.to_string()).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -125,10 +204,43 @@ mod tests {
     }
 
     #[test]
-    fn parses_jsonl_envelopes() {
-        let sigs = parse_signatures(b"{\"a\":1}\n\n  {\"b\":2}  \n");
-        assert_eq!(sigs, vec!["{\"a\":1}", "{\"b\":2}"]);
-        assert!(parse_signatures(&[0xff, 0xfe]).is_empty());
+    fn only_provenance_supplies_envelopes() {
+        let body = br#"{"version":1,"nars":{},"provenance":[{"a":1},{"b":2}]}"#;
+        assert_eq!(parse_signatures(body), vec![r#"{"a":1}"#, r#"{"b":2}"#]);
+        for invalid in [
+            r#"{"version":2,"nars":{},"provenance":[]}"#,
+            r#"{"version":1,"nars":{},"provenance":[{"a":1,"a":2}]}"#,
+            r#"{"version":1,"nars":{},"outputs":{},"provenance":[{}]}"#,
+            r#"{"version":1,"nars":{"bad":[]},"provenance":[]}"#,
+        ] {
+            assert!(Collection::parse(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn publishing_preserves_preference_and_refreshes_downloads_even_for_known_envelopes() {
+        let hash = "a".repeat(64);
+        let mut collection = Collection::from_value(serde_json::json!({
+            "version":1, "outputs":{"out":{}}, "provenance":[],
+            "nars":{(hash.clone()):[{"url":"nar/first","compression":"future"}]}
+        }))
+        .unwrap();
+        let envelope = serde_json::json!({"payload":"unchanged"});
+        let mut additions = Nars::from([(
+            hash.clone(),
+            vec![serde_json::json!({
+                "url":"nar/second", "compression":"xz"
+            })],
+        )]);
+        assert!(collection.merge(&additions, &envelope));
+        assert!(collection.outputs.is_none());
+        assert!(!collection.merge(&additions, &envelope));
+        additions.get_mut(&hash).unwrap()[0]["fileSize"] = 123.into();
+        assert!(collection.merge(&additions, &envelope));
+        assert_eq!(collection.provenance, [envelope]);
+        assert_eq!(collection.nars[&hash].len(), 2);
+        assert_eq!(collection.nars[&hash][0]["url"], "nar/first");
+        assert_eq!(collection.nars[&hash][1]["fileSize"], 123);
     }
 
     #[test]

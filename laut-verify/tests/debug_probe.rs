@@ -222,8 +222,8 @@ fn extract_debug_from_fixture_envelope() {
         .unwrap()
         .unwrap();
     let body = fs::read_to_string(any.path()).unwrap();
-    let line = body.lines().find(|l| !l.trim().is_empty()).unwrap();
-    let (name, drv_path, aterm) = extract_debug_from_envelope(line).expect("debug present");
+    let envelopes = laut_sign::cache::parse_signatures(body.as_bytes());
+    let (name, drv_path, aterm) = extract_debug_from_envelope(&envelopes[0]).expect("debug present");
     assert!(!name.is_empty());
     assert!(drv_path.starts_with("/nix/store/"));
     assert!(aterm.starts_with("Derive("));

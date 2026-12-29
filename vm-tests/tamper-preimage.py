@@ -49,12 +49,11 @@ def main(trace_dir, marker):
     victim_name = sorted(os.listdir(trace_dir))[0]
     victim_path = os.path.join(trace_dir, victim_name)
     with open(victim_path) as f:
-        body = [json.loads(line) for line in f if line.strip()]
-    tampered = [tamper_envelope(envelope, marker) for envelope in body]
+        body = json.load(f)
+    tampered = [tamper_envelope(envelope, marker) for envelope in body["provenance"]]
     drv_name = tampered[0][1] if tampered else None
     with open(victim_path, "w") as f:
-        for envelope, _ in tampered:
-            f.write(json.dumps(envelope, separators=(",", ":")) + "\n")
+        json.dump(body, f, separators=(",", ":"))
     # Stdout doubles as a smoke check for the test driver.
     print("victim_drv_name", drv_name)
     print("victim_hash", victim_name)

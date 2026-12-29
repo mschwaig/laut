@@ -1,8 +1,8 @@
 # Build evidence fixtures
 
-`nix-ca-rdrv/<input-hash>` contains two plain DSSE envelopes per line-delimited
-collection. The 157 collections exercise the same code as a cache rooted at
-`laut/nix-ca-rdrv/`.
+`nix-ca-rdrv/<input-hash>` contains a v1 JSON collection with an empty `nars`
+index and two plain DSSE envelopes in `provenance`. The 157 collections
+exercise the same code as a cache rooted at `laut/nix-ca-rdrv/`.
 
 The 314 statements exercise the same dependency graph as `98ad0ce`.
 The original path hashes alone cannot supply the full store fingerprints,

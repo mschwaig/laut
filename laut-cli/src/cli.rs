@@ -33,7 +33,7 @@ pub enum Command {
     /// Check one installed IA output map against an explicitly trusted key, without grounding its inputs.
     #[cfg(feature = "verify")]
     VerifyIaDirect(DirectArgs),
-    /// Compare local output identities from two root DSSE envelopes. No trust check.
+    /// Compare local output identities from two DSSE envelopes or cache collections. No trust check.
     #[cfg(feature = "verify")]
     CompareOutputs {
         left: PathBuf,

@@ -12,7 +12,7 @@ pub fn data_dir() -> PathBuf {
         .join("data")
 }
 
-/// The fixture traces, one JSON Lines DSSE envelope collection per input hash.
+/// The fixture traces, one v1 JSON collection per input hash.
 pub fn signatures_dir() -> PathBuf {
     data_dir()
         .join("traces")

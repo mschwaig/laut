@@ -401,6 +401,38 @@ only the latter. The local trace DB records the keys in one transaction;
 remote uploads are separate requests. Finding a statement under either key
 doesn't establish that it answers your question.
 
+### Cache collections
+
+Each key holds one `application/json` document, in the order shown here
+so streaming clients can read the download index first:
+
+```json
+{
+  "version": 1,
+  "nars": {
+    "<uncompressed NAR SHA-256 in lowercase hex>": [
+      {"url":"nar/example.nar.zst", "compression":"zstd", "fileHash":"sha256:...", "fileSize":12345}
+    ]
+  },
+  "provenance": [
+    {"payloadType":"application/vnd.in-toto+json", "payload":"...", "signatures":[{"keyid":"...", "sig":"..."}]}
+  ]
+}
+```
+
+`provenance` contains the same DSSE envelopes as `laut sign` and the local
+trace DB. Only these envelopes supply evidence. The unsigned `nars` index
+lists cache-specific representations in preference order. `fileHash` and
+`fileSize` describe the downloaded file and are optional. After `nix copy`,
+`laut sign-and-upload` reads matching `.narinfo` entries from the destination
+cache. It uses the registered NAR hash even for IA, never the synthetic hash.
+The index can be empty when only statements are available.
+
+Uploads preserve other envelopes and representations, updating existing URLs
+in place and appending new ones. An unattested collection can have an `outputs`
+map only while `provenance` is empty. Verification ignores that map.
+Old line-delimited objects must be replaced before publishing to the same keys.
+
 ## Example
 
 Here are two executions of `sample` with Nix 2.35.6. Each writes

@@ -11,7 +11,6 @@ use laut_sign::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -151,13 +150,16 @@ impl Index {
     }
 
     fn load(&mut self, file: &Path, output: &str) -> Result<(String, usize), Error> {
+        let bytes = std::fs::read(file)?;
+        let doc = dsse::parse_json(&bytes)?;
+        let envelopes = if doc.get("version").is_some() {
+            cache::Collection::from_value(doc)?.provenance
+        } else {
+            vec![doc]
+        };
         let mut root = None;
-        for line in BufReader::new(std::fs::File::open(file)?).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let found = self.add(&line, Some(output))?;
+        for envelope in envelopes {
+            let found = self.add(&envelope.to_string(), Some(output))?;
             if root.is_none() {
                 root = Some(found.ok_or_else(|| Error::MissingRoot(output.into()))?);
             }
@@ -378,15 +380,17 @@ mod tests {
         };
         let a = envelope("lib", 1, false);
         let b = envelope("lib", 2, false);
-        std::fs::write(&bucket, &b).unwrap();
+        let collection =
+            |records: &str| format!(r#"{{"version":1,"nars":{{}},"provenance":[{records}]}}"#);
+        std::fs::write(&bucket, collection(&b)).unwrap();
         assert!(run().contains("(missing)"));
-        for records in [format!("{b}\n{a}"), format!("{a}\n{b}\n{a}")] {
-            std::fs::write(&bucket, records).unwrap();
+        for records in [format!("{b},{a}"), format!("{a},{b},{a}")] {
+            std::fs::write(&bucket, collection(&records)).unwrap();
             let report = run();
             assert!(report.contains("local=same  resolved=different  nar=same"));
             assert!(report.contains("local=different  resolved=different  nar=different"));
         }
-        std::fs::write(&left, envelope("app", 1, false)).unwrap();
+        std::fs::write(&left, collection(&envelope("app", 1, false))).unwrap();
         assert!(run().contains("(ambiguous)"));
     }
 }
