@@ -1,9 +1,5 @@
 # SLSA Build Provenance for Nix
 
-The current experiment replaces `synthetic-ia/v1` with the [combined IA
-draft](ia-draft.md). The v1 descriptions below document the original two
-formats. The CA format remains in use.
-
 This document defines two SLSA build types for Nix. Both describe one
 build of one derivation in terms of its inputs, its outputs and its builder.
 
@@ -29,7 +25,7 @@ permit, we consider that a bug in the machine.
 | [in-toto Statement v1][statement] | `subject` identifies the artifacts. `predicateType` tells you how to interpret `predicate`. | What the statement says about those artifacts. |
 | [SLSA Build Provenance v1][slsa] | `buildDefinition` describes what to build. `runDetails` describes a particular execution. | How to perform the build and interpret its parameters, as identified by `buildType`. |
 | [in-toto DigestSet][digests] | How to give several immutable identifiers for the same artifact. | Which schemes to use. |
-| [The two Nix build types below](#build-types) | What the inputs and outputs refer to and which parameters a verifier must check. | Which [identifier schemes](#identifiers) to use for those inputs and outputs. |
+| [The two Nix build types below](#build-types) | What the inputs and outputs refer to and which parameters a verifier must check. | Which additional [identifiers](#additional-identifiers) to publish. |
 | [in-toto Envelope v1][envelope] | How to identify the payload as an in-toto statement. | The choice of envelope. in-toto recommends DSSE. |
 | [DSSE v1][dsse], used by `laut` | How to sign the payload type and the serialized statement together. | The signature algorithm and which keys to trust. |
 
@@ -43,8 +39,18 @@ cache layout. Changing any of these leaves all three type identifiers unchanged.
 ## Build types
 
 Set `predicate.buildDefinition.buildType` to the URI for the build that
-actually ran. Both types use `/nix/store` as the store root. A verifier
-must check the build type even if the resolved input hash matches.
+actually ran. In both cases the subjects are the store objects Nix produced.
+For a CA build Nix executes the resolved recipe. For an IA build we construct
+a resolved description of the execution afterwards.
+
+| | Content-addressed (CA) | Input-addressed (IA) |
+| --- | --- | --- |
+| Which derivation ran? | The resolved derivation | The original IA derivation |
+| When do we know the output paths? | After building | Before building |
+| Where do we find the resolved output? | The subject itself | `subject[i].annotations.resolvedOutput` |
+
+A verifier must check the build type even when the resolved inputs match.
+See the [example](#example) for two builds where they do.
 
 ### Content-addressed derivations
 
@@ -56,33 +62,46 @@ derivation and the store objects the build produced.
 
 ### Input-addressed derivations
 
-`https://github.com/mschwaig/laut/slsa/build-types/synthetic-ia/v1`
+`https://github.com/mschwaig/laut/slsa/build-types/ia/v1`
 
-Build the input-addressed (IA) derivation as usual. To describe the build
-afterwards, construct a synthetic CA derivation using the contents of the
-dependencies that were present at build time.
+Suppose a compiler built twice gives different results at the same IA
+path. Knowing that I used that path to build your package doesn't tell you
+which compiler I used.
 
-Compute synthetic CA paths recursively for the referenced store objects.
-In the derivation, replace dependency paths with those CA paths and the
-derivation's own output paths with placeholders. In the outputs, rewrite
-references to use the synthetic CA paths. The subjects identify the
-rewritten outputs. In particular, their NAR hashes are **not** hashes of
-the original IA NARs.
-
-See the implementation of [derivation rewriting](../laut-sign/src/constructive_trace.rs)
-and [store object rewriting](../laut-sign/src/ia_closure.rs) for the details.
+Build the IA derivation as usual. Then describe the execution using the
+contents of the dependencies that were present during the build. Assign
+[synthetic CA paths](synthetic-output-hashing.md) to the referenced objects
+recursively. In the [resolved recipe](synthetic-input-hashing.md), substitute
+those paths for the IA dependency paths and placeholders for the recipe's
+own output paths. Describe each output again with its references rewritten
+to the synthetic paths. This doesn't require installing the rewritten objects
+or running the build a second time.
 
 ## Inputs
 
-Both build types define the same two fields in
-`predicate.buildDefinition.externalParameters`. Reject any other field
-directly in `externalParameters`.
+Both build types use `storeDir`, `name`, `resolvedInput` and `criticalFeatures`
+in `predicate.buildDefinition.externalParameters`. IA also requires `iaInput`.
+Reject other fields directly in `externalParameters`. Only `criticalFeatures`
+may be omitted.
+
+### `storeDir` and `name`
+
+`storeDir` is the logical store directory. Check it against the local store
+(`/nix/store` for `laut`). Write `storePath`, `drvPath` and each reference as
+a store basename, for example `6s51mhakgarnskf52jsg7kyq7lpi9vd3-sample`.
+The ATerm, NAR and Nix fingerprint computations still use their usual paths.
+
+`name` is the derivation name. Remove exactly one final `.drv` from the
+derivation's store name: `demo.drv.drv` gives `demo.drv`. Check this name
+against your recipe. An output named `out` has the same store name as the
+derivation name; append `-` and the output name for other outputs, e.g.
+`demo.drv-dev`. The subject's `name` is the output name (`dev`).
 
 ### `resolvedInput`
 
-This required [ResourceDescriptor][resource] identifies the whole resolved
-derivation. Its `digest` is a nonempty [DigestSet][digests]. Each entry
-identifies the same derivation, not an individual dependency.
+This [ResourceDescriptor][resource] identifies the whole resolved
+derivation by `storePath` and a nonempty [DigestSet][digests] in `digest`.
+Each entry identifies the same derivation, not an individual dependency.
 
 An input you specify directly in `inputSrcs` might be one I obtain by
 resolving an entry in `inputDrvs`. We can end up with the same resolved
@@ -91,6 +110,14 @@ derivation, from which we can no longer tell the difference.
 For this reason `laut` doesn't use `resolvedDependencies` to indicate
 which inputs came from `inputDrvs`. The verifier resolves its own
 derivation and checks that `resolvedInput` identifies the result.
+
+### `iaInput` (IA only)
+
+This descriptor identifies the original IA request using a nonempty `digest`.
+Its [fully masked hash](#nix-ia-drv-fully-masked) determines the original
+output paths together with `storeDir`, `name` and the output names. It does
+not tell us which contents occupied the input paths. That's why we record
+both `iaInput` and `resolvedInput`.
 
 ### `criticalFeatures`
 
@@ -136,32 +163,88 @@ Each subject requires a nonempty `digest`. Two entries in the `digest` of
 `out` describe one output in two ways. Two subjects named `out` and `dev`
 describe two outputs of the same build.
 
+### The object Nix registered
+
+`subject[i].digest.nix-nar-sha256` always describes the original NAR.
+Each subject carries the following signed metadata in `annotations.narinfo`:
+
+- `narSize`: the size in bytes of the uncompressed NAR, a positive integer.
+- `references`: Nix's registered **direct** references, including the object
+  itself if registered. Sort the basenames lexicographically, omit duplicates
+  and use `[]` if there are none. This is the graph Nix registered, not the
+  result of a scan for strings to rewrite.
+- `ca` (CA only): Nix's registered content address, e.g. `fixed:r:sha256:…`.
+  Use it with the references and output name to check the store fingerprint.
+  In particular, the address of a self-referencing output accounts for masked
+  self-references, while the final NAR contains the actual path.
+
+The cache chooses a URL and compression method. A mirror can change either
+without asking the builder to sign again.
+
+### The resolved object
+
+For CA, read `storePath` and `digest` directly from the subject. For IA,
+read the same two fields from `annotations.resolvedOutput`. The latter
+describes a different representation, so we don't put its hashes alongside
+the original NAR hash in the subject's `digest`.
+
+If `out` contains a path to a library, replacing that path can change the
+NAR hash without changing the NAR size. If `dev` contains no references,
+its two NAR hashes can agree even though the two store paths differ. The
+fields have the same meaning in both cases.
+
 ## Identifiers
 
-Neither build type requires a particular identifier scheme. For example,
-`laut` uses the following schemes for both build types:
+These are the schemes `laut` checks. A consumer must recognize the identifiers
+needed for the [check it performs](#using-a-statement).
 
 | For | Scheme in `digest` | What it identifies |
 | --- | --- | --- |
-| `resolvedInput` | `nix-ca-rdrv` | The resolved derivation |
-| Each subject | `nix-ca-store-path` | The output's store path |
-| Each subject | `nix-nar-sha256` | The contents of that output serialized as a NAR |
+| `iaInput` | `nix-ia-drv-fully-masked` | The IA recipe before assigning its own output paths |
+| `resolvedInput` and each resolved object | `nix-store-fingerprint-sha256` | The full Nix store fingerprint digest |
+| Each subject and each IA `resolvedOutput` | `nix-nar-sha256` | SHA-256 of the NAR of the object described here |
 
-For synthetic IA builds, identifiers refer to the synthetic CA representation
-regardless of the scheme. The original IA store path and NAR hash don't
-substitute for the corresponding synthetic ones.
+Encode these three digests as 64 lowercase hexadecimal digits. `laut` also
+emits a [castore entry](known-schemes/snix-castore-entry-tvl-cl12216.md) for
+each resolved object.
 
-- `nix-ca-rdrv`: the 32-character Nix base32 hash part of the resolved
-  derivation's store path. Compute the Nix text store path from the
-  resolved ATerm, its references, the store root and the derivation name.
-  Use the resulting 20-byte compressed hash, not SHA-256 of the ATerm alone.
-- `nix-ca-store-path`: the absolute CA or synthetic CA store path.
-- `nix-nar-sha256`: SHA-256 of the NAR serialization, as 64 lowercase
-  hexadecimal digits.
+### `nix-ia-drv-fully-masked`
 
-Different consumers can use different parts of the same statement. For
-example, `laut` uses the store path to resolve dependencies. A consumer
-checking a NAR can use the NAR hash directly.
+Use Nix's fully masked derivation hash. Replace each input derivation path
+with its input-masked hash, stopping at fixed outputs according to Nix's
+`hashDerivationModulo` rules. Keep the input derivations' own output paths.
+Only for the derivation being identified, clear the output paths in the
+output tuples and corresponding environment variables. Hash the resulting
+ATerm with SHA-256.
+
+For each output, use Nix's `makeOutputPath(outputName, maskedHash, name)`
+under `storeDir`. Check the result against the declared IA path. There is
+no need to repeat those paths in the subjects.
+
+### `nix-store-fingerprint-sha256`
+
+Use SHA-256 of the fingerprint Nix uses to construct the store path, **before**
+compressing it to 20 bytes. The fingerprint is the byte string
+`<type>:sha256:<inner digest in lowercase hex>:<storeDir>:<store name>`.
+
+For a resolved derivation use `text`, the SHA-256 of its ATerm and the store
+name `name` plus `.drv`. For recursive SHA-256 outputs use `source` and the
+registered content digest or its synthetic equivalent. For `text` and
+`source`, append the sorted distinct non-self references to the type, each
+prefixed with `:` and written as an absolute path. For a self-referencing
+`source`, append `:self` last. See the [input](synthetic-input-hashing.md)
+and [output](synthetic-output-hashing.md) rules for worked examples.
+
+For text-addressed outputs use `text` and the SHA-256 of the file. For flat
+outputs and recursive outputs using another hash algorithm, use `output:out`
+without references. The inner digest is SHA-256 of `fixed:out:<algo>:<hex>:`
+for flat addresses or `fixed:out:r:<algo>:<hex>:` for recursive ones, with
+the content address written in lowercase hexadecimal.
+
+Reconstruct `storePath` by applying Nix's `compressHash` to the 32 bytes,
+encoding the 20 bytes in Nix base32 and appending `-` and the expected store
+name. Require agreement with the signed basename. Compare the **full**
+fingerprints for verification. The compressed hash part is a lookup key.
 
 ### Additional identifiers
 
@@ -174,7 +257,14 @@ earlier.
 Document what the scheme identifies, how to compute it and how to encode
 it. Use a nonempty, case-sensitive name and a nonempty string for the
 value in `digest`. An incompatible change to the encoding requires a new
-scheme name.
+scheme name. For example, changing the castore directory size rule changes
+the meaning of a castore digest. It doesn't change the meaning of a NAR hash.
+
+The statement identifies the resolved recipe and objects, not the tool
+that converted them. If two implementations produce the same resolved
+objects, they can use the same identifiers. If they produce different
+objects, compare the resulting identities. A matching path or implementation
+version alone doesn't establish agreement.
 
 See also [known identifier schemes](known-schemes/).
 
@@ -214,43 +304,177 @@ optional. Generate a random 128-bit value for each build attempt and
 encode it as 32 lowercase hexadecimal digits. Publishing the same statement
 again does not constitute another build attempt.
 
+Both types also require `runDetails.metadata.drvPath`, the basename of the
+derivation the builder executed. For CA this is `resolvedInput.storePath`.
+For IA it is the original `.drv`, not the synthetic one.
+
+Suppose I change the download URL in a fixed-output derivation without
+changing the contents it promises. My package's `.drv` path can change
+while its IA output paths stay the same. I record which recipe I ran so
+you can inspect it. You needn't have that same `.drv` to use my statement.
+Take this field from the execution, not from a later `deriver` query on an
+output that several recipes could have produced.
+
+## Using a statement
+
+First check the signature, builder, build type, logical store, derivation
+name and critical features. Require exactly the recipe's output names in
+one statement. There are then two questions you can ask:
+
+- **May I use these IA objects?** `laut verify-ia-direct` checks `iaInput`
+  and compares the complete output map with the locally registered NAR
+  hashes, sizes and direct references. You trust the specified key for the
+  choice of inputs. This check neither authenticates the referenced objects
+  nor rehashes the store. It can use the concrete subjects even if it doesn't
+  recognize the identifiers for the synthetic objects.
+- **Can I establish how this result was built?** `laut verify` resolves
+  the recipe independently and checks `resolvedInput`. For IA it also
+  checks `iaInput`. It requires a full fingerprint and NAR hash for each
+  resolved object, and applies the [trust model](semantics.md) recursively.
+  Even when the two build types give the same resolved identities, a claim
+  about one build type doesn't count as a claim about the other.
+
+If you don't recognize any usable identifier for a required object, skip
+that candidate. A missing proof is not a reason to switch to direct trust.
+For example, Nix may have substituted a library with a different runtime
+dependency than the one its builder used. A truthful record of the resulting
+build need not link to any available record of the library.
+
+`laut sign-and-upload` publishes the same IA envelope under two keys:
+`laut/nix-ia-drv-fully-masked/<masked hash>` and
+`laut/nix-ca-rdrv/<hash part of the resolved derivation path>`. CA uses
+only the latter. The local trace DB records the keys in one transaction;
+remote uploads are separate requests. Finding a statement under either key
+doesn't establish that it answers your question.
+
 ## Example
 
-This example is based on a build of `bootstrap-tools` from the `laut`
-test corpus. It omits the debugging data and shows the three schemes
-above. There is one output, `out`, and no critical features.
+Here are two executions of `sample` with Nix 2.35.6. Each writes
+`library=` followed by the path of `sample-lib` and a newline to its only
+output. Both files are 176 bytes as NARs. Their hashes differ because the
+paths in the files differ.
+
+Compare `resolvedInput` in the two statements. Then compare the CA subject's
+`storePath` and `digest` with the IA subject's `annotations.resolvedOutput`.
+For this pair they agree exactly. The IA file you download still has the
+NAR hash starting with `22a5`, not `02c8`.
+
+### Native CA build
 
 ```json
 {
   "_type": "https://in-toto.io/Statement/v1",
-  "subject": [
-    {
-      "name": "out",
-      "digest": {
-        "nix-ca-store-path": "/nix/store/n7cxavpfzzz2pb1a71fg5hy1mqf1xlf2-bootstrap-tools",
-        "nix-nar-sha256": "397dae7c565275036841c3e55e2193da0f59f64b8f131edd849850a3440810f0"
-      },
-      "annotations": { "laut_output": { "hashAlgo": "r:sha256" } }
-    }
-  ],
-  "predicateType": "https://slsa.dev/provenance/v1",
   "predicate": {
     "buildDefinition": {
       "buildType": "https://github.com/mschwaig/laut/slsa/build-types/ca/v1",
       "externalParameters": {
+        "criticalFeatures": [],
+        "name": "sample",
         "resolvedInput": {
-          "digest": { "nix-ca-rdrv": "jy80sl8j6218d6mwnqlyirmhskxibags" }
-        }
+          "digest": {
+            "nix-store-fingerprint-sha256": "7e29bb21dd7de43de0003a2cd52939d839f8fc9c9eae91f6b5b796355d17fe2d"
+          },
+          "storePath": "kkyghffq74lxa0f42yyhhwnad3bjm1z0-sample.drv"
+        },
+        "storeDir": "/nix/store"
       }
     },
     "runDetails": {
       "builder": {
-        "id": "urn:laut:builder:sha256:f33d1bd8368ee73452cf2aa7d272c9da16beb1a196fe7a05d7abdddfdcbf072b",
-        "version": { "nixFlavor": "lix", "nixVersion": "2.91.1" }
+        "id": "urn:laut:builder:sha256:f72a49c0ea0944c91c2686d510e7e7b9b9c1674407cda170bb42246264d92331",
+        "version": {}
       },
-      "metadata": { "invocationId": "b79f6e8dc026de19bf76c3c4a437b228" }
+      "metadata": {
+        "drvPath": "kkyghffq74lxa0f42yyhhwnad3bjm1z0-sample.drv",
+        "invocationId": "afc583a8aca10a419e3b2c3bc2a4b634"
+      }
     }
-  }
+  },
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "subject": [
+    {
+      "annotations": {
+        "narinfo": {
+          "ca": "fixed:r:sha256:1xxknkr9cy3cphpzillqs9cmi0rvm2n1nf86smb0ps5ahr1dzj02",
+          "narSize": 176,
+          "references": [
+            "rpspg5b5igp32ria3ri761ks9bqych9f-sample-lib"
+          ]
+        }
+      },
+      "digest": {
+        "nix-nar-sha256": "02c8df4286aae80b56d506391baca83b835859d298d2f82fbc6c7896f2b4b3f7",
+        "nix-store-fingerprint-sha256": "4138683ff2caa81e64dd56d46db37a53c11a8a36e2d57c10cf1267edd0c99399",
+        "snix-castore-entry-tvl-cl12216": "EiQSIMxTAkRXISeNX9WE5ljUZWDpweO4bwq8dTTieL6pnb5ZGD8="
+      },
+      "name": "out",
+      "storePath": "6s51mhakgarnskf52jsg7kyq7lpi9vd3-sample"
+    }
+  ]
+}
+```
+
+### IA build
+
+```json
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "predicate": {
+    "buildDefinition": {
+      "buildType": "https://github.com/mschwaig/laut/slsa/build-types/ia/v1",
+      "externalParameters": {
+        "criticalFeatures": [],
+        "iaInput": {
+          "digest": {
+            "nix-ia-drv-fully-masked": "b2991b5479ed5971f67dd17eabf57b070adab5e6faef14e5075792935a2d190b"
+          }
+        },
+        "name": "sample",
+        "resolvedInput": {
+          "digest": {
+            "nix-store-fingerprint-sha256": "7e29bb21dd7de43de0003a2cd52939d839f8fc9c9eae91f6b5b796355d17fe2d"
+          },
+          "storePath": "kkyghffq74lxa0f42yyhhwnad3bjm1z0-sample.drv"
+        },
+        "storeDir": "/nix/store"
+      }
+    },
+    "runDetails": {
+      "builder": {
+        "id": "urn:laut:builder:sha256:f72a49c0ea0944c91c2686d510e7e7b9b9c1674407cda170bb42246264d92331",
+        "version": {}
+      },
+      "metadata": {
+        "drvPath": "321yi6x81mq9rm4miajg9jz80m0qs4nr-sample.drv",
+        "invocationId": "b9bcb2c012aa0072614c79477b0887da"
+      }
+    }
+  },
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "subject": [
+    {
+      "annotations": {
+        "narinfo": {
+          "narSize": 176,
+          "references": [
+            "bbiq7lqxxxf4jx65605ynjibxx4kxz09-sample-lib"
+          ]
+        },
+        "resolvedOutput": {
+          "digest": {
+            "nix-nar-sha256": "02c8df4286aae80b56d506391baca83b835859d298d2f82fbc6c7896f2b4b3f7",
+            "nix-store-fingerprint-sha256": "4138683ff2caa81e64dd56d46db37a53c11a8a36e2d57c10cf1267edd0c99399",
+            "snix-castore-entry-tvl-cl12216": "EiQSIMxTAkRXISeNX9WE5ljUZWDpweO4bwq8dTTieL6pnb5ZGD8="
+          },
+          "storePath": "6s51mhakgarnskf52jsg7kyq7lpi9vd3-sample"
+        }
+      },
+      "digest": {
+        "nix-nar-sha256": "22a5d8887864c59f930f44b106e61810bf2e17b4b2fb3fad429821ed7479a088"
+      },
+      "name": "out"
+    }
+  ]
 }
 ```
 

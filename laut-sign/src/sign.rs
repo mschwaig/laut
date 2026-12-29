@@ -4,7 +4,7 @@ use ml_dsa::Keypair;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::statement::{Build, IA_MASKED, IaEvidence, Output};
+use crate::statement::{Build, IA_MASKED, IaEvidence, ResolvedOutput};
 use crate::store_path::StoreIdentity;
 use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::{StorePath, hash_placeholder};
@@ -102,8 +102,7 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
         if input.path().to_absolute_path() != cfg.drv_path {
             return Err(store_path::Error::Identity(cfg.drv_path.clone()).into());
         }
-        let mut outputs = serde_json::Map::new();
-        let mut castore = json!({});
+        let mut outputs = BTreeMap::new();
         for path in &cfg.out_paths {
             let store_name = store_path::extract_store_name(path)?;
             let name = drv
@@ -111,11 +110,17 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
                 .keys()
                 .find(|slot| store_name == store_path::output_store_name(&drv_name, slot))
                 .ok_or_else(|| Error::UnassignedOutput { path: path.clone() })?;
-            let mut output = serde_json::to_value(&drv.outputs[name])?;
-            output["path"] = path.clone().into();
-            output["hash"] = nix_cmd::output_hash_from_disk(path)?.into();
-            castore[name] = content_hash::create_castore_entry(Path::new(path))?.into();
-            if outputs.insert(name.clone(), output).is_some() {
+            let info = nix_cmd::nar_info(path)?;
+            let ca = info
+                .ca
+                .as_deref()
+                .ok_or(Error::MissingField("registered content address"))?;
+            let output = ResolvedOutput {
+                identity: StoreIdentity::content_addressed(path, ca, &info.references)?,
+                nar_sha256: info.hash,
+                castore: content_hash::create_castore_entry(Path::new(path))?,
+            };
+            if outputs.insert(name.clone(), (output, info)).is_some() {
                 return Err(Error::UnassignedOutput { path: path.clone() });
             }
         }
@@ -127,10 +132,10 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
             "rdrv_computed_path": input.path().to_absolute_path(), "rdrv_aterm_ca_preimage": aterm,
         }));
         (
-            Build::Ca {
-                input_hash: input.lookup_hash(),
-                outputs: Value::Object(outputs),
-                castore,
+            Build {
+                input,
+                outputs,
+                ia: None,
             },
             debug,
         )
@@ -159,10 +164,8 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
 
     let envelope = dsse::DsseEnvelope::sign(&statement, &signing_key)?;
 
-    let (resolved, masked) = match build {
-        Build::Ca { input_hash, .. } => (input_hash, None),
-        Build::Ia { input, evidence } => (input.lookup_hash(), Some(evidence.masked)),
-    };
+    let resolved = build.input.lookup_hash();
+    let masked = build.ia.map(|ia| ia.masked);
     Ok(Some(SignedTrace {
         resolved,
         masked,
@@ -195,12 +198,12 @@ fn sign_ia_outputs(
     let masked = derivation::IaHashes::default().fully_masked(&cfg.drv_path, |p| {
         aterms.remove(p).ok_or("missing input derivation")
     })?;
-    let mut ia = IaEvidence {
+    let mut outputs = BTreeMap::new();
+    let ia = IaEvidence {
         masked,
         drv_path: StorePath::<String>::from_absolute_path(cfg.drv_path.as_bytes())
             .map_err(|_| store_path::Error::Identity(cfg.drv_path.clone()))?
             .to_string(),
-        outputs: BTreeMap::new(),
     };
     let recursive_drvs: BTreeMap<String, DrvJson> = serde_json::from_str(&recursive_raw)?;
     let mut walker = ia_closure::Walker::from_derivations(recursive_drvs.values())?;
@@ -226,10 +229,10 @@ fn sign_ia_outputs(
         let NixHash::Sha256(nar_sha256) = result.nar_hash else {
             return Err(Error::MissingField("SHA-256 NAR hash"));
         };
-        ia.outputs.insert(
+        outputs.insert(
             name.clone(),
             (
-                Output {
+                ResolvedOutput {
                     identity: result.identity,
                     nar_sha256,
                     castore: result.castore_entry_base64,
@@ -306,9 +309,10 @@ fn sign_ia_outputs(
     };
 
     Ok((
-        Build::Ia {
+        Build {
             input,
-            evidence: ia,
+            outputs,
+            ia: Some(ia),
         },
         debug_data,
     ))

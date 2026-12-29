@@ -26,6 +26,43 @@ pub struct StoreIdentity {
 }
 
 impl StoreIdentity {
+    /// Use the registered address, not the final NAR hash: Nix masks self
+    /// references when assigning a path and then fills them in for storage.
+    pub fn content_addressed(path: &str, ca: &str, references: &[String]) -> Result<Self, Error> {
+        use nix_compat::nixhash::{self, NixHash};
+        let invalid = || Error::Identity(path.to_owned());
+        let name = extract_store_name(path)?;
+        let mut refs = references
+            .iter()
+            .map(|s| format!("{STORE_DIR}/{s}"))
+            .collect::<std::collections::BTreeSet<_>>();
+        let self_ref = refs.remove(path);
+        let (method, raw) = if let Some(raw) = ca.strip_prefix("fixed:r:") {
+            ("fixed:out:r", raw)
+        } else if let Some(raw) = ca.strip_prefix("fixed:") {
+            ("fixed:out", raw)
+        } else if let Some(raw) = ca.strip_prefix("text:") {
+            ("text", raw)
+        } else {
+            return Err(invalid());
+        };
+        let hash = nixhash::from_str(raw, None).map_err(|_| invalid())?;
+        let (kind, digest) = match (method, &hash) {
+            ("text", NixHash::Sha256(bytes)) if !self_ref => ("text", *bytes),
+            ("fixed:out:r", NixHash::Sha256(bytes)) => ("source", *bytes),
+            ("fixed:out" | "fixed:out:r", _) if refs.is_empty() && !self_ref => (
+                "output:out",
+                Sha256::digest(format!("{method}:{}:", hash.to_nix_hex_string())).into(),
+            ),
+            _ => return Err(invalid()),
+        };
+        let id = Self::fingerprint(&name, kind, digest, refs, self_ref)?;
+        if id.path().to_absolute_path() != path {
+            return Err(invalid());
+        }
+        Ok(id)
+    }
+
     pub fn ia_output(name: &str, slot: &str, masked: &str) -> Result<Self, Error> {
         let hash = HEXLOWER
             .decode(masked.as_bytes())

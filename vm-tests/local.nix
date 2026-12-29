@@ -84,6 +84,7 @@ testLib.runTest {
     rows = sql("SELECT input_hash, signature FROM traces WHERE length(input_hash) = 32").splitlines()
     assert len(rows) == 4, rows
     signatures = {}
+    resolutions = {}
     def project(fingerprint):
         buf = bytearray(20)
         for i, b in enumerate(bytes.fromhex(fingerprint)):
@@ -96,29 +97,38 @@ testLib.runTest {
         statement = verify_envelope(token)
         definition = statement["predicate"]["buildDefinition"]
         from_ia = token not in ca_tokens
-        mode = "ia/draft" if from_ia else "ca/v1"
+        mode = "ia/v1" if from_ia else "ca/v1"
         assert definition["buildType"] == f"https://github.com/mschwaig/laut/slsa/build-types/{mode}"
         params = definition["externalParameters"]
         fp = "nix-store-fingerprint-sha256"
         subject, = statement["subject"]
         assert subject["name"] == "out"
+        assert params["storeDir"] == "/nix/store"
+        assert project(params["resolvedInput"]["digest"][fp]) == key
+        assert params["resolvedInput"]["storePath"] == key + "-" + params["name"] + ".drv"
+        info = subject["annotations"]["narinfo"]
+        assert info["narSize"] > 0 and info["references"] == []
+        assert ("ca" in info) == (not from_ia)
         if from_ia:
-            assert project(params["resolvedInput"]["digest"][fp]) == key
             scheme = "nix-ia-drv-fully-masked"
             masked = params["iaInput"]["digest"][scheme]
             assert sql(f"SELECT signature FROM traces WHERE input_hash = '{scheme}/{masked}'") == token
             subject = subject["annotations"]["resolvedOutput"]
-            path = params["storeDir"] + "/" + project(subject["digest"][fp]) + "-" + params["name"]
         else:
-            assert params["resolvedInput"]["digest"]["nix-ca-rdrv"] == key
-            path = subject["digest"]["nix-ca-store-path"]
+            assert "iaInput" not in params
+            assert "resolvedOutput" not in subject["annotations"]
+            assert statement["predicate"]["runDetails"]["metadata"]["drvPath"] == params["resolvedInput"]["storePath"]
         digest = subject["digest"]
+        assert subject["storePath"] == project(digest[fp]) + "-" + params["name"]
+        path = params["storeDir"] + "/" + subject["storePath"]
+        resolutions[key, from_ia] = (params["resolvedInput"], digest)
         identity = (key, path, digest["nix-nar-sha256"])
         assert identity in expected.values(), (identity, expected)
         signatures[key, from_ia] = token
 
     for key, _, _ in expected.values():
         assert (key, False) in signatures and (key, True) in signatures, signatures.keys()
+        assert resolutions[key, False] == resolutions[key, True]
 
     ca_greeting = machine.succeed(f"nix-instantiate {chain} -A greeting").strip()
     ia_greeting = machine.succeed(f"nix-instantiate {chain} -A greeting {ia}").strip()

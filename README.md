@@ -235,7 +235,8 @@ This compares all registered output NAR hashes, sizes and direct references
 against one signed output map. It trusts the builder's choice of inputs. It
 doesn't check the referenced objects, rehash the store, or use `verify.json`.
 `laut verify` still requires a grounded build under the configured policy;
-it never falls back to this command. Both use [the same IA statement](docs/ia-draft.md).
+it never falls back to this command. Both checks use [the same signed
+statement](docs/slsa-provenance-v1.md#using-a-statement).
 
 ### How does it work
 

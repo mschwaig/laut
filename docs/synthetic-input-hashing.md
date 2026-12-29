@@ -1,6 +1,6 @@
-# Synthetic resolved-input identity: draft specification
+# Synthetic resolved-input identity
 
-This is the **request** named by `nix-ca-rdrv`, not the identity of any
+This is the **request** identified by `resolvedInput`, not the identity of any
 output it produces. The input is a stored IA derivation and a resolution of
 every selected `(input derivation, output name)` to a final path. Use the
 [output assignment](synthetic-output-hashing.md) for ordinary dependencies
@@ -33,13 +33,13 @@ For conventional static `Derive` ATerms with one resolution per input:
    lowercase_hex(SHA256(A)) || ":/nix/store:" || name || ".drv"
    ```
 
-   SHA-256, fold and encode the fingerprint as in the [output path
-   construction](synthetic-output-hashing.md#pass-1-assign-the-path). The
-   32-character hash part is the digest, not the SHA-256 of `A` alone.
+   Sign the full SHA-256 of this fingerprint as `nix-store-fingerprint-sha256`.
+   Fold and encode it as in the [output path construction](synthetic-output-hashing.md#pass-1-assign-the-path)
+   to get the 32-character hash part used for lookup.
 
 ## Domain and argument
 
-Restrict this draft to UTF-8 ATerms with unambiguous, non-overlapping
+The argument applies to UTF-8 ATerms with unambiguous, non-overlapping
 substitutions, unchanged map keys, no source needing readdressing after set
 construction, and no introduced matches (including across replacement edges).
 Identity substitutions are inert. Under these assumptions each replacement

@@ -59,12 +59,7 @@ pub fn verify_resolved_trace_signature(
     trusted_keys: &[TrustedKey],
 ) -> Option<(serde_json::Value, String)> {
     let (s, kid) = authenticate(serialized, trusted_keys)?;
-    let matches = if statement::from_ia(&s) {
-        statement::check_resolution(&s).as_ref() == Some(expected_input)
-    } else {
-        statement::nix_input_hash(&s) == Some(expected_input.lookup_hash().as_str())
-    };
-    matches.then_some((s, kid))
+    (statement::check_resolution(&s).as_ref() == Some(expected_input)).then_some((s, kid))
 }
 
 pub(crate) fn authenticate(
@@ -81,9 +76,8 @@ pub(crate) fn authenticate(
             continue;
         };
         // The local fingerprint and path computations use this logical store.
-        if statement::from_ia(&statement)
-            && statement["predicate"]["buildDefinition"]["externalParameters"]["storeDir"]
-                != nix_compat::store_path::STORE_DIR
+        if statement["predicate"]["buildDefinition"]["externalParameters"]["storeDir"]
+            != nix_compat::store_path::STORE_DIR
         {
             return None;
         }
@@ -115,39 +109,42 @@ mod tests {
     }
 
     fn claim(key: &SigningKey, input: &StoreIdentity, from_ia: bool) -> serde_json::Value {
-        let evidence = statement::IaEvidence {
-            masked: "0".repeat(64),
-            drv_path: input.path().to_string(),
+        let ca = format!("fixed:r:sha256:{}", "0".repeat(52));
+        let path: nix_compat::store_path::StorePath<String> =
+            nix_compat::store_path::build_ca_path(
+                "test",
+                &nix_compat::nixhash::CAHash::Nar(nix_compat::nixhash::NixHash::Sha256([0; 32])),
+                Vec::<&str>::new(),
+                false,
+            )
+            .unwrap();
+        let build = statement::Build {
+            input: input.clone(),
+            ia: from_ia.then(|| statement::IaEvidence {
+                masked: "0".repeat(64),
+                drv_path: input.path().to_string(),
+            }),
             outputs: std::collections::BTreeMap::from([(
                 "out".into(),
                 (
-                    statement::Output {
-                        identity: StoreIdentity::from_hex("test", &"1".repeat(64)).unwrap(),
-                        nar_sha256: [2; 32],
+                    statement::ResolvedOutput {
+                        identity: StoreIdentity::content_addressed(
+                            &path.to_absolute_path(),
+                            &ca,
+                            &[],
+                        )
+                        .unwrap(),
+                        nar_sha256: [0; 32],
                         castore: "CgA".into(),
                     },
                     statement::NarInfo {
-                        hash: "2".repeat(64),
+                        hash: [0; 32],
                         size: 128,
                         references: vec![],
+                        ca: (!from_ia).then_some(ca),
                     },
                 ),
             )]),
-        };
-        let outputs = json!({"out":{"path":input.path().to_absolute_path(),"hash":format!("sha256:{}","0".repeat(52))}});
-        let hash = input.lookup_hash();
-        let castore = json!({"out":"CgA"});
-        let build = if from_ia {
-            statement::Build::Ia {
-                input: input.clone(),
-                evidence,
-            }
-        } else {
-            statement::Build::Ca {
-                input_hash: hash,
-                outputs,
-                castore,
-            }
         };
         statement::build_trace_statement(
             &build,
@@ -233,10 +230,6 @@ mod tests {
             let mut statement = claim(&key, &input, from_ia);
             statement["predicate"]["buildDefinition"]["externalParameters"]["storeDir"] =
                 json!("/other/store");
-            if !from_ia {
-                assert!(DsseEnvelope::sign(&statement, &key).is_err());
-                continue;
-            }
             let env = DsseEnvelope::sign(&statement, &key).unwrap();
             let serialized = serde_json::to_string(&env).unwrap();
             assert!(verify_resolved_trace_signature(&input, &serialized, &trusted).is_none());
@@ -244,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_evidence_survives_an_unknown_conversion_but_does_not_ground_a_build() {
+    fn unknown_resolved_identifiers_do_not_ground_a_build() {
         let key = SigningKey::from_seed(&[7; 32].into());
         let trusted = trusted_entry(&key);
         let input = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
@@ -254,12 +247,20 @@ mod tests {
         };
         let original = sign(&s);
         assert!(verify_resolved_trace_signature(&input, &original, &trusted).is_some());
-        s["predicate"]["buildDefinition"]["externalParameters"]["conversion"] = json!("future");
-        let future = sign(&s);
-        assert!(authenticate(&future, &trusted).is_some());
-        assert!(verify_resolved_trace_signature(&input, &future, &trusted).is_none());
-        s["predicate"]["buildDefinition"]["externalParameters"]["conversion"] =
-            json!(statement::CONVERSION);
+        for path in [
+            "/predicate/buildDefinition/externalParameters/resolvedInput/digest",
+            "/subject/0/annotations/resolvedOutput/digest",
+        ] {
+            let mut future = s.clone();
+            *future.pointer_mut(path).unwrap() = json!({"future-id": "opaque"});
+            let serialized = sign(&future);
+            let (authenticated, _) = authenticate(&serialized, &trusted).unwrap();
+            assert_eq!(
+                statement::nar_info(&authenticated["subject"][0]),
+                statement::nar_info(&s["subject"][0])
+            );
+            assert!(verify_resolved_trace_signature(&input, &serialized, &trusted).is_none());
+        }
         s["subject"][0]["annotations"]["resolvedOutput"]["storePath"] = json!("wrong");
         assert!(verify_resolved_trace_signature(&input, &sign(&s), &trusted).is_none());
         s["subject"][0]["annotations"]["narinfo"]["references"] = json!(["invalid"]);

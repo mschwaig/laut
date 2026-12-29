@@ -167,16 +167,6 @@ pub fn derivation_aterm(drv_path: &str) -> Result<String, Error> {
     )
 }
 
-/// `nix-store --query --hash <path>` - returns the trimmed `hashAlgo:hash` line.
-pub fn output_hash_from_disk(out_path: &str) -> Result<String, Error> {
-    let raw = run_utf8(
-        "nix-store",
-        &["--query", "--hash", out_path],
-        "nix-store --query --hash",
-    )?;
-    Ok(raw.trim().to_owned())
-}
-
 fn path_info(path: &str) -> Result<serde_json::Value, Error> {
     let raw = run(
         "nix",
@@ -220,7 +210,8 @@ pub fn nar_info(path: &str) -> Result<crate::statement::NarInfo, Error> {
         .collect::<Result<Vec<_>, _>>()?;
     references.sort();
     Ok(crate::statement::NarInfo {
-        hash: data_encoding::HEXLOWER.encode(&hash),
+        ca: serde_json::from_value(entry["ca"].clone())?,
+        hash,
         size: entry["narSize"].as_u64().ok_or_else(invalid)?,
         references,
     })
