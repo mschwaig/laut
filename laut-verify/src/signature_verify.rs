@@ -126,8 +126,9 @@ mod tests {
             }),
             outputs: std::collections::BTreeMap::from([(
                 "out".into(),
-                (
-                    statement::ResolvedOutput {
+                statement::BuildOutput {
+                    local: None,
+                    resolved: statement::ResolvedOutput {
                         identity: StoreIdentity::content_addressed(
                             &path.to_absolute_path(),
                             &ca,
@@ -137,13 +138,13 @@ mod tests {
                         nar_sha256: [0; 32],
                         castore: "CgA".into(),
                     },
-                    statement::NarInfo {
+                    registered: statement::NarInfo {
                         hash: [0; 32],
                         size: 128,
                         references: vec![],
                         ca: (!from_ia).then_some(ca),
                     },
-                ),
+                },
             )]),
         };
         statement::build_trace_statement(

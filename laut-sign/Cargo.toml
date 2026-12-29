@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aho-corasick = "1"
+prost = "0.13"
 nix-compat = { workspace = true }
 laut-compat = { workspace = true }
 snix-castore = { git = "https://github.com/mschwaig/snix", rev = "0c2bbdcd6da0c2756b326f3890d85655fba9212a" }

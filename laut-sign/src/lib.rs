@@ -15,6 +15,7 @@ pub mod dsse;
 pub mod http_cache;
 pub mod ia_closure;
 pub mod keyfiles;
+pub mod local_content;
 pub mod nix_cmd;
 pub mod sign;
 pub mod statement;

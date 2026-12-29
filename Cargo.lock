@@ -1648,12 +1648,14 @@ dependencies = [
 name = "laut-sign"
 version = "0.4.0"
 dependencies = [
+ "aho-corasick",
  "base64",
  "data-encoding",
  "laut-compat",
  "ml-dsa",
  "nix-compat",
  "pkcs8 0.11.0",
+ "prost",
  "rand",
  "regex",
  "rusqlite",

@@ -4,7 +4,7 @@ use ml_dsa::Keypair;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::statement::{Build, IA_MASKED, IaEvidence, ResolvedOutput};
+use crate::statement::{Build, BuildOutput, IA_MASKED, IaEvidence, ResolvedOutput};
 use crate::store_path::StoreIdentity;
 use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::{StorePath, hash_placeholder};
@@ -115,12 +115,18 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
                 .ca
                 .as_deref()
                 .ok_or(Error::MissingField("registered content address"))?;
-            let output = ResolvedOutput {
-                identity: StoreIdentity::content_addressed(path, ca, &info.references)?,
-                nar_sha256: info.hash,
-                castore: content_hash::create_castore_entry(Path::new(path))?,
+            let identity = StoreIdentity::content_addressed(path, ca, &info.references)?;
+            let (castore, local) = content_hash::native_output(Path::new(path), &info)?;
+            let output = BuildOutput {
+                resolved: ResolvedOutput {
+                    identity,
+                    nar_sha256: info.hash,
+                    castore,
+                },
+                registered: info,
+                local,
             };
-            if outputs.insert(name.clone(), (output, info)).is_some() {
+            if outputs.insert(name.clone(), output).is_some() {
                 return Err(Error::UnassignedOutput { path: path.clone() });
             }
         }
@@ -211,6 +217,7 @@ fn sign_ia_outputs(
     if cfg.out_paths.len() != drv.outputs.len() {
         return Err(Error::MissingField("declared output in OUT_PATHS"));
     }
+    let mut requested = Vec::new();
     for (name, entry) in &drv.outputs {
         let path = entry
             .path
@@ -225,20 +232,25 @@ fn sign_ia_outputs(
             return Err(Error::UnassignedOutput { path: path.into() });
         }
         let info = nix_cmd::nar_info(path)?;
+        walker.track_output(path, &info);
+        requested.push((name, path, info));
+    }
+    for (name, path, info) in requested {
         let result = walker.root_result(path)?;
         let NixHash::Sha256(nar_sha256) = result.nar_hash else {
             return Err(Error::MissingField("SHA-256 NAR hash"));
         };
         outputs.insert(
             name.clone(),
-            (
-                ResolvedOutput {
+            BuildOutput {
+                resolved: ResolvedOutput {
                     identity: result.identity,
                     nar_sha256,
                     castore: result.castore_entry_base64,
                 },
-                info,
-            ),
+                registered: info,
+                local: walker.take_local_content(path),
+            },
         );
     }
 

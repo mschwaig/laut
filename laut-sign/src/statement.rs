@@ -76,9 +76,15 @@ pub struct IaEvidence {
     pub drv_path: String,
 }
 
+pub struct BuildOutput {
+    pub resolved: ResolvedOutput,
+    pub registered: NarInfo,
+    pub local: Option<crate::local_content::LocalContent>,
+}
+
 pub struct Build {
     pub input: StoreIdentity,
-    pub outputs: BTreeMap<String, (ResolvedOutput, NarInfo)>,
+    pub outputs: BTreeMap<String, BuildOutput>,
     pub ia: Option<IaEvidence>,
 }
 
@@ -326,7 +332,9 @@ pub fn build_trace_statement(
         CA_BUILD_TYPE
     };
     let mut subjects = Vec::with_capacity(build.outputs.len());
-    for (slot, (output, info)) in &build.outputs {
+    for (slot, item) in &build.outputs {
+        let output = &item.resolved;
+        let info = &item.registered;
         let resolved = json!({
             "storePath": output.identity.path().to_string(),
             "digest": {
@@ -349,6 +357,13 @@ pub fn build_trace_statement(
             narinfo["ca"] = ca.clone().into();
         }
         subject["annotations"]["narinfo"] = narinfo;
+        if let Some(local) = &item.local {
+            let scheme = crate::local_content::SCHEME;
+            subject["annotations"]["localContent"] = json!({
+                "digest": {scheme: data_encoding::HEXLOWER.encode(&local.digest)},
+                "slots": local.slots,
+            });
+        }
         subjects.push(subject);
     }
     let mut versions = serde_json::Map::new();
@@ -391,19 +406,20 @@ pub(crate) fn test_build() -> Build {
         ia: None,
         outputs: BTreeMap::from([(
             "out".into(),
-            (
-                ResolvedOutput {
+            BuildOutput {
+                local: None,
+                resolved: ResolvedOutput {
                     identity,
                     nar_sha256: [0; 32],
                     castore: "-_8".into(),
                 },
-                NarInfo {
+                registered: NarInfo {
                     ca: Some(format!("fixed:r:sha256:{}", "0".repeat(52))),
                     hash: [0; 32],
                     size: 128,
                     references: vec![],
                 },
-            ),
+            },
         )]),
     }
 }
@@ -476,7 +492,7 @@ mod tests {
             masked: "a".repeat(64),
             drv_path: format!("{}-test.drv", "1".repeat(32)),
         });
-        let info = &mut build.outputs.get_mut("out").unwrap().1;
+        let info = &mut build.outputs.get_mut("out").unwrap().registered;
         info.ca = None;
         info.hash = [1; 32];
         let ia = build_trace_statement(&build, None, 1, None, None, "urn:example:test").unwrap();

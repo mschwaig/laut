@@ -193,6 +193,21 @@ NAR hash without changing the NAR size. If `dev` contains no references,
 its two NAR hashes can agree even though the two store paths differ. The
 fields have the same meaning in both cases.
 
+### Comparing an output independently of its references
+
+Suppose the path of a library changes in a script. Does that explain the
+entire difference, or did a line of the script change too? Both build types
+can include `annotations.localContent` on the original subject. Its
+[local digest](known-schemes/nix-nar-local-sha256.md) describes the script
+with the hash parts of registered references replaced by numbered slots.
+The first distinct reference gets the first slot, wherever its path sorts.
+
+The `slots` array says which entry in `narinfo.references` each slot denotes.
+For IA, `resolvedFingerprint` can distinguish different realizations at the
+same referenced path. Neither the bindings nor the dependency contents enter
+the local digest. This is signed diagnostic information. It does not authorize
+a substitution or contribute to agreement between builders.
+
 ## Identifiers
 
 These are the schemes `laut` checks. A consumer must recognize the identifiers
@@ -357,7 +372,8 @@ paths in the files differ.
 Compare `resolvedInput` in the two statements. Then compare the CA subject's
 `storePath` and `digest` with the IA subject's `annotations.resolvedOutput`.
 For this pair they agree exactly. The IA file you download still has the
-NAR hash starting with `22a5`, not `02c8`.
+NAR hash starting with `22a5`, not `02c8`. The local digest starting with
+`3a95` agrees: only the spelling of the library's path changed.
 
 ### Native CA build
 
@@ -394,6 +410,12 @@ NAR hash starting with `22a5`, not `02c8`.
   "subject": [
     {
       "annotations": {
+        "localContent": {
+          "digest": {
+            "nix-nar-local-sha256": "3a9539b8f228259b6974532a2ec9499b0c8520a077cb5c27d6b539c9d1591df1"
+          },
+          "slots": [{"reference": 0}]
+        },
         "narinfo": {
           "ca": "fixed:r:sha256:1xxknkr9cy3cphpzillqs9cmi0rvm2n1nf86smb0ps5ahr1dzj02",
           "narSize": 176,
@@ -454,6 +476,17 @@ NAR hash starting with `22a5`, not `02c8`.
   "subject": [
     {
       "annotations": {
+        "localContent": {
+          "digest": {
+            "nix-nar-local-sha256": "3a9539b8f228259b6974532a2ec9499b0c8520a077cb5c27d6b539c9d1591df1"
+          },
+          "slots": [
+            {
+              "reference": 0,
+              "resolvedFingerprint": "adb99ac588647469a766814931ee8b659577f5cd83f87c34c21e721ac578ab2f"
+            }
+          ]
+        },
         "narinfo": {
           "narSize": 176,
           "references": [

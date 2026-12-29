@@ -19,8 +19,10 @@ use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
 
 use crate::drv_json::{self, DrvJson};
+use crate::local_content::LocalContent;
 use crate::nix_cmd;
 use crate::store_path::{self, StoreIdentity, extract_store_hash, extract_store_name};
+use nix_compat::nar::writer::r#async::{Field, Layout};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -64,6 +66,10 @@ impl MemoEntry {
 /// Recursive walker; one instance covers the closure of all roots passed
 /// through it (the memo is shared).
 pub struct Walker {
+    // Only requested signer outputs, never the whole closure. A sibling
+    // may be visited before its own turn in the output map.
+    registered: HashMap<String, Vec<String>>,
+    local: HashMap<String, LocalContent>,
     visiting: HashSet<String>,
     memo: HashMap<String, MemoEntry>,
     global_hashes: BTreeSet<String>,
@@ -78,6 +84,8 @@ impl Walker {
         derivations: impl IntoIterator<Item = &'a DrvJson>,
     ) -> Result<Self, Error> {
         let mut walker = Self {
+            registered: HashMap::new(),
+            local: HashMap::new(),
             visiting: HashSet::new(),
             memo: HashMap::new(),
             global_hashes: BTreeSet::new(),
@@ -115,6 +123,20 @@ impl Walker {
             walker.memo.remove(&path);
         }
         Ok(walker)
+    }
+
+    pub(crate) fn track_output(&mut self, path: &str, info: &crate::statement::NarInfo) {
+        if info.references.is_empty() {
+            self.local
+                .insert(path.to_owned(), LocalContent::unreferenced(info.hash));
+        } else {
+            self.registered
+                .insert(path.to_owned(), info.references.clone());
+        }
+    }
+
+    pub(crate) fn take_local_content(&mut self, path: &str) -> Option<LocalContent> {
+        self.local.remove(path)
     }
 
     /// Synthetic CA hash (32-char nixbase32) of `path`'s rewritten-content
@@ -162,7 +184,24 @@ impl Walker {
         refs_as_ca.dedup();
 
         let name = extract_store_name(path)?;
-        let (hash, self_ref) = nar_modulo(contents, deps_rewrites, self_ia_hash)?;
+        let (_, nar, layout) =
+            crate::content_hash::render_nar(contents).map_err(|e| Error::Hash(e.to_string()))?;
+        if let Some(refs) = self.registered.remove(path)
+            && let Some(mut local) = LocalContent::compute(Path::new(path), &refs, &nar, &layout)
+        {
+            // Only link identities actually used in this pass. A registered
+            // edge need not be a synthetic rewrite (e.g. a source or FOD).
+            for slot in &mut local.slots {
+                let reference = &refs[slot.reference];
+                let target = format!("{}/{reference}", nix_compat::store_path::STORE_DIR);
+                if deps_rewrites.contains_key(&reference[..32]) {
+                    slot.resolved_fingerprint =
+                        self.lookup(&target).map(StoreIdentity::fingerprint_hex);
+                }
+            }
+            self.local.insert(path.to_owned(), local);
+        }
+        let (hash, self_ref) = nar_modulo(nar, layout, deps_rewrites, self_ia_hash);
         Ok(StoreIdentity::fingerprint(
             &name,
             "source",
@@ -217,18 +256,13 @@ impl Walker {
 /// Snix's rewrite_to_ca_pass1 only returns a compressed path. Render the
 /// same dependency-rewritten NAR here so we retain the full addressing hash.
 fn nar_modulo(
-    path: &Path,
+    mut nar: Vec<u8>,
+    layout: Layout,
     rewrites: HashMap<String, String>,
     own: String,
-) -> Result<([u8; 32], bool), Error> {
-    use nix_compat::nar::writer::r#async::{Field, Layout};
+) -> ([u8; 32], bool) {
     use sha2::{Digest, Sha256};
-    use snix_castore::{
-        blobservice::memory::MemoryBlobService,
-        directoryservice::memory::MemoryDirectoryService,
-        import::fs::ingest_path,
-        refscan::{RewriteEntry, RewritePattern, rewrite_in_place},
-    };
+    use snix_castore::refscan::{RewriteEntry, RewritePattern, rewrite_in_place};
     let mask = || RewriteEntry {
         replacement: vec![0; own.len()],
         needle: own.clone(),
@@ -246,22 +280,6 @@ fn nar_modulo(
             .chain([mask()])
             .collect(),
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Error::Hash(e.to_string()))?;
-    let mut nar = Vec::new();
-    let mut layout = Layout::default();
-    runtime.block_on(async {
-        let blobs = MemoryBlobService::default();
-        let dirs = MemoryDirectoryService::default();
-        let node = ingest_path::<_, _, _, String>(blobs.clone(), dirs.clone(), path, None)
-            .await
-            .map_err(|e| Error::Hash(e.to_string()))?;
-        snix_store::nar::write_nar_with_layout(&mut nar, &node, blobs, dirs, Some(&mut layout))
-            .await
-            .map_err(|e| Error::Hash(e.to_string()))
-    })?;
     // Match the pinned Snix pass 1: rewrite each field once, preserving
     // dependency hashes in filenames and recording absolute self positions.
     let mut positions = Vec::new();
@@ -280,7 +298,7 @@ fn nar_modulo(
     for position in &positions {
         hash.update(format!("|{position}"));
     }
-    Ok((hash.finalize().into(), !positions.is_empty()))
+    (hash.finalize().into(), !positions.is_empty())
 }
 
 #[cfg(test)]
@@ -597,7 +615,8 @@ mod identity_tests {
             &refs,
         )
         .unwrap();
-        let (digest, self_ref) = nar_modulo(dir.path(), rewrites, own).unwrap();
+        let (_, nar, layout) = crate::content_hash::render_nar(dir.path()).unwrap();
+        let (digest, self_ref) = nar_modulo(nar, layout, rewrites, own);
         assert!(self_ref);
         let id =
             StoreIdentity::fingerprint("test", "source", digest, refs.into(), self_ref).unwrap();
