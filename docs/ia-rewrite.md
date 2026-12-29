@@ -1,7 +1,7 @@
 # Checking synthetic output hashing against the same IA bytes
 
-The [draft output specification](synthetic-output-hashing.md) defines the
-candidate rules independently and lists their implementation obligations.
+The [output specification](synthetic-output-hashing.md) defines the rules
+independently and lists their implementation obligations.
 
 These checks exercise the same source-aware walker used for signing and
 verification. Only the experimental `.#nix-seeded` package includes the
@@ -22,11 +22,11 @@ claims, and make the regression part of release testing. Coordinate signer and
 verifier upgrades and reissue affected traces; if verifiers cannot distinguish
 affected claims, exclude the suspect evidence until it can be checked again.
 
-A fix can retain [`synthetic-ia/v1`](slsa-provenance-v1.md#input-addressed-derivations) if it
-restores a documented rule and verifiers can reject incorrect old claims.
-If the rule changes, or old and corrected claims need distinct interpretations,
-use a new signed build type and require verifiers to distinguish them. A binary
-version bump alone does not change what a signed claim means.
+A fix can retain the existing identifiers if it restores a documented rule
+and verifiers can reject incorrect claims. An incompatible change to an
+[identifier](slsa-provenance-v1.md#additional-identifiers) requires a new
+scheme name. If what the execution itself asserts changes, distinguish the
+build types. A binary version bump alone does not change what a signed claim means.
 
 Agreement with Nix's converter is differential evidence, not proof that either
 implementation is correct. Specify the rules independently (which references
@@ -111,7 +111,7 @@ This follows from three different operations in the pinned Nix sources:
 The converter therefore cannot be a universal oracle for our hash-based
 external substitution. The bare cases are informative even though the
 dependency remains in both reference sets. Changing laut to full-path matching
-would change the draft contract; these cases alone do not justify that.
+would change the contract; these cases alone do not justify that.
 
 For the bare fixtures the original hash is `n19bdr730l2p2dj0m31i3c6h5585q1gv`.
 Both fingerprints include exactly the same reference,
@@ -189,10 +189,9 @@ also prevents a replacement's suffix from forming a second match with the
 next input chunk. All 99 medium records replayed unchanged; the five hello
 and eight seeded identities remained byte-for-byte identical in the reports.
 
-This research branch has not assigned a new build-type version. The corrections
-can affect claims beyond those samples. Before deployment, review admission of
-older claims per the versioning policy above, including dependencies for which
-a verifier does not have the bytes to recompute an identity.
+These comparisons cover only the sampled objects. The corrections can also
+affect dependencies for which a verifier does not have the bytes to recompute
+an identity.
 
 ## Medium checkpoint replay
 

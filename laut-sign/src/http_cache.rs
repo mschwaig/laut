@@ -169,7 +169,7 @@ mod tests {
         let url = format!("http://{}/cache/", listener.local_addr().unwrap());
         let key = crate::keyfiles::SigningKey::from_seed(&[7; 32].into());
         let statement = crate::statement::build_trace_statement(
-            &crate::statement::Build::Ca { input_hash:"0".repeat(32), outputs:serde_json::json!({"out": {"path": format!("/nix/store/{}-test", "0".repeat(32)), "hash": format!("sha256:{}", "0".repeat(52))}}), castore:serde_json::json!({"out": "CgA"}) },
+            &crate::statement::test_build(),
             None,
             42,
             None,

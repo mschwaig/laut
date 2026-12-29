@@ -147,14 +147,8 @@ impl<B: Backend> Orchestrator<B> {
                     .map(|subject| {
                         let slot = subject["name"].as_str()?;
                         let output = udrv.outputs.get(slot)?;
-                        if !signed_from_ia {
-                            return Some((
-                                output.clone(),
-                                ResolvedOutput::Path(statement::nix_output_path(subject)?.into()),
-                            ));
-                        }
-                        let digest = &subject["annotations"]["resolvedOutput"]["digest"];
-                        let identity = statement::output_identity(&udrv.name, subject)?;
+                        let (identity, nar_sha256) =
+                            statement::resolved_output(&udrv.name, subject, signed_from_ia)?;
                         if let Some(local) = self
                             .walker
                             .as_ref()
@@ -164,7 +158,6 @@ impl<B: Backend> Orchestrator<B> {
                                 return None;
                             }
                         }
-                        let nar_sha256 = digest[statement::NIX_NAR_SHA256].as_str()?.to_owned();
                         Some((
                             output.clone(),
                             ResolvedOutput::Signed {

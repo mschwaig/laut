@@ -1,9 +1,10 @@
 # `snix-castore-entry-tvl-cl12216`
 
-For each subject, `laut` serializes the output as a Snix castore `Entry`
+For each resolved object, `laut` serializes the output as a Snix castore `Entry`
 protobuf with an empty root name and no length prefix, then encodes the
-bytes in standard base64 with padding. For synthetic IA builds the entry
-describes the rewritten output.
+bytes in standard base64 with padding. The entry appears in the CA subject's
+`digest` or in the IA subject's `annotations.resolvedOutput.digest`, where
+it describes the rewritten output.
 
 The suffix identifies the directory size calculation introduced in
 [TVL CL 12216](https://cl.tvl.fyi/c/depot/+/12216): each descendant counts

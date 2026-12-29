@@ -190,16 +190,8 @@ mod tests {
     use crate::statement::*;
     fn fixture() -> (SigningKey, DsseEnvelope) {
         let key = SigningKey::from_seed(&[0x65; 32].into());
-        let outputs = json!({"out": {
-            "path": format!("/nix/store/{}-test", "0".repeat(32)),
-            "hash": format!("sha256:{}", "0".repeat(52)),
-        }});
         let statement = build_trace_statement(
-            &crate::statement::Build::Ca {
-                input_hash: "0".repeat(32),
-                outputs: outputs,
-                castore: json!({"out": "CgA"}),
-            },
+            &test_build(),
             None,
             42,
             Some("nix"),
@@ -313,42 +305,26 @@ mod tests {
             json!({"format": "alternative-tree", "root": "opaque"});
         let signed = DsseEnvelope::sign(&statement, &key).unwrap();
         assert_eq!(signed.verify(&key.verifying_key()).unwrap(), statement);
-        assert_eq!(
-            nix_input_hash(&statement),
-            Some("00000000000000000000000000000000")
-        );
+        assert_eq!(check_resolution(&statement), Some(test_build().input));
     }
 
     #[test]
     fn laut_requires_nix_identifiers_for_the_input_and_every_output() {
         let (key, envelope) = fixture();
         let mut statement = envelope.verify(&key.verifying_key()).unwrap();
-        let digest = &mut statement["subject"][0]["digest"];
-        digest.as_object_mut().unwrap().remove(SNIX_CASTORE_ENTRY);
-        let mut dev = statement["subject"][0].clone();
-        dev["name"] = json!("dev");
-        statement["subject"].as_array_mut().unwrap().push(dev);
-        let signed = DsseEnvelope::sign(&statement, &key).unwrap();
-        assert_eq!(signed.verify(&key.verifying_key()).unwrap(), statement);
-
+        statement["subject"][0]["digest"]
+            .as_object_mut()
+            .unwrap()
+            .remove(SNIX_CASTORE_ENTRY);
+        DsseEnvelope::sign(&statement, &key).unwrap();
         for (resource, scheme, malformed) in [
             (
                 "/predicate/buildDefinition/externalParameters/resolvedInput",
-                NIX_RESOLVED_INPUT,
-                "e".repeat(32),
+                NIX_STORE_FINGERPRINT,
+                "0".repeat(63),
             ),
-            (
-                "/predicate/buildDefinition/externalParameters/resolvedInput",
-                NIX_RESOLVED_INPUT,
-                "0".repeat(31),
-            ),
-            ("/subject/0", NIX_CA_STORE_PATH, "relative/path".into()),
-            (
-                "/subject/1",
-                NIX_CA_STORE_PATH,
-                format!("/tmp/{}-test", "0".repeat(32)),
-            ),
-            ("/subject/1", NIX_NAR_SHA256, "A".repeat(64)),
+            ("/subject/0", NIX_STORE_FINGERPRINT, "0".repeat(64)),
+            ("/subject/0", NIX_NAR_SHA256, "A".repeat(64)),
             ("/subject/0", NIX_NAR_SHA256, "0".repeat(63)),
         ] {
             let mut bad = statement.clone();

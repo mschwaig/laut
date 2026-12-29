@@ -1,11 +1,11 @@
-# Synthetic IA output identity: draft specification
+# Synthetic IA output identity
 
 **Question.** Given an IA output tree and its declared reference universe,
 what identity should a signer and a verifier compute from those same bytes?
-This draft specifies a function, not a call to Nix or snix. It is a candidate
-contract for review, not a change to which signed claims are admitted.
+These rules define the `resolvedOutput` in an [IA statement](slsa-provenance-v1.md#the-resolved-object)
+independently of Nix and snix.
 
-The result is a synthetic store path, the SHA-256 and size of a rewritten NAR,
+The result is a synthetic store path, its full fingerprint digest, the SHA-256 and size of a rewritten NAR,
 and the castore entry for the same rewritten tree. It says nothing about what
 another build would produce. In particular a compiler may have embedded part
 of a temporary path in an instruction. Those bytes are ordinary data.
@@ -34,8 +34,8 @@ the completeness of a particular derivation reader, or signature authenticity.
 
 The domain here is finite. After removing self edges, the discovered graph
 must be acyclic. Mutual references, ambiguous hash-to-path mappings, missing
-reachable trees, and unsupported filesystem nodes have no result in this
-draft. Implementations should report them, not invent identities. This is a
+reachable trees, and unsupported filesystem nodes have no defined result.
+Implementations should report them, not invent identities. This is a
 precondition of the argument, not a claim that current code detects them all.
 
 ## Reference discovery and substitution are separate
@@ -104,7 +104,8 @@ Visit dependencies before consumers. For an ordinary `p`:
    type || ":sha256:" || lowercase_hex(d) || ":/nix/store:" || name(p)
    ```
 
-5. Fold this SHA-256 digest `H` into 20 initially zero bytes `c` by XORing
+5. Report this SHA-256 digest `H` as `nix-store-fingerprint-sha256`. Fold
+   it into 20 initially zero bytes `c` by XORing
    `H[j]` into `c[j mod 20]` for `j = 0..31`. Interpret `c` as a little-endian
    unsigned integer. Print its 32 base-32 digits most significant first, with
    alphabet `0123456789abcdfghijklmnpqrsvwxyz`, including leading zeroes.

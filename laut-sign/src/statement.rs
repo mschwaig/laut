@@ -20,52 +20,44 @@ pub enum Error {
 pub const STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
 // Versioned GitHub-namespaced build types for now; if adopted upstream these
-// can move to `https://laut.nixos.org/slsa/build-types/{ca,synthetic-ia}/v1`.
+// can move to `https://laut.nixos.org/slsa/build-types/{ca,ia}/v1`.
 pub const CA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/ca/v1";
-pub const IA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/ia/draft";
+pub const IA_BUILD_TYPE: &str = "https://github.com/mschwaig/laut/slsa/build-types/ia/v1";
 pub const IA_MASKED: &str = "nix-ia-drv-fully-masked";
-pub const CONVERSION: &str = "synthetic-ia/experiment-1";
-pub const NIX_CA_STORE_PATH: &str = "nix-ca-store-path";
+/// Namespace of the compressed Nix lookup key, not a signed digest scheme.
 pub const NIX_RESOLVED_INPUT: &str = "nix-ca-rdrv";
 pub const NIX_STORE_FINGERPRINT: &str = "nix-store-fingerprint-sha256";
 pub const NIX_NAR_SHA256: &str = "nix-nar-sha256";
 // TODO: replace with `snix-castore-entry-cl31566` when we update Snix to use CL 31566
 pub const SNIX_CASTORE_ENTRY: &str = "snix-castore-entry-tvl-cl12216";
 
-pub fn nix_input_hash(statement: &Value) -> Option<&str> {
-    let hash = statement
-        .pointer("/predicate/buildDefinition/externalParameters/resolvedInput/digest")?
-        .get(NIX_RESOLVED_INPUT)?
-        .as_str()?;
-    if hash.len() != 32 {
-        return None;
-    }
-    let bytes = nix_compat::nixbase32::decode(hash).ok()?;
-    (bytes.len() == 20 && nix_compat::nixbase32::encode(&bytes) == hash).then_some(hash)
+fn identity(resource: &Value, name: &str) -> Option<StoreIdentity> {
+    let digest = resource["digest"][NIX_STORE_FINGERPRINT].as_str()?;
+    let id = StoreIdentity::from_hex(name, digest)?;
+    (resource["storePath"] == id.path().to_string()).then_some(id)
 }
 
-/// Select an output identity usable for Nix dependency substitution and consensus
-/// in CA / synthetic-IA modes.
-pub fn nix_output_path(subject: &Value) -> Option<&str> {
-    let path = subject.get("digest")?.get(NIX_CA_STORE_PATH)?.as_str()?;
-    crate::store_path::extract_store_hash(path).ok()?;
-    Some(path)
-}
-
-pub fn input_identity(statement: &Value) -> Option<StoreIdentity> {
-    let params = statement.pointer("/predicate/buildDefinition/externalParameters")?;
-    let name = params["name"].as_str().filter(|s| !s.is_empty())?;
-    let digest = params["resolvedInput"]["digest"][NIX_STORE_FINGERPRINT].as_str()?;
-    StoreIdentity::from_hex(&format!("{name}.drv"), digest)
-}
-
-pub fn output_identity(drv_name: &str, subject: &Value) -> Option<StoreIdentity> {
+/// CA produces the resolved object itself. IA describes a second, rewritten
+/// object alongside the concrete subject. Both use the same descriptor.
+pub fn resolved_output(
+    drv_name: &str,
+    subject: &Value,
+    ia: bool,
+) -> Option<(StoreIdentity, String)> {
     let name = crate::store_path::output_store_name(drv_name, subject["name"].as_str()?);
-    let digest = &subject["annotations"]["resolvedOutput"]["digest"];
-    StoreIdentity::from_hex(&name, digest[NIX_STORE_FINGERPRINT].as_str()?)
+    let object = if ia {
+        &subject["annotations"]["resolvedOutput"]
+    } else {
+        subject
+    };
+    validate_identity_resource(object).ok()?;
+    let id = identity(object, &name)?;
+    let nar = sha256(&object["digest"][NIX_NAR_SHA256])?;
+    Some((id, data_encoding::HEXLOWER.encode(&nar)))
 }
 
-pub struct Output {
+/// Native CA bytes or the rewritten representation of an IA output.
+pub struct ResolvedOutput {
     pub identity: StoreIdentity,
     pub nar_sha256: [u8; 32],
     pub castore: String,
@@ -73,7 +65,8 @@ pub struct Output {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NarInfo {
-    pub hash: String,
+    pub ca: Option<String>,
+    pub hash: [u8; 32],
     pub size: u64,
     pub references: Vec<String>,
 }
@@ -81,17 +74,24 @@ pub struct NarInfo {
 pub struct IaEvidence {
     pub masked: String,
     pub drv_path: String,
-    pub outputs: BTreeMap<String, (Output, NarInfo)>,
+}
+
+pub struct Build {
+    pub input: StoreIdentity,
+    pub outputs: BTreeMap<String, (ResolvedOutput, NarInfo)>,
+    pub ia: Option<IaEvidence>,
 }
 
 pub fn masked_input(s: &Value) -> Option<&str> {
     s.pointer("/predicate/buildDefinition/externalParameters/iaInput/digest")?[IA_MASKED].as_str()
 }
 
-fn sha256(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .filter(|s| s.len() == 64 && data_encoding::HEXLOWER.decode(s.as_bytes()).is_ok())
+fn sha256(value: &Value) -> Option<[u8; 32]> {
+    data_encoding::HEXLOWER
+        .decode(value.as_str()?.as_bytes())
+        .ok()?
+        .try_into()
+        .ok()
 }
 
 pub fn nar_info(subject: &Value) -> Option<NarInfo> {
@@ -105,32 +105,25 @@ pub fn nar_info(subject: &Value) -> Option<NarInfo> {
         return None;
     }
     Some(NarInfo {
-        hash: sha256(&subject["digest"][NIX_NAR_SHA256])?.into(),
+        ca: match info.get("ca") {
+            Some(v) => Some(v.as_str()?.to_owned()),
+            None => None,
+        },
+        hash: sha256(&subject["digest"][NIX_NAR_SHA256])?,
         size: info["narSize"].as_u64().filter(|n| *n > 0)?,
         references,
     })
 }
 
-/// Direct consumers need not understand how a future conversion works.
-/// Only resolved admission interprets its full identities and redundant paths.
+/// A direct IA check only needs the concrete subjects. Resolved verification
+/// requires recognized identifiers for the input and every resolved output.
 pub fn check_resolution(s: &Value) -> Option<StoreIdentity> {
-    let input = input_identity(s)?;
-    if from_ia(s) {
-        let params = &s["predicate"]["buildDefinition"]["externalParameters"];
-        if params["conversion"] != CONVERSION
-            || params["resolvedInput"]["storePath"] != input.path().to_string()
-        {
-            return None;
-        }
-        for subject in s["subject"].as_array()? {
-            let output = &subject["annotations"]["resolvedOutput"];
-            validate_identity_resource(output).ok()?;
-            let id = output_identity(params["name"].as_str()?, subject)?;
-            sha256(&output["digest"][NIX_NAR_SHA256])?;
-            if output["storePath"] != id.path().to_string() {
-                return None;
-            }
-        }
+    let params = &s["predicate"]["buildDefinition"]["externalParameters"];
+    let ia = from_ia(s);
+    let name = params["name"].as_str()?;
+    let input = identity(&params["resolvedInput"], &format!("{name}.drv"))?;
+    for subject in s["subject"].as_array()? {
+        resolved_output(name, subject, ia)?;
     }
     Some(input)
 }
@@ -154,17 +147,19 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
         return Err(invalid());
     }
     let build = &s["predicate"]["buildDefinition"];
-    let bt = build["buildType"].as_str().ok_or_else(invalid)?;
-    if bt != CA_BUILD_TYPE && bt != IA_BUILD_TYPE {
-        return Err(invalid());
-    }
+    let ia = match build_type(s) {
+        Some(IA_BUILD_TYPE) => true,
+        Some(CA_BUILD_TYPE) => false,
+        _ => return Err(invalid()),
+    };
     let params = build["externalParameters"]
         .as_object()
         .ok_or_else(invalid)?;
     if params.keys().any(|key| {
-        !matches!(key.as_str(), "resolvedInput" | "criticalFeatures")
-            && !(from_ia(s)
-                && matches!(key.as_str(), "conversion" | "iaInput" | "name" | "storeDir"))
+        !matches!(
+            key.as_str(),
+            "resolvedInput" | "criticalFeatures" | "name" | "storeDir"
+        ) && !(ia && key == "iaInput")
     }) {
         return Err(invalid());
     }
@@ -178,33 +173,32 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     }
     validate_identity_resource(params.get("resolvedInput").ok_or_else(invalid)?)?;
     let run = &s["predicate"]["runDetails"];
-    if from_ia(s) {
-        let drv_name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(invalid)?;
-        params
-            .get("storeDir")
-            .and_then(Value::as_str)
-            .filter(|s| s.starts_with('/') && !s.contains('\0'))
-            .ok_or_else(invalid)?;
-        let ia = params.get("iaInput").ok_or_else(invalid)?;
-        validate_identity_resource(ia)?;
-        sha256(&ia["digest"][IA_MASKED]).ok_or_else(invalid)?;
-        params
-            .get("conversion")
-            .and_then(Value::as_str)
-            .filter(|c| !c.is_empty())
-            .ok_or_else(invalid)?;
-        let path = run["metadata"]["drvPath"].as_str().ok_or_else(invalid)?;
-        let drv = nix_compat::store_path::StorePath::<String>::from_bytes(path.as_bytes())
-            .map_err(|_| invalid())?;
-        if *drv.name() != format!("{drv_name}.drv") {
-            return Err(invalid());
-        }
-    } else {
-        nix_input_hash(s).ok_or_else(invalid)?;
+    let drv_name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?;
+    params
+        .get("storeDir")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with('/') && !s.contains('\0'))
+        .ok_or_else(invalid)?;
+    if ia {
+        let request = params.get("iaInput").ok_or_else(invalid)?;
+        validate_identity_resource(request)?;
+        sha256(&request["digest"][IA_MASKED]).ok_or_else(invalid)?;
+    }
+    let path = run["metadata"]["drvPath"].as_str().ok_or_else(invalid)?;
+    let drv = nix_compat::store_path::StorePath::<String>::from_bytes(path.as_bytes())
+        .map_err(|_| invalid())?;
+    if *drv.name() != format!("{drv_name}.drv") {
+        return Err(invalid());
+    }
+    if !ia
+        && (params["resolvedInput"]["storePath"] != path
+            || identity(&params["resolvedInput"], drv.name()).is_none())
+    {
+        return Err(invalid());
     }
     if run["builder"]["id"].as_str().is_none_or(|id| id.is_empty()) {
         return Err(invalid());
@@ -235,11 +229,27 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     let mut names = HashSet::new();
     for subject in subjects {
         validate_identity_resource(subject)?;
-        if from_ia(s) {
-            nar_info(subject).ok_or_else(invalid)?;
+        let info = nar_info(subject).ok_or_else(invalid)?;
+        if ia {
+            validate_identity_resource(&subject["annotations"]["resolvedOutput"])?;
+            if info.ca.is_some() || subject.get("storePath").is_some() {
+                return Err(invalid());
+            }
         } else {
-            nix_output_path(subject).ok_or_else(invalid)?;
-            sha256(&subject["digest"][NIX_NAR_SHA256]).ok_or_else(invalid)?;
+            if subject["annotations"].get("resolvedOutput").is_some() {
+                return Err(invalid());
+            }
+            let (id, _) = resolved_output(drv_name, subject, false).ok_or_else(invalid)?;
+            let ca = info.ca.as_deref().ok_or_else(invalid)?;
+            let expected = StoreIdentity::content_addressed(
+                &id.path().to_absolute_path(),
+                ca,
+                &info.references,
+            )
+            .map_err(|_| invalid())?;
+            if expected != id {
+                return Err(invalid());
+            }
         }
         let name = subject["name"].as_str().ok_or_else(invalid)?;
         if name.is_empty() || !names.insert(name) {
@@ -282,18 +292,6 @@ fn validate_identity_resource(resource: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-pub enum Build {
-    Ca {
-        input_hash: String,
-        outputs: Value,
-        castore: Value,
-    },
-    Ia {
-        input: StoreIdentity,
-        evidence: IaEvidence,
-    },
-}
-
 /// Build an unsigned in-toto Statement v1 / SLSA Provenance v1 JSON value.
 pub fn build_trace_statement(
     build: &Build,
@@ -303,86 +301,56 @@ pub fn build_trace_statement(
     version: Option<&str>,
     builder_id_str: &str,
 ) -> Result<Value, Error> {
-    let mut subjects = Vec::new();
-    let mut metadata = json!({"invocationId": format!("{invocation:032x}")});
-    let (build_type, params) = match build {
-        Build::Ia { input, evidence } => {
-            for (slot, (output, info)) in &evidence.outputs {
-                let digest = json!({
-                    NIX_STORE_FINGERPRINT: output.identity.fingerprint_hex(),
-                    NIX_NAR_SHA256: data_encoding::HEXLOWER.encode(&output.nar_sha256),
-                    SNIX_CASTORE_ENTRY: STANDARD.encode(URL_SAFE_NO_PAD.decode(&output.castore)?),
-                });
-                subjects.push(json!({
-                    "name": slot,
-                    "digest": {NIX_NAR_SHA256: info.hash},
-                    "annotations": {
-                        "narinfo": {"narSize": info.size, "references": info.references},
-                        "resolvedOutput": {"storePath": output.identity.path().to_string(), "digest": digest}
-                    }
-                }));
-            }
-            let name = input
-                .name()
-                .strip_suffix(".drv")
-                .ok_or(Error::Invalid("expected derivation"))?;
-            let params = json!({
-                "storeDir": nix_compat::store_path::STORE_DIR,
-                "name": name,
-                "criticalFeatures": [],
-                "conversion": CONVERSION,
-                "iaInput": {"digest": {IA_MASKED: evidence.masked}},
-                "resolvedInput": {
-                    "digest": {NIX_STORE_FINGERPRINT: input.fingerprint_hex()},
-                    "storePath": input.path().to_string()
-                }
-            });
-            metadata["drvPath"] = evidence.drv_path.clone().into();
-            (IA_BUILD_TYPE, params)
+    let name = build
+        .input
+        .name()
+        .strip_suffix(".drv")
+        .ok_or(Error::Invalid("expected derivation"))?;
+    let metadata = json!({
+        "invocationId": format!("{invocation:032x}"),
+        "drvPath": build.ia.as_ref().map_or_else(|| build.input.path().to_string(), |ia| ia.drv_path.clone()),
+    });
+    let mut params = json!({
+        "storeDir": nix_compat::store_path::STORE_DIR,
+        "name": name,
+        "criticalFeatures": [],
+        "resolvedInput": {
+            "digest": {NIX_STORE_FINGERPRINT: build.input.fingerprint_hex()},
+            "storePath": build.input.path().to_string()
         }
-        Build::Ca {
-            input_hash,
-            outputs,
-            castore,
-        } => {
-            for (name, output) in outputs
-                .as_object()
-                .ok_or(Error::Invalid("outputs must be an object"))?
-            {
-                let hash = output["hash"]
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("sha256:"))
-                    .ok_or(Error::Invalid("expected a SHA-256 NAR hash"))?;
-                let digest = nix_compat::nixbase32::decode(hash)
-                    .map_err(|_| Error::Invalid("invalid NAR hash"))?;
-                if digest.len() != 32 {
-                    return Err(Error::Invalid("expected a SHA-256 NAR hash"));
-                }
-                let mut metadata = output
-                    .as_object()
-                    .ok_or(Error::Invalid("invalid output"))?
-                    .clone();
-                metadata.remove("path");
-                metadata.remove("hash");
-                let entry = castore[name]
-                    .as_str()
-                    .ok_or(Error::Invalid("missing castore entry"))?;
-                subjects.push(json!({
-                    "name": name,
-                    "digest": {
-                        NIX_CA_STORE_PATH: output["path"],
-                        NIX_NAR_SHA256: data_encoding::HEXLOWER.encode(&digest),
-                        SNIX_CASTORE_ENTRY: STANDARD.encode(URL_SAFE_NO_PAD.decode(entry)?),
-                    },
-                    "annotations": {"laut_output": metadata},
-                }));
-            }
-            (
-                CA_BUILD_TYPE,
-                json!({"resolvedInput":{"digest":{NIX_RESOLVED_INPUT:input_hash}},"criticalFeatures":[]}),
-            )
-        }
+    });
+    let build_type = if let Some(ia) = &build.ia {
+        params["iaInput"] = json!({"digest": {IA_MASKED: ia.masked}});
+        IA_BUILD_TYPE
+    } else {
+        CA_BUILD_TYPE
     };
+    let mut subjects = Vec::with_capacity(build.outputs.len());
+    for (slot, (output, info)) in &build.outputs {
+        let resolved = json!({
+            "storePath": output.identity.path().to_string(),
+            "digest": {
+                NIX_STORE_FINGERPRINT: output.identity.fingerprint_hex(),
+                NIX_NAR_SHA256: data_encoding::HEXLOWER.encode(&output.nar_sha256),
+                SNIX_CASTORE_ENTRY: STANDARD.encode(URL_SAFE_NO_PAD.decode(&output.castore)?),
+            }
+        });
+        let mut subject = if build.ia.is_some() {
+            json!({
+                "digest": {NIX_NAR_SHA256: data_encoding::HEXLOWER.encode(&info.hash)},
+                "annotations": {"resolvedOutput": resolved},
+            })
+        } else {
+            resolved
+        };
+        subject["name"] = slot.clone().into();
+        let mut narinfo = json!({"narSize": info.size, "references": info.references});
+        if let Some(ca) = &info.ca {
+            narinfo["ca"] = ca.clone().into();
+        }
+        subject["annotations"]["narinfo"] = narinfo;
+        subjects.push(subject);
+    }
     let mut versions = serde_json::Map::new();
     if let Some(f) = flavor {
         versions.insert("nixFlavor".into(), f.into());
@@ -415,21 +383,38 @@ pub fn build_trace_statement(
 }
 
 #[cfg(test)]
+pub(crate) fn test_build() -> Build {
+    let identity =
+        StoreIdentity::fingerprint("test", "source", [0; 32], Default::default(), false).unwrap();
+    Build {
+        input: StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap(),
+        ia: None,
+        outputs: BTreeMap::from([(
+            "out".into(),
+            (
+                ResolvedOutput {
+                    identity,
+                    nar_sha256: [0; 32],
+                    castore: "-_8".into(),
+                },
+                NarInfo {
+                    ca: Some(format!("fixed:r:sha256:{}", "0".repeat(52))),
+                    hash: [0; 32],
+                    size: 128,
+                    references: vec![],
+                },
+            ),
+        )]),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
     fn fixture() -> Value {
-        let path = format!("/nix/store/{}-test", "0".repeat(32));
-        let outputs = json!({"out": {
-            "path": path, "hash": format!("sha256:{}", "0".repeat(52)), "size": 7,
-        }});
         let debug = json!({"drv_name":"test"});
         build_trace_statement(
-            &Build::Ca {
-                input_hash: "0".repeat(32),
-                outputs,
-                castore: json!({"out":"-_8"}),
-            },
+            &test_build(),
             Some(&debug),
             42,
             Some("nix"),
@@ -442,26 +427,73 @@ mod tests {
     #[test]
     fn ca_outputs_and_debug_preimage_use_the_profile_encodings() {
         let statement = fixture();
-        let path = format!("/nix/store/{}-test", "0".repeat(32));
         let debug = json!({"drv_name":"test"});
         validate_statement_structure(&statement).unwrap();
-        assert!(!from_ia(&statement));
         let subject = &statement["subject"][0];
-        assert_eq!(
-            subject["digest"],
-            json!({
-                NIX_CA_STORE_PATH: path,
-                NIX_NAR_SHA256: "0".repeat(64),
-                "snix-castore-entry-tvl-cl12216": "+/8=",
-            })
-        );
-        assert_eq!(subject["annotations"]["laut_output"], json!({"size":7}));
+        assert_eq!(subject["digest"]["snix-castore-entry-tvl-cl12216"], "+/8=");
+        assert_eq!(subject["annotations"]["narinfo"]["narSize"], 128);
+        assert_eq!(check_resolution(&statement), Some(test_build().input));
         let run = &statement["predicate"]["runDetails"];
         assert_eq!(run["metadata"]["invocationId"], format!("{:032x}", 42));
         assert_eq!(
             run["byproducts"][0]["content"],
             STANDARD.encode(debug.to_string())
         );
+    }
+
+    #[test]
+    fn registered_ca_references_and_execution_path_must_match_the_fingerprints() {
+        let reference = format!("{}-library", "1".repeat(32));
+        for (pointer, value) in [
+            (
+                "/subject/0/annotations/narinfo/references",
+                json!([reference]),
+            ),
+            (
+                "/subject/0/annotations/narinfo/ca",
+                json!("fixed:r:sha256:bad"),
+            ),
+            (
+                "/subject/0/storePath",
+                json!(format!("{}-test", "1".repeat(32))),
+            ),
+            (
+                "/predicate/runDetails/metadata/drvPath",
+                json!(format!("{}-test.drv", "1".repeat(32))),
+            ),
+        ] {
+            let mut s = fixture();
+            *s.pointer_mut(pointer).unwrap() = value;
+            assert!(validate_statement_structure(&s).is_err(), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn ia_preserves_the_concrete_subject_and_uses_the_same_resolved_descriptor_as_ca() {
+        let ca = fixture();
+        let mut build = test_build();
+        build.ia = Some(IaEvidence {
+            masked: "a".repeat(64),
+            drv_path: format!("{}-test.drv", "1".repeat(32)),
+        });
+        let info = &mut build.outputs.get_mut("out").unwrap().1;
+        info.ca = None;
+        info.hash = [1; 32];
+        let ia = build_trace_statement(&build, None, 1, None, None, "urn:example:test").unwrap();
+        validate_statement_structure(&ia).unwrap();
+        let params = "/predicate/buildDefinition/externalParameters";
+        let mut shared = ia.pointer(params).unwrap().clone();
+        shared.as_object_mut().unwrap().remove("iaInput").unwrap();
+        assert_eq!(&shared, ca.pointer(params).unwrap());
+        assert_ne!(
+            ia["subject"][0]["digest"][NIX_NAR_SHA256],
+            ca["subject"][0]["digest"][NIX_NAR_SHA256]
+        );
+        let resolved = &ia["subject"][0]["annotations"]["resolvedOutput"];
+        for field in ["digest", "storePath"] {
+            assert_eq!(resolved[field], ca["subject"][0][field]);
+        }
+        assert_eq!(check_resolution(&ia), check_resolution(&ca));
     }
 
     #[test]
@@ -473,6 +505,11 @@ mod tests {
             "/subject",
             "/predicate/buildDefinition/buildType",
             "/predicate/buildDefinition/externalParameters",
+            "/predicate/buildDefinition/externalParameters/storeDir",
+            "/predicate/buildDefinition/externalParameters/name",
+            "/predicate/runDetails/metadata/drvPath",
+            "/subject/0/annotations/narinfo/narSize",
+            "/subject/0/annotations/narinfo/references",
             "/predicate/runDetails/builder/id",
             "/predicate/runDetails/metadata/invocationId",
         ] {
