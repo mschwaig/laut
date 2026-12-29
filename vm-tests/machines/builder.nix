@@ -64,6 +64,11 @@ in {
   # Keep copied bootstrap outputs off the signer's RAM-backed overlay.
   virtualisation.writableStoreUseTmpfs = !signing;
   virtualisation.useNixStoreImage = true;
+  # With a disk-backed upper layer, mkdir and the read-only mount can race
+  # to create /sysroot/nix. Let the mount create their shared parent first.
+  boot.initrd.systemd.services.rw-sysroot-nix-store.after = lib.mkIf signing [
+    "sysroot-nix-.ro\\x2dstore.mount"
+  ];
   systemd.services.nix-daemon.enable = true;
   virtualisation.mountHostNixStore = false;
 

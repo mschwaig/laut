@@ -50,7 +50,9 @@ def main(trace_dir, marker):
     victim_path = os.path.join(trace_dir, victim_name)
     with open(victim_path) as f:
         body = json.load(f)
-    tampered = [tamper_envelope(envelope, marker) for envelope in body["provenance"]]
+    tampered = [
+        tamper_envelope(envelope, marker) for envelope in body["provenance"]
+    ]
     drv_name = tampered[0][1] if tampered else None
     with open(victim_path, "w") as f:
         json.dump(body, f, separators=(",", ":"))
