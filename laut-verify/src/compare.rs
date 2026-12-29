@@ -3,7 +3,7 @@
 use laut_sign::{
     cache::{self, CacheTransport},
     dsse,
-    local_content::{SCHEME, Slot},
+    local_content::SCHEME,
     statement,
     store_path::StoreIdentity,
     trace_db::{self, TraceDb},
@@ -39,7 +39,7 @@ pub enum Error {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Target {
     path: String,
-    fingerprint: Option<String>,
+    resolved_hash: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -73,51 +73,34 @@ impl Object {
         .to_string();
         let invalid = || Error::Invalid(path.clone());
         let info = statement::nar_info(subject).ok_or_else(invalid)?;
-        let mut bindings = Vec::new();
-        let mut seen = HashSet::new();
-        let local = if let Some(annotation) = subject["annotations"]
-            .get("localContent")
-            .filter(|a| a["digest"].get(SCHEME).is_some())
-        {
-            let slots: Vec<Slot> =
-                serde_json::from_value(annotation["slots"].clone()).map_err(|_| invalid())?;
-            for Slot {
-                reference: index,
-                resolved_fingerprint,
-            } in slots
-            {
-                let target = info.references.get(index).ok_or_else(invalid)?;
-                if target == &path || !seen.insert(index) {
-                    return Err(invalid());
-                }
-                if let Some(fp) = &resolved_fingerprint {
-                    let (_, target_name) = target.split_once('-').ok_or_else(invalid)?;
-                    if !ia || StoreIdentity::from_hex(target_name, fp).is_none() {
-                        return Err(invalid());
-                    }
-                }
-                bindings.push(Target {
-                    path: target.clone(),
-                    fingerprint: resolved_fingerprint,
-                });
-            }
-            let hex = annotation["digest"][SCHEME].as_str().ok_or_else(invalid)?;
-            Some(
+        let matched =
+            statement::matched_references(subject, &path, &info.references).ok_or_else(invalid)?;
+        let local = match subject["annotations"]["localContent"]["digest"].get(SCHEME) {
+            Some(v) => Some(
                 data_encoding::HEXLOWER
-                    .decode(hex.as_bytes())
+                    .decode(v.as_str().ok_or_else(invalid)?.as_bytes())
                     .map_err(|_| invalid())?
                     .try_into()
                     .map_err(|_| invalid())?,
-            )
-        } else {
-            None
+            ),
+            None => None,
         };
-        let unbound = info
-            .references
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, r)| (!seen.contains(&i) && r != path).then_some(r))
-            .collect();
+        let hashes = &subject["annotations"]["resolvedOutput"]["referenceHashes"];
+        let mut bindings = Vec::new();
+        let mut unbound = Vec::new();
+        for (i, reference) in info.references.into_iter().enumerate() {
+            if reference == path {
+                continue;
+            }
+            if i >= matched {
+                unbound.push(reference);
+                continue;
+            }
+            bindings.push(Target {
+                path: reference,
+                resolved_hash: hashes[i].as_str().map(str::to_owned),
+            });
+        }
         Ok((
             path,
             Self {
@@ -191,9 +174,9 @@ impl Index {
             .enumerate()
             .filter(|(_, o)| {
                 target
-                    .fingerprint
+                    .resolved_hash
                     .as_ref()
-                    .is_none_or(|fp| o.resolved.0.fingerprint_hex() == *fp)
+                    .is_none_or(|fp| o.resolved.0.lookup_hash() == *fp)
             });
         let (i, _) = matches.next().ok_or("missing")?;
         if matches.next().is_some() {
@@ -299,7 +282,7 @@ pub fn compare(
         if !x.unbound.is_empty() || !y.unbound.is_empty() {
             writeln!(
                 report,
-                "  references without slots: {:?} vs {:?}",
+                "  references not found in the NAR: {:?} vs {:?}",
                 x.unbound, y.unbound
             )
             .unwrap();
@@ -334,6 +317,7 @@ mod tests {
             references: vec![],
         };
         let mut local = LocalContent::unreferenced(raw);
+        let mut reference_hashes = BTreeMap::new();
         if parent {
             info.references.push(
                 StoreIdentity::ia_output("lib", "out", &masked)
@@ -341,15 +325,16 @@ mod tests {
                     .path()
                     .to_string(),
             );
-            local.slots.push(Slot {
-                reference: 0,
-                resolved_fingerprint: linked.then_some(fingerprint),
-            });
+            local.order.push(0);
+            if linked {
+                reference_hashes.insert(info.references[0].clone(), identity.lookup_hash());
+            }
         }
         let build = Build {
             input: StoreIdentity::from_hex(&format!("{name}.drv"), &"0".repeat(64)).unwrap(),
             ia: Some(IaEvidence {
                 masked,
+                reference_hashes,
                 drv_path: format!("{}-{name}.drv", "2".repeat(32)),
             }),
             outputs: BTreeMap::from([(
@@ -361,7 +346,7 @@ mod tests {
                         castore: "CgA".into(),
                     },
                     registered: info,
-                    local: Some(local),
+                    local,
                 },
             )]),
         };

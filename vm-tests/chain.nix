@@ -13,5 +13,5 @@ in rec {
     read name < ${recipient}
     echo "Hello, $name!" > $out
   '';
-  linked = mk "linked" "echo ${recipient} > $out";
+  linked = mk "linked" "echo ${greeting} ${recipient} ${greeting} > $out";
 }

@@ -169,10 +169,11 @@ describe two outputs of the same build.
 Each subject carries the following signed metadata in `annotations.narinfo`:
 
 - `narSize`: the size in bytes of the uncompressed NAR, a positive integer.
-- `references`: Nix's registered **direct** references, including the object
-  itself if registered. Sort the basenames lexicographically, omit duplicates
-  and use `[]` if there are none. This is the graph Nix registered, not the
-  result of a scan for strings to rewrite.
+- `references`: Nix's registered **direct** references, each basename once,
+  in [first-appearance order](#reference-order). Use `[]` for an empty set.
+  Registration determines membership. Scanning the NAR determines order.
+- `unmatchedCount`: the number of external references not found in the NAR.
+  Omit this field when the count is zero.
 - `ca` (CA only): Nix's registered content address, e.g. `fixed:r:sha256:…`.
   Use it with the references and output name to check the store fingerprint.
   In particular, the address of a self-referencing output accounts for masked
@@ -181,12 +182,50 @@ Each subject carries the following signed metadata in `annotations.narinfo`:
 The cache chooses a URL and compression method. A mirror can change either
 without asking the builder to sign again.
 
+### Reference order
+
+Both build types **must** order `narinfo.references` as follows, even when
+the signer omits the optional `localContent` digest:
+
+1. Scan the **original** NAR in serialization order. Visit child names, file
+   contents and symlink targets separately. Within each field, scan left to
+   right for the 32 ASCII bytes of a registered store hash, consuming a whole
+   match or advancing one byte. Ignore framing and padding. Append each
+   external reference the first time its hash occurs anywhere in the object.
+2. Append the remaining registered external references in lexicographic
+   basename order. These are the `unmatchedCount` entries.
+3. If the object references itself, append its own basename last, regardless
+   of where its hash occurred. Self never contributes to `unmatchedCount`.
+
+For instance, a script may mention `bash`, `coreutils`, then `bash` again.
+List `bash` first and `coreutils` second, even if the hash of `coreutils`
+sorts first. Two distinct paths with the same hash part, including the
+output path itself, cannot be distinguished by this scan. Reject such a
+statement rather than choosing a binding.
+
+This order is part of the signed representation. A reader without the NAR
+can check uniqueness, self placement and the sorted tail, but cannot check
+the order of first occurrences independently. When comparing with Nix's
+registered set or computing a Nix fingerprint, use Nix's own ordering.
+
 ### The resolved object
 
 For CA, read `storePath` and `digest` directly from the subject. For IA,
 read the same two fields from `annotations.resolvedOutput`. The latter
 describes a different representation, so we don't put its hashes alongside
 the original NAR hash in the subject's `digest`.
+
+For IA, `annotations.resolvedOutput.referenceHashes` has exactly one entry
+per `narinfo.references` entry, in the **same order**. Write just the 32
+Nix base32 characters of the resolved path hash. The store name stays the
+same. A source or fixed output that retains its path keeps its original
+hash. Use `null` if no resolved path is known. For self, use the hash part
+of `resolvedOutput.storePath`. Use `[]` when there are no references.
+Don't reorder this array when the resolved hashes sort differently.
+
+For CA the registered paths already identify the resolved dependencies.
+There is no second array. In either case, the hash part locates candidate
+objects; it does not replace a full fingerprint for resolved verification.
 
 If `out` contains a path to a library, replacing that path can change the
 NAR hash without changing the NAR size. If `dev` contains no references,
@@ -202,11 +241,11 @@ can include `annotations.localContent` on the original subject. Its
 with the hash parts of registered references replaced by numbered slots.
 The first distinct reference gets the first slot, wherever its path sorts.
 
-The `slots` array says which entry in `narinfo.references` each slot denotes.
-For IA, `resolvedFingerprint` can distinguish different realizations at the
-same referenced path. Neither the bindings nor the dependency contents enter
-the local digest. This is signed diagnostic information. It does not authorize
-a substitution or contribute to agreement between builders.
+The first slot denotes `narinfo.references[0]`, the second denotes
+`narinfo.references[1]`, and so on. No separate table is needed. Neither
+the bindings nor the dependency contents enter the local digest. This is
+signed diagnostic information. It does not authorize a substitution or
+contribute to agreement between builders.
 
 ## Identifiers
 
@@ -413,8 +452,7 @@ NAR hash starting with `22a5`, not `02c8`. The local digest starting with
         "localContent": {
           "digest": {
             "nix-nar-local-sha256": "3a9539b8f228259b6974532a2ec9499b0c8520a077cb5c27d6b539c9d1591df1"
-          },
-          "slots": [{"reference": 0}]
+          }
         },
         "narinfo": {
           "ca": "fixed:r:sha256:1xxknkr9cy3cphpzillqs9cmi0rvm2n1nf86smb0ps5ahr1dzj02",
@@ -479,13 +517,7 @@ NAR hash starting with `22a5`, not `02c8`. The local digest starting with
         "localContent": {
           "digest": {
             "nix-nar-local-sha256": "3a9539b8f228259b6974532a2ec9499b0c8520a077cb5c27d6b539c9d1591df1"
-          },
-          "slots": [
-            {
-              "reference": 0,
-              "resolvedFingerprint": "adb99ac588647469a766814931ee8b659577f5cd83f87c34c21e721ac578ab2f"
-            }
-          ]
+          }
         },
         "narinfo": {
           "narSize": 176,
@@ -499,6 +531,9 @@ NAR hash starting with `22a5`, not `02c8`. The local digest starting with
             "nix-store-fingerprint-sha256": "4138683ff2caa81e64dd56d46db37a53c11a8a36e2d57c10cf1267edd0c99399",
             "snix-castore-entry-tvl-cl12216": "EiQSIMxTAkRXISeNX9WE5ljUZWDpweO4bwq8dTTieL6pnb5ZGD8="
           },
+          "referenceHashes": [
+            "rpspg5b5igp32ria3ri761ks9bqych9f"
+          ],
           "storePath": "6s51mhakgarnskf52jsg7kyq7lpi9vd3-sample"
         }
       },

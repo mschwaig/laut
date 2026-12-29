@@ -121,13 +121,14 @@ mod tests {
         let build = statement::Build {
             input: input.clone(),
             ia: from_ia.then(|| statement::IaEvidence {
+                reference_hashes: Default::default(),
                 masked: "0".repeat(64),
                 drv_path: input.path().to_string(),
             }),
             outputs: std::collections::BTreeMap::from([(
                 "out".into(),
                 statement::BuildOutput {
-                    local: None,
+                    local: laut_sign::local_content::LocalContent::unreferenced([0; 32]),
                     resolved: statement::ResolvedOutput {
                         identity: StoreIdentity::content_addressed(
                             &path.to_absolute_path(),

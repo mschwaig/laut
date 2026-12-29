@@ -205,8 +205,9 @@ fn sign_ia_outputs(
         aterms.remove(p).ok_or("missing input derivation")
     })?;
     let mut outputs = BTreeMap::new();
-    let ia = IaEvidence {
+    let mut ia = IaEvidence {
         masked,
+        reference_hashes: BTreeMap::new(),
         drv_path: StorePath::<String>::from_absolute_path(cfg.drv_path.as_bytes())
             .map_err(|_| store_path::Error::Identity(cfg.drv_path.clone()))?
             .to_string(),
@@ -237,6 +238,11 @@ fn sign_ia_outputs(
     }
     for (name, path, info) in requested {
         let result = walker.root_result(path)?;
+        for reference in &info.references {
+            if let Some(hash) = walker.reference_hash(reference) {
+                ia.reference_hashes.insert(reference.clone(), hash);
+            }
+        }
         let NixHash::Sha256(nar_sha256) = result.nar_hash else {
             return Err(Error::MissingField("SHA-256 NAR hash"));
         };

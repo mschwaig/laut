@@ -3,15 +3,16 @@
 Two scripts may differ only in the path of their interpreter. We want to
 compare the scripts, then follow the two interpreter references and compare
 those objects separately. `subject[i].annotations.localContent` records
-one digest per output and a list of bindings for that comparison.
+one digest per output. The [order of registered references](../slsa-provenance-v1.md#reference-order)
+supplies the bindings.
 
 ## What enters the digest?
 
 Start with the **original** NAR in both IA and CA builds. Use only the
 registered direct references in `annotations.narinfo.references`, not all
 paths available to the builder. The object's own path is eligible only if
-it is a registered reference. Omit the annotation if the same hash part
-could identify more than one of these paths, including the output itself.
+it is a registered reference. Each hash part must identify a unique path,
+including the output itself.
 
 1. Visit child names, regular file contents and symlink targets in NAR
    order. Within each field, scan the original bytes left to right for the
@@ -39,21 +40,19 @@ The NAR is 176 bytes. Its only event is `(115, 1)` and both digests are
 
 ## How do we follow a reference?
 
-For external code `n`, `localContent.slots[n - 1].reference` is the
-zero-based index into the signed, sorted `narinfo.references` list. There
-is no slot for self. The bindings are signed but left out of the digest.
+For external code `n`, use `narinfo.references[n - 1]`. Stop before the
+unmatched tail and optional final self-reference. The bindings are signed
+but left out of the digest.
 
 For example, if both builders print the interpreter path before the library
-path, both give the interpreter code 1. If the paths sort in opposite
-orders, one builder records reference indices `[0, 1]` and the other `[1, 0]`.
-The comparison pairs interpreters, not the first alphabetic entries.
+path, both give the interpreter code 1 and list it first, even if the
+two sets of paths sort in opposite orders.
 
-For native CA, look up the referenced path. For IA, the signer also records
-`resolvedFingerprint` when it computed a synthetic CA identity for that
-reference. This is the referenced object's `nix-store-fingerprint-sha256`,
-not the fingerprint of its producer's recipe. Match both the original path
-and the fingerprint against candidate statements. A source or fixed-output
-boundary may have no synthetic identity or producer statement.
+For native CA, look up the referenced path. For IA, also check
+`resolvedOutput.referenceHashes[n - 1]` against the hash part of the
+candidate's resolved output path. A `null` entry leaves only the original
+path for matching. A source or fixed-output boundary may have no producer
+statement.
 
 `laut compare-outputs` follows paired slots when local digests agree. It
 reports missing or ambiguous evidence rather than picking a cache entry by

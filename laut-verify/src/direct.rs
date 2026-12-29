@@ -41,9 +41,11 @@ fn matches(
         && subjects.len() == expected.len()
         && subjects.iter().all(|subject| {
             let slot = subject["name"].as_str().expect("validated slot");
-            expected
-                .get(slot)
-                .is_some_and(|info| statement::nar_info(subject).as_ref() == Some(info))
+            let mut signed = statement::nar_info(subject).expect("validated NAR metadata");
+            // Nix registers a set. Its sorted representation need not be the
+            // first-appearance order used in the statement.
+            signed.references.sort();
+            expected.get(slot) == Some(&signed)
         })
 }
 

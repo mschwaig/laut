@@ -44,20 +44,19 @@ pub(crate) fn render_nar(path: &Path) -> Result<(Node, Vec<u8>, Layout), Error> 
     })
 }
 
-pub(crate) fn native_output(
-    path: &Path,
-    info: &NarInfo,
-) -> Result<(String, Option<LocalContent>), Error> {
+pub(crate) fn native_output(path: &Path, info: &NarInfo) -> Result<(String, LocalContent), Error> {
     if info.references.is_empty() {
         let entry =
             content_hash::create_castore_entry(path).map_err(|e| Error::Inner(e.to_string()))?;
-        return Ok((entry, Some(LocalContent::unreferenced(info.hash))));
+        return Ok((entry, LocalContent::unreferenced(info.hash)));
     }
     let (node, nar, layout) = render_nar(path)?;
     let entry = snix_castore::proto::Entry::from_name_and_node("".into(), node);
     let encoded = data_encoding::BASE64URL_NOPAD.encode(&prost::Message::encode_to_vec(&entry));
     Ok((
         encoded,
-        LocalContent::compute(path, &info.references, &nar, &layout),
+        LocalContent::compute(path, &info.references, &nar, &layout).ok_or_else(|| {
+            Error::Inner(format!("cannot order references of {}", path.display()))
+        })?,
     ))
 }

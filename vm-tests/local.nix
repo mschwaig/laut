@@ -143,7 +143,7 @@ testLib.runTest {
     direct = f"laut verify-ia-direct --public-key-file /var/lib/laut/local.key.public {ia_greeting}"
     machine.succeed(direct)
 
-    # Only the two roots are supplied. Find recipient's statements in the DB.
+    # Only the two roots are supplied. Find both dependencies in the DB.
     for mode in ('ca', 'ia'):
         flag = ia if mode == 'ia' else ""
         machine.succeed(f"nix-build {chain} -A linked {flag} --no-out-link")
@@ -153,15 +153,21 @@ testLib.runTest {
         if params['name'] != 'linked':
             continue
         mode = 'ia' if 'iaInput' in params else 'ca'
-        local = statement['subject'][0]['annotations']['localContent']
-        slot, = local['slots']
-        assert slot['reference'] == 0
-        assert ('resolvedFingerprint' in slot) == (mode == 'ia')
+        annotations = statement['subject'][0]['annotations']
+        assert 'slots' not in annotations['localContent']
+        refs = annotations['narinfo']['references']
+        assert [r[33:] for r in refs] == ['greeting', 'recipient'], refs
+        if mode == 'ia':
+            assert annotations['resolvedOutput']['referenceHashes'] == [
+                expected[name][1].split('/')[-1][:32] for name in ('greeting', 'recipient')
+            ]
         machine.succeed(f"echo {shlex.quote(token)} > /tmp/{mode}.jsonl")
     report = machine.succeed(f"laut compare-outputs --db {db} /tmp/ca.jsonl /tmp/ia.jsonl")
     assert 'local=same  resolved=same  nar=different' in report, report
-    assert 'local=same  resolved=same  nar=same' in report, report
+    assert report.count('local=same  resolved=same  nar=same') == 2, report
     assert 'incomplete' not in report, report
+    linked = machine.succeed(f"nix-instantiate {chain} -A linked {ia}").strip()
+    machine.succeed(f"laut verify-ia-direct --public-key-file /var/lib/laut/local.key.public {linked}")
 
     def flip_signature(envelope_json):
         envelope = json.loads(envelope_json)

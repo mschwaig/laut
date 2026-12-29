@@ -135,8 +135,15 @@ impl Walker {
         }
     }
 
-    pub(crate) fn take_local_content(&mut self, path: &str) -> Option<LocalContent> {
-        self.local.remove(path)
+    pub(crate) fn take_local_content(&mut self, path: &str) -> LocalContent {
+        self.local.remove(path).expect("tracked signing output")
+    }
+
+    /// Boundary paths retain their own address. No entry means that this
+    /// reference wasn't among the candidates resolved by the walker.
+    pub(crate) fn reference_hash(&self, basename: &str) -> Option<String> {
+        let path = format!("{}/{basename}", nix_compat::store_path::STORE_DIR);
+        Some(nixbase32::encode(self.memo.get(&path)?.path().digest()))
     }
 
     /// Synthetic CA hash (32-char nixbase32) of `path`'s rewritten-content
@@ -186,19 +193,9 @@ impl Walker {
         let name = extract_store_name(path)?;
         let (_, nar, layout) =
             crate::content_hash::render_nar(contents).map_err(|e| Error::Hash(e.to_string()))?;
-        if let Some(refs) = self.registered.remove(path)
-            && let Some(mut local) = LocalContent::compute(Path::new(path), &refs, &nar, &layout)
-        {
-            // Only link identities actually used in this pass. A registered
-            // edge need not be a synthetic rewrite (e.g. a source or FOD).
-            for slot in &mut local.slots {
-                let reference = &refs[slot.reference];
-                let target = format!("{}/{reference}", nix_compat::store_path::STORE_DIR);
-                if deps_rewrites.contains_key(&reference[..32]) {
-                    slot.resolved_fingerprint =
-                        self.lookup(&target).map(StoreIdentity::fingerprint_hex);
-                }
-            }
+        if let Some(refs) = self.registered.remove(path) {
+            let local = LocalContent::compute(Path::new(path), &refs, &nar, &layout)
+                .ok_or_else(|| Error::Hash(format!("cannot order references of {path}")))?;
             self.local.insert(path.to_owned(), local);
         }
         let (hash, self_ref) = nar_modulo(nar, layout, deps_rewrites, self_ia_hash);

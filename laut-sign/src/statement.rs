@@ -74,12 +74,14 @@ pub struct NarInfo {
 pub struct IaEvidence {
     pub masked: String,
     pub drv_path: String,
+    /// Original basename -> resolved Nix hash part, across this build's outputs.
+    pub reference_hashes: BTreeMap<String, String>,
 }
 
 pub struct BuildOutput {
     pub resolved: ResolvedOutput,
     pub registered: NarInfo,
-    pub local: Option<crate::local_content::LocalContent>,
+    pub local: crate::local_content::LocalContent,
 }
 
 pub struct Build {
@@ -103,12 +105,12 @@ fn sha256(value: &Value) -> Option<[u8; 32]> {
 pub fn nar_info(subject: &Value) -> Option<NarInfo> {
     let info = &subject["annotations"]["narinfo"];
     let references: Vec<String> = serde_json::from_value(info["references"].clone()).ok()?;
-    if references.windows(2).any(|p| p[0] >= p[1])
-        || references
-            .iter()
-            .any(|r| nix_compat::store_path::StorePath::<String>::from_bytes(r.as_bytes()).is_err())
-    {
-        return None;
+    let mut seen = HashSet::new();
+    for r in &references {
+        let path = nix_compat::store_path::StorePath::<String>::from_bytes(r.as_bytes()).ok()?;
+        if !seen.insert(*path.digest()) {
+            return None;
+        }
     }
     Some(NarInfo {
         ca: match info.get("ca") {
@@ -119,6 +121,51 @@ pub fn nar_info(subject: &Value) -> Option<NarInfo> {
         size: info["narSize"].as_u64().filter(|n| *n > 0)?,
         references,
     })
+}
+
+/// Only the first-use prefix can be paired by position. Without the NAR we
+/// can check the declared boundary, the sorted remainder and self placement,
+/// but cannot independently discover the order of occurrences.
+pub fn matched_references(subject: &Value, own: &str, refs: &[String]) -> Option<usize> {
+    let external = refs.len() - usize::from(refs.last().is_some_and(|r| r == own));
+    let own_hash = own.split_once('-')?.0;
+    if refs[..external]
+        .iter()
+        .any(|r| r.split_once('-').is_some_and(|(h, _)| h == own_hash))
+    {
+        return None;
+    }
+    let unmatched = match subject["annotations"]["narinfo"].get("unmatchedCount") {
+        Some(v) => usize::try_from(v.as_u64().filter(|n| *n > 0)?).ok()?,
+        None => 0,
+    };
+    let matched = external.checked_sub(unmatched)?;
+    if refs[matched..external].windows(2).any(|p| p[0] >= p[1]) {
+        return None;
+    }
+    Some(matched)
+}
+
+fn validate_reference_hashes(resource: &Value, refs: &[String], own: &str) -> Option<()> {
+    let hashes = resource["referenceHashes"].as_array()?;
+    if hashes.len() != refs.len() {
+        return None;
+    }
+    for (r, h) in refs.iter().zip(hashes) {
+        if r == own {
+            if h.as_str()? != resource["storePath"].as_str()?.split_once('-')?.0 {
+                return None;
+            }
+        }
+        if !h.is_null() {
+            let hash = h.as_str()?;
+            if hash.len() != 32 || nix_compat::nixbase32::decode(hash.as_bytes()).ok()?.len() != 20
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 /// A direct IA check only needs the concrete subjects. Resolved verification
@@ -235,14 +282,28 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
     let mut names = HashSet::new();
     for subject in subjects {
         validate_identity_resource(subject)?;
+        let name = subject["name"].as_str().ok_or_else(invalid)?;
+        if name.is_empty() || !names.insert(name) {
+            return Err(invalid());
+        }
         let info = nar_info(subject).ok_or_else(invalid)?;
-        if ia {
-            validate_identity_resource(&subject["annotations"]["resolvedOutput"])?;
+        let own = if ia {
+            let resolved = &subject["annotations"]["resolvedOutput"];
+            validate_identity_resource(resolved)?;
             if info.ca.is_some() || subject.get("storePath").is_some() {
                 return Err(invalid());
             }
+            let own =
+                StoreIdentity::ia_output(drv_name, name, masked_input(s).ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?
+                    .path()
+                    .to_string();
+            validate_reference_hashes(resolved, &info.references, &own).ok_or_else(invalid)?;
+            own
         } else {
-            if subject["annotations"].get("resolvedOutput").is_some() {
+            if subject["annotations"].get("resolvedOutput").is_some()
+                || subject.get("referenceHashes").is_some()
+            {
                 return Err(invalid());
             }
             let (id, _) = resolved_output(drv_name, subject, false).ok_or_else(invalid)?;
@@ -256,11 +317,9 @@ pub fn validate_statement_structure(s: &Value) -> Result<(), Error> {
             if expected != id {
                 return Err(invalid());
             }
-        }
-        let name = subject["name"].as_str().ok_or_else(invalid)?;
-        if name.is_empty() || !names.insert(name) {
-            return Err(invalid());
-        }
+            id.path().to_string()
+        };
+        matched_references(subject, &own, &info.references).ok_or_else(invalid)?;
     }
     Ok(())
 }
@@ -335,7 +394,13 @@ pub fn build_trace_statement(
     for (slot, item) in &build.outputs {
         let output = &item.resolved;
         let info = &item.registered;
-        let resolved = json!({
+        let refs: Vec<_> = item
+            .local
+            .order
+            .iter()
+            .map(|&i| &info.references[i])
+            .collect();
+        let mut resolved = json!({
             "storePath": output.identity.path().to_string(),
             "digest": {
                 NIX_STORE_FINGERPRINT: output.identity.fingerprint_hex(),
@@ -343,7 +408,12 @@ pub fn build_trace_statement(
                 SNIX_CASTORE_ENTRY: STANDARD.encode(URL_SAFE_NO_PAD.decode(&output.castore)?),
             }
         });
-        let mut subject = if build.ia.is_some() {
+        let mut subject = if let Some(ia) = &build.ia {
+            resolved["referenceHashes"] = json!(
+                refs.iter()
+                    .map(|r| ia.reference_hashes.get(*r))
+                    .collect::<Vec<_>>()
+            );
             json!({
                 "digest": {NIX_NAR_SHA256: data_encoding::HEXLOWER.encode(&info.hash)},
                 "annotations": {"resolvedOutput": resolved},
@@ -352,18 +422,18 @@ pub fn build_trace_statement(
             resolved
         };
         subject["name"] = slot.clone().into();
-        let mut narinfo = json!({"narSize": info.size, "references": info.references});
+        let mut narinfo = json!({"narSize": info.size, "references": refs});
+        if item.local.unmatched != 0 {
+            narinfo["unmatchedCount"] = item.local.unmatched.into();
+        }
         if let Some(ca) = &info.ca {
             narinfo["ca"] = ca.clone().into();
         }
         subject["annotations"]["narinfo"] = narinfo;
-        if let Some(local) = &item.local {
-            let scheme = crate::local_content::SCHEME;
-            subject["annotations"]["localContent"] = json!({
-                "digest": {scheme: data_encoding::HEXLOWER.encode(&local.digest)},
-                "slots": local.slots,
-            });
-        }
+        let scheme = crate::local_content::SCHEME;
+        subject["annotations"]["localContent"] = json!({
+            "digest": {scheme: data_encoding::HEXLOWER.encode(&item.local.digest)},
+        });
         subjects.push(subject);
     }
     let mut versions = serde_json::Map::new();
@@ -407,7 +477,7 @@ pub(crate) fn test_build() -> Build {
         outputs: BTreeMap::from([(
             "out".into(),
             BuildOutput {
-                local: None,
+                local: crate::local_content::LocalContent::unreferenced([0; 32]),
                 resolved: ResolvedOutput {
                     identity,
                     nar_sha256: [0; 32],
@@ -489,6 +559,7 @@ mod tests {
         let ca = fixture();
         let mut build = test_build();
         build.ia = Some(IaEvidence {
+            reference_hashes: BTreeMap::new(),
             masked: "a".repeat(64),
             drv_path: format!("{}-test.drv", "1".repeat(32)),
         });
@@ -510,6 +581,72 @@ mod tests {
             assert_eq!(resolved[field], ca["subject"][0][field]);
         }
         assert_eq!(check_resolution(&ia), check_resolution(&ca));
+    }
+
+    #[test]
+    fn ia_reference_hashes_follow_first_use_with_unmatched_tail_and_self_last() {
+        let masked = "a".repeat(64);
+        let own = StoreIdentity::ia_output("test", "out", &masked)
+            .unwrap()
+            .path()
+            .to_string();
+        let a = format!("{}-a", "1".repeat(32));
+        let b = format!("{}-b", "2".repeat(32));
+        let c = format!("{}-c", "3".repeat(32));
+        let d = format!("{}-d", "4".repeat(32));
+        let mut build = test_build();
+        let output = build.outputs.get_mut("out").unwrap();
+        output.registered.ca = None;
+        output.registered.references =
+            vec![a.clone(), b.clone(), c.clone(), d.clone(), own.clone()];
+        output.local.order = vec![3, 0, 1, 2, 4];
+        output.local.unmatched = 2;
+        let self_hash = output.resolved.identity.lookup_hash();
+        build.ia = Some(IaEvidence {
+            masked,
+            drv_path: format!("{}-test.drv", "0".repeat(32)),
+            reference_hashes: BTreeMap::from([
+                (a.clone(), "5".repeat(32)),
+                (d.clone(), "6".repeat(32)),
+                (own.clone(), self_hash.clone()),
+            ]),
+        });
+        let s = build_trace_statement(&build, None, 1, None, None, "urn:example:test").unwrap();
+        validate_statement_structure(&s).unwrap();
+        let annotations = &s["subject"][0]["annotations"];
+        assert_eq!(
+            annotations["narinfo"]["references"],
+            json!([d, a, b, c, own])
+        );
+        assert_eq!(annotations["narinfo"]["unmatchedCount"], 2);
+        assert_eq!(
+            annotations["resolvedOutput"]["referenceHashes"],
+            json!(["6".repeat(32), "5".repeat(32), null, null, self_hash])
+        );
+        assert!(annotations["localContent"].get("slots").is_none());
+        for (field, bad) in [
+            ("narinfo/references/1", json!(d)),
+            (
+                "narinfo/references/2",
+                json!(format!("{}-x", "9".repeat(32))),
+            ),
+            ("narinfo/unmatchedCount", json!(5)),
+            ("resolvedOutput/referenceHashes", json!([])),
+            ("resolvedOutput/referenceHashes/0", json!("z".repeat(64))),
+            ("resolvedOutput/referenceHashes/4", Value::Null),
+        ] {
+            let mut malformed = s.clone();
+            *malformed
+                .pointer_mut(&format!("/subject/0/annotations/{field}"))
+                .unwrap() = bad;
+            assert!(validate_statement_structure(&malformed).is_err(), "{field}");
+        }
+        let mut malformed = s;
+        malformed["subject"][0]["annotations"]["narinfo"]["references"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 4);
+        assert!(validate_statement_structure(&malformed).is_err());
     }
 
     #[test]
