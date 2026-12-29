@@ -208,7 +208,8 @@ Signing (from a post-build hook):
 ```
 laut sign-and-upload [--to http(s)://CACHE] [--db PATH] --secret-key-file [KEY] [DRV_PATH]
 ```
-With `--to`, it uploads the trace to an HTTP cache. It then records the trace
+With `--to`, it publishes the trace in a [cache collection](docs/cache-format.md)
+over HTTP. It then records the trace
 in the local trace DB (`--db`, default `/var/lib/laut/traces.sqlite`). If
 that fails it only warns, so the post-build hook never stops a build.
 Exit codes: `0` = signed, or nothing to sign (hook fired on unresolved drv
