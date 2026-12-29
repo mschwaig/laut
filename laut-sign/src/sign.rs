@@ -4,7 +4,8 @@ use ml_dsa::Keypair;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use laut_compat::content_hash::format_nar_hash;
+use crate::statement::{Build, IA_MASKED, IaEvidence, Output};
+use crate::store_path::StoreIdentity;
 use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::{StorePath, hash_placeholder};
 use rand::RngCore;
@@ -60,7 +61,7 @@ pub struct SignConfig {
     pub drv_path: String,
     pub out_paths: Vec<String>,
     pub secret_key_file: PathBuf,
-    /// When true, embed the resolved drv name, path, computed path, and ATerm
+    /// When true, embed the resolved drv path, computed path, and ATerm
     /// preimage as a `laut-debug-preimage` byproduct. Test/dev only —
     /// production signers should leave this off so preimages never enter
     /// shared caches.
@@ -70,7 +71,7 @@ pub struct SignConfig {
 /// Build and sign a trace envelope (serialized as single-line JSON). Returns
 /// `None` when the post-build hook fires on an unresolved CA derivation or on
 /// a FOD — those are out-of-scope, not errors.
-pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
+pub fn sign(cfg: &SignConfig) -> Result<Option<SignedTrace>, Error> {
     let drv_show_raw = nix_cmd::derivation_show(&cfg.drv_path)?;
 
     let drvs: BTreeMap<String, DrvJson> = serde_json::from_str(&drv_show_raw)?;
@@ -93,67 +94,46 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
     }
     let from_ia = !is_content_addressed;
     let drv_name = drv.name.clone();
-    let output_names: Vec<String> = drv.outputs.keys().cloned().collect();
-
-    let mut output_hashes_map = drv
-        .outputs
-        .iter()
-        .map(|(name, output)| Ok((name.clone(), serde_json::to_value(output)?)))
-        .collect::<Result<serde_json::Map<_, _>, serde_json::Error>>()?;
-
-    for path in &cfg.out_paths {
-        let matched = output_names.iter().find(|name| {
-            path.ends_with(&format!("-{}", name))
-                || (name.as_str() == "out"
-                    && !output_names
-                        .iter()
-                        .any(|n| path.ends_with(&format!("-{}", n))))
-        });
-        if let Some(name) = matched {
-            let hash = nix_cmd::output_hash_from_disk(path)?;
-            let entry = output_hashes_map
-                .get_mut(name)
-                .and_then(|v| v.as_object_mut())
-                .ok_or(Error::MissingField("outputs[name]"))?;
-            entry.insert("path".into(), Value::String(path.clone()));
-            entry.insert("hash".into(), Value::String(hash));
-        }
-    }
-
     let aterm = nix_cmd::derivation_aterm(&cfg.drv_path)?;
-    let computed_drv_path = derivation::calculate_drv_path_from_aterm(&drv_name, aterm.as_bytes())?;
-
-    let (input_hash, castore_outputs, debug_data) = if from_ia {
-        sign_ia_outputs(
-            cfg,
-            drv,
-            &drv_name,
-            &computed_drv_path,
-            &aterm,
-            &mut output_hashes_map,
-        )?
+    let (build, debug_data) = if from_ia {
+        sign_ia_outputs(cfg, drv, &drv_name, &aterm)?
     } else {
-        let mut castore_outputs = serde_json::Map::new();
-        for (name, entry) in output_hashes_map.iter() {
-            let path = entry
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| Error::UnassignedOutput { path: name.clone() })?;
-            let encoded = content_hash::create_castore_entry(Path::new(path))?;
-            castore_outputs.insert(name.clone(), Value::String(encoded));
+        let input = StoreIdentity::derivation(&drv_name, aterm.as_bytes())?;
+        if input.path().to_absolute_path() != cfg.drv_path {
+            return Err(store_path::Error::Identity(cfg.drv_path.clone()).into());
         }
-        let input_hash = store_path::extract_store_hash(&cfg.drv_path)?;
-        let debug_data = if cfg.include_preimage {
-            Some(json!({
-                "drv_name": drv_name,
-                "rdrv_path": cfg.drv_path,
-                "rdrv_computed_path": computed_drv_path,
-                "rdrv_aterm_ca_preimage": aterm,
-            }))
-        } else {
-            None
-        };
-        (input_hash, Value::Object(castore_outputs), debug_data)
+        let mut outputs = serde_json::Map::new();
+        let mut castore = json!({});
+        for path in &cfg.out_paths {
+            let store_name = store_path::extract_store_name(path)?;
+            let name = drv
+                .outputs
+                .keys()
+                .find(|slot| store_name == store_path::output_store_name(&drv_name, slot))
+                .ok_or_else(|| Error::UnassignedOutput { path: path.clone() })?;
+            let mut output = serde_json::to_value(&drv.outputs[name])?;
+            output["path"] = path.clone().into();
+            output["hash"] = nix_cmd::output_hash_from_disk(path)?.into();
+            castore[name] = content_hash::create_castore_entry(Path::new(path))?.into();
+            if outputs.insert(name.clone(), output).is_some() {
+                return Err(Error::UnassignedOutput { path: path.clone() });
+            }
+        }
+        if outputs.len() != drv.outputs.len() {
+            return Err(Error::MissingField("declared output in OUT_PATHS"));
+        }
+        let debug = cfg.include_preimage.then(|| json!({
+            "drv_name":drv_name,"rdrv_path": cfg.drv_path,
+            "rdrv_computed_path": input.path().to_absolute_path(), "rdrv_aterm_ca_preimage": aterm,
+        }));
+        (
+            Build::Ca {
+                input_hash: input.lookup_hash(),
+                outputs: Value::Object(outputs),
+                castore,
+            },
+            debug,
+        )
     };
 
     let mut buf = [0u8; 16];
@@ -169,62 +149,93 @@ pub fn sign(cfg: &SignConfig) -> Result<Option<(String, String)>, Error> {
     let builder_id = keyfiles::builder_id(&signing_key.verifying_key())?;
 
     let statement = crate::statement::build_trace_statement(
-        &input_hash,
+        &build,
         debug_data.as_ref(),
-        &Value::Object(output_hashes_map),
-        &castore_outputs,
         invocation_id,
         flavor.as_deref(),
         version.as_deref(),
         &builder_id,
-        from_ia,
     )?;
 
     let envelope = dsse::DsseEnvelope::sign(&statement, &signing_key)?;
 
-    Ok(Some((input_hash, serde_json::to_string(&envelope)?)))
+    let (resolved, masked) = match build {
+        Build::Ca { input_hash, .. } => (input_hash, None),
+        Build::Ia { input, evidence } => (input.lookup_hash(), Some(evidence.masked)),
+    };
+    Ok(Some(SignedTrace {
+        resolved,
+        masked,
+        envelope: serde_json::to_string(&envelope)?,
+    }))
 }
 
-/// IA branch of [`sign`]: walks the runtime closure of every requested out-path,
-/// substitutes synthetic CA paths into `output_hashes_map`, computes the
-/// CA-equivalent drv path via [`constructive_trace::compute_resolved_input_hash_ia`],
-/// and returns the trio the caller plugs into the provenance envelope.
+pub struct SignedTrace {
+    pub resolved: String,
+    pub masked: Option<String>,
+    pub envelope: String,
+}
+
 fn sign_ia_outputs(
     cfg: &SignConfig,
     drv: &DrvJson,
     drv_name: &str,
-    computed_ia_drv_path: &str,
     ia_aterm: &str,
-    output_hashes_map: &mut serde_json::Map<String, Value>,
-) -> Result<(String, Value, Option<Value>), Error> {
-    let recursive_raw = nix_cmd::derivation_show_recursive(&cfg.drv_path)?;
+) -> Result<(Build, Option<Value>), Error> {
+    let mut aterms = HashMap::new();
+    let recursive_raw = nix_cmd::read_derivations(&cfg.drv_path, true, |path| {
+        let raw = if path == cfg.drv_path {
+            ia_aterm.to_owned()
+        } else {
+            nix_cmd::derivation_aterm(path)?
+        };
+        aterms.insert(path.to_owned(), raw.clone());
+        Ok(raw)
+    })?;
+    let masked = derivation::IaHashes::default().fully_masked(&cfg.drv_path, |p| {
+        aterms.remove(p).ok_or("missing input derivation")
+    })?;
+    let mut ia = IaEvidence {
+        masked,
+        drv_path: StorePath::<String>::from_absolute_path(cfg.drv_path.as_bytes())
+            .map_err(|_| store_path::Error::Identity(cfg.drv_path.clone()))?
+            .to_string(),
+        outputs: BTreeMap::new(),
+    };
     let recursive_drvs: BTreeMap<String, DrvJson> = serde_json::from_str(&recursive_raw)?;
     let mut walker = ia_closure::Walker::from_derivations(recursive_drvs.values())?;
 
-    // pass-1 + pass-2 for each requested output: synthetic CA path + castore
-    // Entry of the rewritten content + NAR hash. The walker memoizes closure
-    // nodes across roots.
-    struct Synthetic {
-        ia_path: String,
-        synthetic_ca: StorePath<String>,
-        castore_entry: String,
-        nar_hash: NixHash,
+    if cfg.out_paths.len() != drv.outputs.len() {
+        return Err(Error::MissingField("declared output in OUT_PATHS"));
     }
-    let mut name_to_synthetic: HashMap<String, Synthetic> = HashMap::new();
-    for (name, entry) in output_hashes_map.iter() {
-        let ia_path = entry
-            .get("path")
-            .and_then(|v| v.as_str())
+    for (name, entry) in &drv.outputs {
+        let path = entry
+            .path
+            .as_deref()
             .ok_or_else(|| Error::UnassignedOutput { path: name.clone() })?;
-        let result = walker.root_result(ia_path)?;
-        name_to_synthetic.insert(
+        if !cfg.out_paths.iter().any(|p| p == path)
+            || StoreIdentity::ia_output(drv_name, name, &ia.masked)?
+                .path()
+                .to_absolute_path()
+                != path
+        {
+            return Err(Error::UnassignedOutput { path: path.into() });
+        }
+        let info = nix_cmd::nar_info(path)?;
+        let result = walker.root_result(path)?;
+        let NixHash::Sha256(nar_sha256) = result.nar_hash else {
+            return Err(Error::MissingField("SHA-256 NAR hash"));
+        };
+        ia.outputs.insert(
             name.clone(),
-            Synthetic {
-                ia_path: ia_path.to_owned(),
-                synthetic_ca: result.synthetic_ca_path,
-                castore_entry: result.castore_entry_base64,
-                nar_hash: result.nar_hash,
-            },
+            (
+                Output {
+                    identity: result.identity,
+                    nar_sha256,
+                    castore: result.castore_entry_base64,
+                },
+                info,
+            ),
         );
     }
 
@@ -235,9 +246,7 @@ fn sign_ia_outputs(
     let mut input_sources: Vec<StorePath<String>> = Vec::new();
 
     for (input_drv_path, input_drv_ref) in &drv.input_drvs {
-        let input_show_raw = nix_cmd::derivation_show(input_drv_path)?;
-        let input_drvs: BTreeMap<String, DrvJson> = serde_json::from_str(&input_show_raw)?;
-        let input_drv = input_drvs
+        let input_drv = recursive_drvs
             .get(input_drv_path)
             .ok_or_else(|| Error::DrvNotFound(input_drv_path.clone()))?;
         let (input_is_fod, _) = drv_json::classify(&input_drv.outputs);
@@ -270,46 +279,24 @@ fn sign_ia_outputs(
     }
 
     // Own outputs: substitute IA paths with downstream placeholders (matching
-    // how CA nix represents unresolved own outputs). The synthetic CA paths
-    // still go into the signed payload — they don't enter the ct_input_hash.
-    for (name, syn) in &name_to_synthetic {
+    // how CA Nix represents unresolved own outputs).
+    for (name, entry) in &drv.outputs {
         let placeholder = hash_placeholder(name);
-        substitutions.insert(syn.ia_path.clone(), placeholder);
+        substitutions.insert(entry.path.clone().expect("checked IA path"), placeholder);
     }
 
     // Synthetic CA-equivalent drv path → cache key for this trace.
-    let (synthetic_drv_path, rewritten_aterm) = constructive_trace::compute_resolved_input_hash_ia(
+    let (input, rewritten_aterm) = constructive_trace::compute_resolved_input_hash_ia(
         drv_name,
         ia_aterm.as_bytes(),
         input_sources,
         &substitutions,
     )?;
-    let input_hash = store_path::extract_store_hash(&synthetic_drv_path)?;
-
-    // Swap `path` and `hash` in the output map for the synthetic CA path and
-    // the NAR hash of the rewritten content. The result has the "pretend-CA"
-    // shape end-to-end: the verifier reads these as the values it should
-    // independently recompute from its local store via the same closure walk.
-    let mut castore_outputs = serde_json::Map::new();
-    for (name, entry) in output_hashes_map.iter_mut() {
-        let syn = name_to_synthetic
-            .get(name)
-            .ok_or(Error::MissingField("ia synthetic for output"))?;
-        let entry_obj = entry
-            .as_object_mut()
-            .ok_or(Error::MissingField("outputs[name]"))?;
-        entry_obj.insert(
-            "path".into(),
-            Value::String(syn.synthetic_ca.to_absolute_path()),
-        );
-        entry_obj.insert("hash".into(), Value::String(format_nar_hash(&syn.nar_hash)));
-        castore_outputs.insert(name.clone(), Value::String(syn.castore_entry.clone()));
-    }
-
     let debug_data = if cfg.include_preimage {
+        let computed_ia_drv_path =
+            derivation::calculate_drv_path_from_aterm(drv_name, ia_aterm.as_bytes())?;
         Some(json!({
-            "drv_name": drv_name,
-            "rdrv_path": cfg.drv_path,
+            "drv_name":drv_name,"rdrv_path": cfg.drv_path,
             "rdrv_computed_path": computed_ia_drv_path,
             "rdrv_aterm_ca_preimage": rewritten_aterm,
             "ia": true,
@@ -318,7 +305,13 @@ fn sign_ia_outputs(
         None
     };
 
-    Ok((input_hash, Value::Object(castore_outputs), debug_data))
+    Ok((
+        Build::Ia {
+            input,
+            evidence: ia,
+        },
+        debug_data,
+    ))
 }
 
 /// Sign, upload the trace to the HTTP cache `to` (a canonical base URL, see
@@ -327,17 +320,19 @@ fn sign_ia_outputs(
 /// a read open, and a failing post-build hook stops the nix build loop.
 /// Silently no-ops on the same "out of scope" cases as [`sign`].
 pub fn sign_and_upload(cfg: &SignConfig, db: &Path, to: Option<&str>) -> Result<(), Error> {
-    let Some((input_hash, envelope_json)) = sign(cfg)? else {
+    let Some(trace) = sign(cfg)? else {
         return Ok(());
     };
     if let Some(url) = to {
-        http_cache::upload_signature(url, &input_hash, &envelope_json)?;
+        http_cache::upload_signature(url, &trace.resolved, &trace.envelope)?;
+        if let Some(masked) = &trace.masked {
+            http_cache::upload_signature_for_scheme(url, IA_MASKED, masked, &trace.envelope)?;
+        }
     }
-    if let Err(e) =
-        TraceDb::open(db).and_then(|db| db.insert(&input_hash, [envelope_json.as_str()]))
-    {
+    if let Err(e) = TraceDb::open(db).and_then(|db| db.insert_trace(&trace)) {
         eprintln!(
-            "warning: trace for {input_hash} not recorded in {}: {e}",
+            "warning: trace for {} not recorded in {}: {e}",
+            trace.resolved,
             db.display()
         );
     }

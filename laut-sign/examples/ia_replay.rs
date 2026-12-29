@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let path = line?;
         let result = walker.root_result(&path)?;
         if let Some(store) = &native_store {
-            let native = store.join(result.synthetic_ca_path.to_string());
+            let native = store.join(result.identity.path().to_string());
             let entry = laut_compat::content_hash::create_castore_entry(&native)?;
             if entry != result.castore_entry_base64 {
                 return Err(format!("castore mismatch: {path}").into());
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         outputs.insert(
             path,
             json!({
-                "path": result.synthetic_ca_path.to_absolute_path(),
+                "path": result.identity.path().to_absolute_path(),
                 "nar_hash": data_encoding::HEXLOWER.encode(result.nar_hash.digest_as_bytes()),
                 "nar_size": result.nar_size,
                 "castore": result.castore_entry_base64,

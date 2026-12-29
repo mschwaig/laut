@@ -8,7 +8,9 @@ use std::sync::Arc;
 use crate::backend::Backend;
 use crate::debug::LocalWitness;
 use crate::string_interner::{ContentHash, KeyId, OutputName, UDrv};
+use crate::types::ResolvedOutput;
 use crate::types::{TrustlesslyResolvedDerivation, UnresolvedDerivation, UnresolvedOutput};
+use laut_sign::statement;
 
 use super::{Error, Orchestrator, Regime};
 
@@ -20,13 +22,17 @@ impl<B: Backend> Orchestrator<B> {
     ) -> Result<Vec<TrustlesslyResolvedDerivation>, Error> {
         // Nix signs individual IA paths, not a resolved derivation. Different
         // parents may require different subsets of a multi-output package.
-        if self.regime == Regime::Ia && !udrv.is_fixed_output && !self.trusted_keys.legacy.is_empty() {
+        if self.regime == Regime::Ia
+            && !udrv.is_fixed_output
+            && !self.trusted_keys.legacy.is_empty()
+        {
             // Keep terminal claims disjoint from DSSE resolved-input hashes.
             let names = required.keys().map(String::as_str).collect::<Vec<_>>();
             let id = format!("legacy:{}:{}", udrv.drv_path, names.join(","));
             if !self.resolutions_memo.contains_key(&id) {
                 let result = self.legacy_resolution(udrv, required, &id)?;
-                self.resolutions_memo.insert(id.clone(), result.into_iter().collect());
+                self.resolutions_memo
+                    .insert(id.clone(), result.into_iter().collect());
             }
             let cached = &self.resolutions_memo[&id];
             if !cached.is_empty() {
@@ -38,25 +44,28 @@ impl<B: Backend> Orchestrator<B> {
         }
 
         if udrv.is_fixed_output {
-            let fod_out_path = udrv.fod_out_path.as_deref().ok_or_else(|| {
-                Error::FodMissingOut {
-                    drv_path: udrv.drv_path.clone(),
-                }
-            })?;
+            let fod_out_path =
+                udrv.fod_out_path
+                    .as_deref()
+                    .ok_or_else(|| Error::FodMissingOut {
+                        drv_path: udrv.drv_path.clone(),
+                    })?;
             let (ct_input_hash, _aterm_bytes) = self.compute_resolved(udrv, &BTreeMap::new())?;
             self.add_fod_to_facts(udrv, fod_out_path);
-            let out_output = udrv.outputs.get("out").cloned().ok_or_else(|| {
-                Error::UnknownReferencedOutput {
-                    drv_path: udrv.drv_path.clone(),
-                    output_name: "out".to_owned(),
-                }
-            })?;
+            let out_output =
+                udrv.outputs
+                    .get("out")
+                    .cloned()
+                    .ok_or_else(|| Error::UnknownReferencedOutput {
+                        drv_path: udrv.drv_path.clone(),
+                        output_name: "out".to_owned(),
+                    })?;
             let mut outs = BTreeMap::new();
-            outs.insert(out_output, fod_out_path.to_owned());
+            outs.insert(out_output, ResolvedOutput::Path(fod_out_path.to_owned()));
             let resolved = TrustlesslyResolvedDerivation {
                 resolves: udrv.clone(),
                 drv_path: None,
-                input_hash: ct_input_hash,
+                input_hash: ct_input_hash.lookup_hash(),
                 outputs: outs,
             };
             let result = vec![resolved];
@@ -66,8 +75,10 @@ impl<B: Backend> Orchestrator<B> {
         }
 
         // Recurse first; if any dep can't be resolved, this udrv is unresolvable.
-        let mut dep_resolutions: Vec<(Arc<UnresolvedDerivation>, Vec<TrustlesslyResolvedDerivation>)> =
-            Vec::with_capacity(udrv.inputs.len());
+        let mut dep_resolutions: Vec<(
+            Arc<UnresolvedDerivation>,
+            Vec<TrustlesslyResolvedDerivation>,
+        )> = Vec::with_capacity(udrv.inputs.len());
         for input in &udrv.inputs {
             let child = self.collect_resolutions(&input.derivation, &input.inputs)?;
             if child.is_empty() {
@@ -81,15 +92,17 @@ impl<B: Backend> Orchestrator<B> {
         self.add_unresolved_to_facts(udrv);
 
         let mut plausible: Vec<TrustlesslyResolvedDerivation> = Vec::new();
-        let mut seen_resolution_hashes: HashSet<String> = HashSet::new();
-        for combo in cartesian_product(&dep_resolutions) {
-            let (ct_input_hash, aterm_bytes) = self.compute_resolved(udrv, &combo)?;
-            // Avoid pushing the same `(udrv, ct_input_hash, output_map)` twice
-            // when distinct dep choices happen to collapse to the same resolved
-            // input hash (rare but possible).
-            self.add_resolved_to_facts(udrv, &ct_input_hash, &combo);
-
-            let signatures = self.fetch_and_verify_signatures(&ct_input_hash)?;
+        let mut masked = None;
+        let mut seen = HashSet::new();
+        for (index, combo) in cartesian_product(&dep_resolutions).into_iter().enumerate() {
+            let (input, aterm_bytes) = self.compute_resolved(udrv, &combo)?;
+            let ct_input_hash = input.lookup_hash();
+            let identity = input.to_string();
+            // Different dependency assignments can project to the same ATerm.
+            // Give each its own fact so that no assignment overwrites another.
+            let resolution = format!("{}:{index}:{identity}", udrv.drv_path);
+            self.add_resolved_to_facts(udrv, &resolution, &combo);
+            let signatures = self.fetch_and_verify_signatures(&ct_input_hash, &input)?;
             if signatures.is_empty() {
                 self.debug_probe.on_signature_miss(&LocalWitness {
                     udrv_drv_path: &udrv.drv_path,
@@ -111,67 +124,68 @@ impl<B: Backend> Orchestrator<B> {
                 if !regime_match {
                     continue;
                 }
+                if signed_from_ia {
+                    if masked.is_none() {
+                        masked =
+                            Some(self.ia_hashes.fully_masked(&udrv.drv_path, |p| {
+                                self.backend.derivation_aterm(p)
+                            })?);
+                    }
+                    if statement::masked_input(&payload) != masked.as_deref() {
+                        continue;
+                    }
+                }
 
                 let subjects = payload["subject"].as_array().expect("validated subjects");
-                // Single content-keyed map: `UnresolvedOutput` lookups give us
-                // both the value the verifier wants and a stable iteration
-                // order for the dedup key. No parallel structure.
-                let mut outputs: BTreeMap<UnresolvedOutput, String> = BTreeMap::new();
-                let mut consistent = true;
-                for subject in subjects {
-                    let output_name = subject["name"].as_str().expect("validated output name");
-                    let path = laut_sign::statement::nix_output_path(subject)
-                        .expect("admitted Nix output identity");
-                    let Some(udrv_output) = udrv.outputs.get(output_name) else {
-                        // Signer claimed an output we don't have — skip claim.
-                        consistent = false;
-                        break;
-                    };
-                    // IA consistency check: if the walker has independently
-                    // computed a synthetic CA path for this output (i.e. it's
-                    // in the root's runtime closure and on disk), reject the
-                    // claim if it disagrees. For build-time-only outputs not
-                    // on disk, trust the signed path — the ct_input_hash
-                    // matching provides the verification.
-                    if matches!(self.regime, Regime::Ia) {
-                        let walker = self
+                // Names are unique by structural validation. Require a bijection
+                // with the local slots, including outputs no depender selected.
+                if subjects.len() != udrv.outputs.len() {
+                    continue;
+                }
+                let outputs: Option<BTreeMap<_, _>> = subjects
+                    .iter()
+                    .map(|subject| {
+                        let slot = subject["name"].as_str()?;
+                        let output = udrv.outputs.get(slot)?;
+                        if !signed_from_ia {
+                            return Some((
+                                output.clone(),
+                                ResolvedOutput::Path(statement::nix_output_path(subject)?.into()),
+                            ));
+                        }
+                        let digest = &subject["annotations"]["resolvedOutput"]["digest"];
+                        let identity = statement::output_identity(&udrv.name, subject)?;
+                        if let Some(local) = self
                             .walker
                             .as_ref()
-                            .expect("IA orchestrator runs with a walker");
-                        if let Some(local) = walker.lookup(&udrv_output.unresolved_path) {
-                            if local.to_absolute_path() != path {
-                                consistent = false;
-                                break;
+                            .and_then(|w| w.lookup(&output.unresolved_path))
+                        {
+                            if local != &identity {
+                                return None;
                             }
                         }
-                    }
-                    outputs.insert(udrv_output.clone(), path.to_owned());
-                }
-                if !consistent {
+                        let nar_sha256 = digest[statement::NIX_NAR_SHA256].as_str()?.to_owned();
+                        Some((
+                            output.clone(),
+                            ResolvedOutput::Signed {
+                                identity,
+                                nar_sha256,
+                            },
+                        ))
+                    })
+                    .collect();
+                let Some(outputs) = outputs else {
                     continue;
-                }
+                };
                 let signer = self.interner.key(&kid);
-                self.add_claim_to_facts(&ct_input_hash, signer, &outputs);
-
-                let dedup_key = format!(
-                    "{}:{}",
-                    ct_input_hash,
-                    outputs
-                        .iter()
-                        .map(|(o, v)| format!("{}={}", o.output_name, v))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                );
-                if !seen_resolution_hashes.insert(dedup_key) {
-                    // Same (ct_input_hash, outputs) we already recorded;
-                    // skip this signer's identical copy.
+                self.add_claim_to_facts(&resolution, signer, &outputs);
+                if !seen.insert((input.clone(), outputs.clone())) {
                     continue;
                 }
-                let resolved_drv_path = self.compute_resolved_drv_path(udrv, &combo)?;
                 plausible.push(TrustlesslyResolvedDerivation {
                     resolves: udrv.clone(),
-                    drv_path: Some(resolved_drv_path),
-                    input_hash: ct_input_hash.clone(),
+                    drv_path: Some(input.path().to_absolute_path()),
+                    input_hash: identity.clone(),
                     outputs,
                 });
             }
@@ -188,13 +202,16 @@ impl<B: Backend> Orchestrator<B> {
         required: &BTreeMap<String, UnresolvedOutput>,
         id: &str,
     ) -> Result<Option<TrustlesslyResolvedDerivation>, Error> {
-        let paths: Vec<_> = required.values()
+        let paths: Vec<_> = required
+            .values()
             .map(|o| o.unresolved_path.as_str())
             .collect();
         if paths.is_empty() {
             return Ok(None);
         }
-        let signers = self.backend.cache_signers(&paths, &self.trusted_keys.legacy)?;
+        let signers = self
+            .backend
+            .cache_signers(&paths, &self.trusted_keys.legacy)?;
         if signers.is_empty() {
             return Ok(None);
         }
@@ -205,8 +222,14 @@ impl<B: Backend> Orchestrator<B> {
         let walker = self.walker.as_mut().expect("IA walker");
         let mut outputs = BTreeMap::new();
         for output in required.values() {
-            let ca = walker.synthetic_ca_path(&output.unresolved_path)?;
-            outputs.insert(output.clone(), ca.to_absolute_path());
+            let result = walker.root_result(&output.unresolved_path)?;
+            outputs.insert(
+                output.clone(),
+                ResolvedOutput::Signed {
+                    identity: result.identity,
+                    nar_sha256: data_encoding::HEXLOWER.encode(result.nar_hash.digest_as_bytes()),
+                },
+            );
         }
         self.add_resolved_to_facts(udrv, id, &BTreeMap::new());
         for signer in signers {
@@ -236,18 +259,18 @@ impl<B: Backend> Orchestrator<B> {
     fn add_resolved_to_facts(
         &mut self,
         udrv: &UnresolvedDerivation,
-        ct_input_hash: &str,
+        resolution: &str,
         combo: &BTreeMap<String, TrustlesslyResolvedDerivation>,
     ) {
         let udrv_id = self.interner.udrv(&udrv.drv_path);
-        let rdrv_id = self.interner.rdrv(ct_input_hash);
+        let rdrv_id = self.interner.rdrv(resolution);
 
         let mut dep_resolutions: HashMap<(UDrv, OutputName), ContentHash> = HashMap::new();
         for resolved in combo.values() {
             let dep_udrv_id = self.interner.udrv(&resolved.resolves.drv_path);
             for (unresolved_output, content_hash) in &resolved.outputs {
                 let output_id = self.interner.output_name(&unresolved_output.output_name);
-                let hash_id = self.interner.content_hash(content_hash);
+                let hash_id = self.interner.content_hash(&content_hash.agreement_key());
                 dep_resolutions.insert((dep_udrv_id, output_id), hash_id);
             }
         }
@@ -256,15 +279,18 @@ impl<B: Backend> Orchestrator<B> {
 
     fn add_claim_to_facts(
         &mut self,
-        ct_input_hash: &str,
+        resolution: &str,
         signer: KeyId,
-        outputs: &BTreeMap<UnresolvedOutput, String>,
+        outputs: &BTreeMap<UnresolvedOutput, ResolvedOutput>,
     ) {
-        let rdrv = self.interner.rdrv(ct_input_hash);
+        let rdrv = self.interner.rdrv(resolution);
         let mut interned_outputs: HashMap<OutputName, ContentHash> = HashMap::new();
         for (udrv_output, content_hash) in outputs {
             let out = self.interner.output_name(&udrv_output.output_name);
-            let ch = self.interner.content_hash(content_hash);
+            let ch = self.interner.content_hash(&content_hash.agreement_key());
+            self.output_paths
+                .entry(ch)
+                .or_insert_with(|| content_hash.path());
             interned_outputs.insert(out, ch);
         }
         self.facts.add_claim(rdrv, signer, interned_outputs);
@@ -275,7 +301,10 @@ impl<B: Backend> Orchestrator<B> {
 /// Returns assignments keyed by the dep's drv_path so the caller can look up
 /// the chosen resolution without holding on to dep `UnresolvedDerivation`s.
 pub fn cartesian_product(
-    dep_resolutions: &[(Arc<UnresolvedDerivation>, Vec<TrustlesslyResolvedDerivation>)],
+    dep_resolutions: &[(
+        Arc<UnresolvedDerivation>,
+        Vec<TrustlesslyResolvedDerivation>,
+    )],
 ) -> Vec<BTreeMap<String, TrustlesslyResolvedDerivation>> {
     if dep_resolutions.is_empty() {
         return vec![BTreeMap::new()];
@@ -353,8 +382,14 @@ mod tests {
         let a = mk("a");
         let b = mk("b");
         let result = cartesian_product(&[
-            (a.clone(), vec![mk_resolved(a.clone(), "a1"), mk_resolved(a.clone(), "a2")]),
-            (b.clone(), vec![mk_resolved(b.clone(), "b1"), mk_resolved(b.clone(), "b2")]),
+            (
+                a.clone(),
+                vec![mk_resolved(a.clone(), "a1"), mk_resolved(a.clone(), "a2")],
+            ),
+            (
+                b.clone(),
+                vec![mk_resolved(b.clone(), "b1"), mk_resolved(b.clone(), "b2")],
+            ),
         ]);
         assert_eq!(result.len(), 4);
     }

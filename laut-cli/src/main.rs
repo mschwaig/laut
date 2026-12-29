@@ -33,6 +33,8 @@ fn main() -> ExitCode {
         Command::GenerateKey(args) => sign_cmd::run_generate_key(args).map_err(Into::into),
         #[cfg(feature = "verify")]
         Command::Verify(args) => verify_cmd::run(args).map_err(Into::into),
+        #[cfg(feature = "verify")]
+        Command::VerifyIaDirect(args) => verify_cmd::direct(args).map_err(Into::into),
     };
     match result {
         Ok(code) => code,

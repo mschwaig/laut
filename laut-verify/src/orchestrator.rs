@@ -14,9 +14,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use laut_sign::cache::CacheTransport;
-use laut_sign::trace_db::{self, TraceDb};
 use laut_sign::drv_json::{self, DrvJson};
 use laut_sign::store_path;
+use laut_sign::trace_db::{self, TraceDb};
 
 use crate::backend::{self, Backend};
 use crate::debug::DebugProbe;
@@ -46,10 +46,11 @@ pub enum Error {
     #[error(
         "input referenced output {output_name:?} not declared on input derivation {drv_path:?}"
     )]
-    UnknownReferencedOutput { drv_path: String, output_name: String },
-    #[error(
-        "mixed-regime tree: root is {root_regime:?} but {drv_path:?} is {found_regime:?}"
-    )]
+    UnknownReferencedOutput {
+        drv_path: String,
+        output_name: String,
+    },
+    #[error("mixed-regime tree: root is {root_regime:?} but {drv_path:?} is {found_regime:?}")]
     MixedRegime {
         root_regime: Regime,
         found_regime: Regime,
@@ -61,6 +62,8 @@ pub enum Error {
     IaClosure(#[from] laut_sign::ia_closure::Error),
     #[error("constructive trace: {0}")]
     ConstructiveTrace(String),
+    #[error(transparent)]
+    Address(#[from] laut_sign::derivation::Error),
     #[error("store path: {0}")]
     StorePath(#[from] store_path::Error),
     #[error("trust model: {0}")]
@@ -114,11 +117,14 @@ pub struct Orchestrator<B: Backend> {
 
     /// `drv_path -> unresolved derivation`. Replaces the Python `@cache`.
     tree_memo: HashMap<String, Arc<UnresolvedDerivation>>,
+    ia_hashes: laut_sign::derivation::IaHashes,
+    // Keep the CLI path projection separate from the full agreement key.
+    output_paths: HashMap<crate::string_interner::ContentHash, String>,
     /// `drv_path -> set of plausible resolutions`. Replaces the Python `@cache`.
     resolutions_memo: HashMap<String, Vec<TrustlesslyResolvedDerivation>>,
-    /// `input_hash -> fetched-and-verified (payload, kid)` pairs. Caches a
+    /// Full input identity → fetched-and-verified (payload, kid) pairs. Caches a
     /// network + crypto cost across resolution combinations.
-    sig_memo: HashMap<String, Vec<(Value, String)>>,
+    sig_memo: HashMap<store_path::StoreIdentity, Vec<(Value, String)>>,
     /// IA closure walker shared across the whole verify run; pass-1 + pass-2
     /// results memoize by IA store path so a path scanned for one udrv's
     /// resolution does not get scanned again for another's. CA runs leave
@@ -129,7 +135,8 @@ pub struct Orchestrator<B: Backend> {
 impl<B: Backend> Orchestrator<B> {
     pub fn new(backend: B, cfg: Config) -> Result<Self, Error> {
         let mut interner = StringInterner::new();
-        let (trust_model, trusted_keys) = trust_model::resolve_spec(&cfg.trust_model, &mut interner)?;
+        let (trust_model, trusted_keys) =
+            trust_model::resolve_spec(&cfg.trust_model, &mut interner)?;
 
         let recursive_json = backend.derivation_show_recursive(&cfg.root_drv_path)?;
         let derivations: HashMap<String, DrvJson> = serde_json::from_str(&recursive_json)?;
@@ -167,6 +174,8 @@ impl<B: Backend> Orchestrator<B> {
             trust_model,
             expected_root,
             tree_memo: HashMap::new(),
+            ia_hashes: Default::default(),
+            output_paths: HashMap::new(),
             resolutions_memo: HashMap::new(),
             sig_memo: HashMap::new(),
             walker,
@@ -185,15 +194,12 @@ impl<B: Backend> Orchestrator<B> {
         let root_udrv = self.build_unresolved(&root_drv_path)?;
 
         // In IA mode, walk the root's runtime closure before the resolution
-        // pipeline. The walker independently computes synthetic CA paths from
+        // pipeline. The walker independently computes synthetic CA identities from
         // on-disk content for all outputs in the runtime closure. These are
-        // compared against the signed paths during resolution as a consistency
+        // compared against the signed identities during resolution as a consistency
         // check.
         if matches!(self.regime, Regime::Ia) && !root_udrv.is_fixed_output {
-            let walker = self
-                .walker
-                .as_mut()
-                .expect("IA regime requires a walker");
+            let walker = self.walker.as_mut().expect("IA regime requires a walker");
             for udrv_output in root_udrv.outputs.values() {
                 let ia_path = &udrv_output.unresolved_path;
                 if std::path::Path::new(ia_path).exists() {
@@ -289,7 +295,9 @@ mod tests {
                 read_dbs: vec![],
                 user_db: laut_sign::trace_db::TraceDb::in_memory().unwrap(),
                 trust_model: crate::trust_model::TrustModelSpec::Key {
-                    key: include_str!("../../testkeys/builderA_key.public").trim().into(),
+                    key: include_str!("../../testkeys/builderA_key.public")
+                        .trim()
+                        .into(),
                 },
                 debug_probe: Box::new(crate::debug::NullProbe),
             },
@@ -302,7 +310,7 @@ mod tests {
         let mut orch = orchestrator(json!({ "path": ROOT_OUT }), json!({ "path": DEP_OUT }));
         let walker = orch.walker.as_mut().unwrap();
         for source in [ROOT_SRC, DEP_SRC] {
-            assert_eq!(walker.lookup(source).unwrap().to_absolute_path(), source);
+            assert!(walker.lookup(source).is_none());
             // Identity boundaries must not require these paths to exist on disk.
             assert_eq!(
                 walker.synthetic_ca_path(source).unwrap().to_absolute_path(),
@@ -349,7 +357,7 @@ mod tests {
             );
             if root_regime == Regime::Ia {
                 let walker = orch.walker.as_mut().unwrap();
-                assert_eq!(walker.lookup(DEP_OUT).unwrap().to_absolute_path(), DEP_OUT);
+                assert!(walker.lookup(DEP_OUT).is_none());
                 assert_eq!(
                     walker
                         .synthetic_ca_path(DEP_OUT)

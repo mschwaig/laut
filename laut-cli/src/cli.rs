@@ -30,6 +30,21 @@ pub enum Command {
     /// Verify signatures for a derivation or flake reference.
     #[cfg(feature = "verify")]
     Verify(VerifyArgs),
+    /// Check one installed IA output map against an explicitly trusted key, without grounding its inputs.
+    #[cfg(feature = "verify")]
+    VerifyIaDirect(DirectArgs),
+}
+
+#[cfg(feature = "verify")]
+#[derive(Debug, Args)]
+pub struct DirectArgs {
+    pub drv_path: String,
+    #[arg(long)]
+    pub public_key_file: PathBuf,
+    #[arg(long, default_value = laut_sign::trace_db::SYSTEM_DB)]
+    pub db: PathBuf,
+    #[arg(long, value_parser = laut_sign::cache::parse_cache_url)]
+    pub cache: Vec<laut_sign::cache::CacheTransport>,
 }
 
 #[derive(Debug, Args)]

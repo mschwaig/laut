@@ -47,7 +47,8 @@ testLib.runTest {
     drv = machine.succeed("nix-instantiate /etc/first-protocol.nix").strip()
     machine.succeed(f"nix-store -r {drv}")
     db = "/var/lib/laut/traces.sqlite"
-    assert machine.succeed(f"sqlite3 {db} 'SELECT count(*) FROM traces'").strip() == "1"
+    # Both indexes must point at the same single locally signed execution.
+    assert machine.succeed(f"sqlite3 {db} 'SELECT count(*), count(DISTINCT signature) FROM traces'").strip() == "2|1"
     machine.succeed("nix store copy-sigs --substituter file://${cache} ${cached}")
     verify = f"su - alice -c 'laut verify {drv}' 2>&1"
     result = machine.succeed(verify)

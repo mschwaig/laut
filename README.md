@@ -225,6 +225,18 @@ shown above. `--cache` flags, if given, replace the config's caches.
 per-user DB (`$XDG_CACHE_HOME/laut/traces.sqlite`), and the caches. It
 keeps verified signatures fetched from caches in the per-user DB.
 
+For an explicit single-key check of **one installed IA build**:
+
+```sh
+laut verify-ia-direct --public-key-file builder.public [--db PATH] [--cache URL ...] /nix/store/….drv
+```
+
+This compares all registered output NAR hashes, sizes and direct references
+against one signed output map. It trusts the builder's choice of inputs. It
+doesn't check the referenced objects, rehash the store, or use `verify.json`.
+`laut verify` still requires a grounded build under the configured policy;
+it never falls back to this command. Both use [the same IA statement](docs/ia-draft.md).
+
 ### How does it work
 
 It's a Rust workspace (`laut-cli` for argument parsing and dispatch,

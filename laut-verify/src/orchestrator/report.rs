@@ -28,7 +28,11 @@ impl<B: Backend> Orchestrator<B> {
                 format!(
                     "{}={}",
                     self.interner.output_name_str(*out).unwrap_or("?"),
-                    self.interner.content_hash_str(*ch).unwrap_or("?")
+                    self.output_paths
+                        .get(ch)
+                        .map(String::as_str)
+                        .or_else(|| self.interner.content_hash_str(*ch))
+                        .unwrap_or("?")
                 )
             })
             .collect::<Vec<_>>()
