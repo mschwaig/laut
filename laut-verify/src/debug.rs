@@ -97,7 +97,7 @@ impl InMemoryCorpusIndex {
 #[derive(Debug, thiserror::Error)]
 pub enum CorpusError {
     #[error(
-        "cache at {url:?} does not support listing /laut/ (HTTP {status}); --debug-preimage-corpus needs a cache with a listing endpoint, like the test cache server"
+        "cache at {url:?} does not support listing /laut/ (HTTP {status}); inspecting a corpus needs a cache with a listing endpoint, like the test cache server"
     )]
     ListingNotSupported { url: String, status: u16 },
     #[error("cache at {url:?} returned a listing that is not a JSON array of objects: {detail}")]
@@ -140,30 +140,47 @@ pub enum CorpusError {
 /// `http(s)://` requires a JSON listing endpoint at `/laut/`; `file://`
 /// reads `<path>/laut/` from disk.
 pub fn build_corpus_from_cache(cache_url: &str) -> Result<InMemoryCorpusIndex, CorpusError> {
-    match cache::parse_cache_url(cache_url)? {
-        CacheTransport::Http(url) => build_from_http(&url),
-        CacheTransport::File(dir) => build_from_dir(&cache::traces_dir(&dir)),
+    let mut index = InMemoryCorpusIndex::new();
+    visit_cache(&cache::parse_cache_url(cache_url)?, |body| {
+        extract_into(&mut index, body)
+    })?;
+    Ok(index)
+}
+
+/// Diagnostic bulk scan of the resolved index. IA envelopes are already
+/// present here, so there is no need to scan the second index as well.
+pub(crate) fn visit_cache(
+    cache: &CacheTransport,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<(), CorpusError> {
+    match cache {
+        CacheTransport::Http(url) => visit_http(url, &mut visit),
+        CacheTransport::File(dir) => visit_dir(&cache::traces_dir(dir), &mut visit),
     }
 }
 
-fn build_from_http(cache_url: &str) -> Result<InMemoryCorpusIndex, CorpusError> {
+fn visit_http(cache_url: &str, visit: &mut impl FnMut(&[u8])) -> Result<(), CorpusError> {
     let base_url = cache_url.trim_end_matches('/');
     let dir = cache::trace_directory(laut_sign::statement::NIX_RESOLVED_INPUT);
     let listing_url = format!("{base_url}/{dir}/");
     let names = fetch_listing(&listing_url)?;
-    let mut index = InMemoryCorpusIndex::new();
     for name in names {
+        if name.contains('/') || name == "." || name == ".." {
+            continue;
+        }
         let trace_url = format!("{base_url}/{dir}/{name}");
         let Ok(body) = fetch_bytes(&trace_url) else {
             continue;
         };
-        extract_into(&mut index, &body);
+        visit(&body);
     }
-    Ok(index)
+    Ok(())
 }
 
-fn build_from_dir(traces_dir: &std::path::Path) -> Result<InMemoryCorpusIndex, CorpusError> {
-    let mut index = InMemoryCorpusIndex::new();
+fn visit_dir(
+    traces_dir: &std::path::Path,
+    visit: &mut impl FnMut(&[u8]),
+) -> Result<(), CorpusError> {
     let entries = std::fs::read_dir(traces_dir).map_err(|source| CorpusError::DirRead {
         path: traces_dir.display().to_string(),
         source,
@@ -181,9 +198,9 @@ fn build_from_dir(traces_dir: &std::path::Path) -> Result<InMemoryCorpusIndex, C
             path: path.display().to_string(),
             source,
         })?;
-        extract_into(&mut index, &body);
+        visit(&body);
     }
-    Ok(index)
+    Ok(())
 }
 
 fn extract_into(index: &mut InMemoryCorpusIndex, body: &[u8]) {

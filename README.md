@@ -238,6 +238,39 @@ doesn't check the referenced objects, rehash the store, or use `verify.json`.
 it never falls back to this command. Both checks use [the same signed
 statement](docs/slsa-provenance-v1.md#using-a-statement).
 
+### Where do two runtime closures differ?
+
+```sh
+laut compare-outputs left.jsonl right.jsonl --cache file:///srv/cache
+laut compare-outputs left.jsonl right.jsonl --db /var/lib/laut/traces.sqlite --output dev
+```
+
+Give `compare-outputs` two DSSE envelopes, such as the output of `laut sign`.
+For a JSON Lines file the first envelope selects the root; additional lines
+supply dependency statements. `--output` defaults to `out`. The command can
+also look up dependencies by scanning the resolved index of a trace DB or a
+cache. Repeat `--db` or `--cache` to combine sources. HTTP caches need a JSON
+directory listing. This reads the **whole trace index**, but no NARs.
+
+Suppose `app` embeds the path of `lib` and the only changed bytes in `app`
+are the hash part of that path. For two native CA builds you might see:
+
+```text
+…-app vs …-app
+  local=same  resolved=different  nar=different  input=different
+…-lib vs …-lib
+  local=different  resolved=different  nar=different  input=same
+```
+
+Start investigating `lib`: it produced different local contents for the
+same resolved recipe. For two IA builds the original `app` NARs might even
+be identical. `resolved` compares the recursive output identities, `nar`
+the original NARs, and `input` the resolved recipes. `local` compares the
+[output's own contents](docs/known-schemes/nix-nar-local-sha256.md) after
+abstracting over registered store hashes. This command inspects supplied
+metadata without checking signatures or establishing trust. Use `laut verify`
+for provenance.
+
 ### How does it work
 
 It's a Rust workspace (`laut-cli` for argument parsing and dispatch,

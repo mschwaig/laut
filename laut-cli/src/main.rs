@@ -23,6 +23,9 @@ enum CliError {
     #[cfg(feature = "verify")]
     #[error("{0}")]
     Verify(#[from] verify_cmd::Error),
+    #[cfg(feature = "verify")]
+    #[error("{0}")]
+    Compare(#[from] laut_verify::compare::Error),
 }
 
 fn main() -> ExitCode {
@@ -35,6 +38,24 @@ fn main() -> ExitCode {
         Command::Verify(args) => verify_cmd::run(args).map_err(Into::into),
         #[cfg(feature = "verify")]
         Command::VerifyIaDirect(args) => verify_cmd::direct(args).map_err(Into::into),
+        #[cfg(feature = "verify")]
+        Command::CompareOutputs {
+            left,
+            right,
+            output,
+            db,
+            cache,
+        } => {
+            eprintln!(
+                "Comparing supplied metadata only; signatures and provenance are not verified."
+            );
+            laut_verify::compare::compare(&left, &right, &output, &db, &cache)
+                .map(|report| {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                })
+                .map_err(Into::into)
+        }
     };
     match result {
         Ok(code) => code,

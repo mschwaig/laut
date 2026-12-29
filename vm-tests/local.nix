@@ -143,6 +143,26 @@ testLib.runTest {
     direct = f"laut verify-ia-direct --public-key-file /var/lib/laut/local.key.public {ia_greeting}"
     machine.succeed(direct)
 
+    # Only the two roots are supplied. Find recipient's statements in the DB.
+    for mode in ('ca', 'ia'):
+        flag = ia if mode == 'ia' else ""
+        machine.succeed(f"nix-build {chain} -A linked {flag} --no-out-link")
+    for token in sql("SELECT signature FROM traces WHERE length(input_hash) = 32").splitlines():
+        statement = json.loads(base64.b64decode(json.loads(token)['payload']))
+        params = statement['predicate']['buildDefinition']['externalParameters']
+        if params['name'] != 'linked':
+            continue
+        mode = 'ia' if 'iaInput' in params else 'ca'
+        local = statement['subject'][0]['annotations']['localContent']
+        slot, = local['slots']
+        assert slot['reference'] == 0
+        assert ('resolvedFingerprint' in slot) == (mode == 'ia')
+        machine.succeed(f"echo {shlex.quote(token)} > /tmp/{mode}.jsonl")
+    report = machine.succeed(f"laut compare-outputs --db {db} /tmp/ca.jsonl /tmp/ia.jsonl")
+    assert 'local=same  resolved=same  nar=different' in report, report
+    assert 'local=same  resolved=same  nar=same' in report, report
+    assert 'incomplete' not in report, report
+
     def flip_signature(envelope_json):
         envelope = json.loads(envelope_json)
         sig = envelope["signatures"][0]["sig"]

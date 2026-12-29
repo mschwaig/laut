@@ -5,6 +5,7 @@
 //! affect the sign-only build's source tree or its derivation hash.
 
 pub mod backend;
+pub mod compare;
 pub mod config;
 pub mod debug;
 pub mod direct;

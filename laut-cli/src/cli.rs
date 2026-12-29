@@ -33,6 +33,21 @@ pub enum Command {
     /// Check one installed IA output map against an explicitly trusted key, without grounding its inputs.
     #[cfg(feature = "verify")]
     VerifyIaDirect(DirectArgs),
+    /// Compare local output identities from two root DSSE envelopes. No trust check.
+    #[cfg(feature = "verify")]
+    CompareOutputs {
+        left: PathBuf,
+        right: PathBuf,
+        /// Output name on both root derivations.
+        #[arg(long, default_value = "out")]
+        output: String,
+        /// Scan a trace DB for dependency statements. Repeatable.
+        #[arg(long)]
+        db: Vec<PathBuf>,
+        /// Scan the resolved trace index of a file:// or listable HTTP cache. Repeatable.
+        #[arg(long, value_parser = laut_sign::cache::parse_cache_url)]
+        cache: Vec<laut_sign::cache::CacheTransport>,
+    },
 }
 
 #[cfg(feature = "verify")]

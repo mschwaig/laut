@@ -128,6 +128,18 @@ impl TraceDb {
         Ok(tx.commit()?)
     }
 
+    /// Visit the resolved index once, excluding duplicate direct IA rows.
+    pub fn visit_resolved(&self, mut visit: impl FnMut(&str)) -> Result<(), Error> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT signature FROM traces WHERE length(input_hash) = 32")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            visit(&row.get::<_, String>(0)?);
+        }
+        Ok(())
+    }
+
     pub fn signatures(&self, input_hash: &str) -> Result<Vec<String>, Error> {
         let mut stmt = self
             .0

@@ -1,5 +1,4 @@
-# No embedded store paths or self-references: the synthetic IA identities
-# should match native CA results for both steps of this particular graph.
+# greeting only reads its input. linked retains its path for diagnostics.
 { ca ? true }:
 let
   mk = name: script: derivation ({
@@ -14,4 +13,5 @@ in rec {
     read name < ${recipient}
     echo "Hello, $name!" > $out
   '';
+  linked = mk "linked" "echo ${recipient} > $out";
 }
