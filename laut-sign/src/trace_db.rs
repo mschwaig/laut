@@ -92,6 +92,23 @@ impl TraceDb {
         Ok(TraceDb(conn))
     }
 
+    /// Existing resolved keys are bare 32-character hashes. Qualify the IA
+    /// index by scheme so future direct formats can share the same table.
+    pub fn insert_trace(&self, trace: &crate::sign::SignedTrace) -> Result<(), Error> {
+        let tx = self.0.unchecked_transaction()?;
+        let direct = trace
+            .masked
+            .as_ref()
+            .map(|h| format!("{}/{h}", crate::statement::IA_MASKED));
+        for key in std::iter::once(&trace.resolved).chain(direct.iter()) {
+            tx.execute(
+                "INSERT OR IGNORE INTO traces (input_hash, signature) VALUES (?1, ?2)",
+                params![key, trace.envelope],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
     /// Record `signatures` for `input_hash` in one transaction, skipping any
     /// already there.
     pub fn insert<'s>(
@@ -112,14 +129,19 @@ impl TraceDb {
     }
 
     pub fn signatures(&self, input_hash: &str) -> Result<Vec<String>, Error> {
-        let mut stmt = self.0.prepare_cached("SELECT signature FROM traces WHERE input_hash = ?1")?;
+        let mut stmt = self
+            .0
+            .prepare_cached("SELECT signature FROM traces WHERE input_hash = ?1")?;
         let rows = stmt.query_map([input_hash], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 
 fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, Error> {
-    let err = |source| Error::Open { path: path.to_owned(), source };
+    let err = |source| Error::Open {
+        path: path.to_owned(),
+        source,
+    };
     let conn = Connection::open_with_flags(path, flags).map_err(err)?;
     conn.busy_timeout(Duration::from_secs(5)).map_err(err)?;
     Ok(conn)
@@ -157,6 +179,10 @@ mod tests {
     #[test]
     fn read_only_missing_is_none() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(TraceDb::open_read_only(&dir.path().join("nope.sqlite")).unwrap().is_none());
+        assert!(
+            TraceDb::open_read_only(&dir.path().join("nope.sqlite"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

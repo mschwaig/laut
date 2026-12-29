@@ -14,7 +14,7 @@ use std::process::{Command, ExitCode};
 use laut_sign::trace_db::{self, TraceDb};
 use laut_verify::backend::RealBackend;
 use laut_verify::config;
-use laut_verify::debug::{build_corpus_from_cache, DebugProbe, DifftProbe, NullProbe};
+use laut_verify::debug::{DebugProbe, DifftProbe, NullProbe, build_corpus_from_cache};
 use laut_verify::orchestrator::{Config, Orchestrator};
 use laut_verify::trust_model;
 
@@ -22,6 +22,8 @@ use crate::cli::VerifyArgs;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Direct(#[from] laut_verify::direct::Error),
     #[error("verifier: {0}")]
     Orchestrator(#[from] laut_verify::orchestrator::Error),
     #[error("debug corpus: {0}")]
@@ -34,7 +36,9 @@ pub enum Error {
     TraceDb(#[from] trace_db::Error),
     #[error("temp dir: {0}")]
     Io(#[from] std::io::Error),
-    #[error("invalid target {target:?}: must be a /nix/store/*.drv path or a flake reference (pkg#attr)")]
+    #[error(
+        "invalid target {target:?}: must be a /nix/store/*.drv path or a flake reference (pkg#attr)"
+    )]
     InvalidTarget { target: String },
     #[error("derivation file {0:?} does not exist")]
     DerivationMissing(String),
@@ -48,6 +52,23 @@ pub enum Error {
     FlakeResolveNonUtf8(String),
 }
 
+pub fn direct(args: crate::cli::DirectArgs) -> Result<ExitCode, Error> {
+    let key =
+        laut_sign::keyfiles::parse_public_key(&std::fs::read_to_string(args.public_key_file)?)
+            .map_err(laut_verify::direct::Error::from)?;
+    let db = TraceDb::open_read_only(&args.db)?;
+    if laut_verify::direct::verify(&args.drv_path, key, db.as_ref(), &args.cache)? {
+        println!(
+            "direct IA authorization succeeded for {} (build inputs not verified)",
+            args.drv_path
+        );
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!("no directly authorized output map for {}", args.drv_path);
+        Ok(ExitCode::from(118))
+    }
+}
+
 pub fn run(args: VerifyArgs) -> Result<ExitCode, Error> {
     // Cheap; fail on a bad config before flake resolution or corpus building.
     let file_cfg = config::load(&args.config)?;
@@ -55,7 +76,9 @@ pub fn run(args: VerifyArgs) -> Result<ExitCode, Error> {
         trust_model::check_spec(&file_cfg.trust_model)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let target = args.target.expect("clap requires a target without --check-config");
+    let target = args
+        .target
+        .expect("clap requires a target without --check-config");
     let caches = if args.cache.is_empty() {
         file_cfg.caches
     } else {

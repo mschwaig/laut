@@ -13,16 +13,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use laut_compat::content_hash::{
-    HashError, Pass2Result, rewrite_to_ca_pass1, rewrite_to_ca_pass2, scan_for_references,
-};
+use laut_compat::content_hash::{HashError, Pass2Result, rewrite_to_ca_pass2, scan_for_references};
 use nix_compat::nixbase32;
 use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
 
 use crate::drv_json::{self, DrvJson};
 use crate::nix_cmd;
-use crate::store_path::{self, extract_store_hash, extract_store_name};
+use crate::store_path::{self, StoreIdentity, extract_store_hash, extract_store_name};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -41,23 +39,32 @@ impl From<HashError> for Error {
 }
 
 /// Output of [`Walker::root_result`] for one of the requested root output
-/// paths: the synthetic Nix CA store path and pass-2 artifacts (castore
-/// Entry that goes into the attestation, NAR hash + size of the
-/// rewritten content for the output's sibling identities).
+/// paths: the synthetic store identity and the castore entry, NAR hash
+/// and size of the final rewritten content.
 pub struct RootResult {
-    pub synthetic_ca_path: StorePath<String>,
+    pub identity: StoreIdentity,
     pub castore_entry_base64: String,
     pub nar_hash: NixHash,
     pub nar_size: u64,
 }
 
-struct MemoEntry {
-    synthetic_ca_path: StorePath<String>,
+enum MemoEntry {
+    Fixed(StorePath<String>),
+    Synthetic(StoreIdentity),
+}
+impl MemoEntry {
+    fn path(&self) -> StorePath<String> {
+        match self {
+            Self::Fixed(path) => path.clone(),
+            Self::Synthetic(id) => id.path(),
+        }
+    }
 }
 
 /// Recursive walker; one instance covers the closure of all roots passed
 /// through it (the memo is shared).
 pub struct Walker {
+    visiting: HashSet<String>,
     memo: HashMap<String, MemoEntry>,
     global_hashes: BTreeSet<String>,
     hash_to_path: HashMap<String, String>,
@@ -71,6 +78,7 @@ impl Walker {
         derivations: impl IntoIterator<Item = &'a DrvJson>,
     ) -> Result<Self, Error> {
         let mut walker = Self {
+            visiting: HashSet::new(),
             memo: HashMap::new(),
             global_hashes: BTreeSet::new(),
             hash_to_path: HashMap::new(),
@@ -95,12 +103,7 @@ impl Walker {
                 walker.global_hashes.insert(hash.clone());
                 walker.hash_to_path.insert(hash, path.clone());
                 if boundary {
-                    walker.memo.insert(
-                        path.clone(),
-                        MemoEntry {
-                            synthetic_ca_path: sp,
-                        },
-                    );
+                    walker.memo.insert(path.clone(), MemoEntry::Fixed(sp));
                 } else {
                     ordinary_outputs.insert(path.clone());
                 }
@@ -118,28 +121,27 @@ impl Walker {
     /// equivalent. Recursively processes the path's runtime references first
     /// and memoizes by IA store path.
     pub fn synthetic_ca_hash(&mut self, path: &str) -> Result<String, Error> {
-        if let Some(entry) = self.memo.get(path) {
-            return Ok(nixbase32::encode(entry.synthetic_ca_path.digest()));
-        }
-        let sp = self.compute_pass1(path, Path::new(path))?;
-        let hash = nixbase32::encode(sp.digest());
-        self.memo.insert(
-            path.to_owned(),
-            MemoEntry {
-                synthetic_ca_path: sp,
-            },
-        );
-        Ok(hash)
+        Ok(nixbase32::encode(self.synthetic_ca_path(path)?.digest()))
     }
 
-    /// Synthetic CA store path of `path`. Wraps [`synthetic_ca_hash`] so the
-    /// caller doesn't have to reconstruct the path from name + hash.
     pub fn synthetic_ca_path(&mut self, path: &str) -> Result<StorePath<String>, Error> {
-        self.synthetic_ca_hash(path)?;
-        Ok(self.memo[path].synthetic_ca_path.clone())
+        if let Some(entry) = self.memo.get(path) {
+            return Ok(entry.path());
+        }
+        if !self.visiting.insert(path.into()) {
+            return Err(Error::Hash(format!(
+                "unsupported cycle between IA outputs at {path}"
+            )));
+        }
+        let result = self.compute_pass1(path, Path::new(path));
+        self.visiting.remove(path);
+        let entry = MemoEntry::Synthetic(result?);
+        let sp = entry.path();
+        self.memo.insert(path.into(), entry);
+        Ok(sp)
     }
 
-    fn compute_pass1(&mut self, path: &str, contents: &Path) -> Result<StorePath<String>, Error> {
+    fn compute_pass1(&mut self, path: &str, contents: &Path) -> Result<StoreIdentity, Error> {
         let self_ia_hash = extract_store_hash(path)?;
 
         let scanned = scan_for_references(contents, &self.global_hashes)?;
@@ -153,15 +155,21 @@ impl Walker {
             let full_path = self.hash_to_path[ref_hash].clone();
             let ref_ca_hash = self.synthetic_ca_hash(&full_path)?;
             deps_rewrites.insert(ref_hash.clone(), ref_ca_hash);
-            refs_as_ca.push(self.memo[&full_path].synthetic_ca_path.to_absolute_path());
+            refs_as_ca.push(self.memo[&full_path].path().to_absolute_path());
         }
         // Substitution can change ordering; Nix hashes a set of final paths.
         refs_as_ca.sort();
         refs_as_ca.dedup();
 
         let name = extract_store_name(path)?;
-        let sp = rewrite_to_ca_pass1(contents, &name, &deps_rewrites, &self_ia_hash, &refs_as_ca)?;
-        Ok(sp)
+        let (hash, self_ref) = nar_modulo(contents, deps_rewrites, self_ia_hash)?;
+        Ok(StoreIdentity::fingerprint(
+            &name,
+            "source",
+            hash,
+            refs_as_ca.into_iter().collect(),
+            self_ref,
+        )?)
     }
 
     /// Compute pass-2 for a requested root output: the BASE64URL_NOPAD castore
@@ -191,25 +199,94 @@ impl Walker {
             nar_size,
         } = rewrite_to_ca_pass2(Path::new(out_path), &rewrites, &self_ia_hash)?;
         Ok(RootResult {
-            synthetic_ca_path,
+            identity: self.lookup(out_path).expect("synthetic root").clone(),
             castore_entry_base64,
             nar_hash,
             nar_size,
         })
     }
 
-    /// Read-only memo lookup: synthetic CA path of a path already processed,
-    /// or `None` if it hasn't been visited yet. Used by `sign.rs` to look up
-    /// input drvs' outputs after the closure walk has driven them in.
-    pub fn lookup(&self, path: &str) -> Option<&StorePath<String>> {
-        self.memo.get(path).map(|e| &e.synthetic_ca_path)
+    pub fn lookup(&self, path: &str) -> Option<&StoreIdentity> {
+        match self.memo.get(path)? {
+            MemoEntry::Synthetic(id) => Some(id),
+            MemoEntry::Fixed(_) => None,
+        }
     }
+}
+
+/// Snix's rewrite_to_ca_pass1 only returns a compressed path. Render the
+/// same dependency-rewritten NAR here so we retain the full addressing hash.
+fn nar_modulo(
+    path: &Path,
+    rewrites: HashMap<String, String>,
+    own: String,
+) -> Result<([u8; 32], bool), Error> {
+    use nix_compat::nar::writer::r#async::{Field, Layout};
+    use sha2::{Digest, Sha256};
+    use snix_castore::{
+        blobservice::memory::MemoryBlobService,
+        directoryservice::memory::MemoryDirectoryService,
+        import::fs::ingest_path,
+        refscan::{RewriteEntry, RewritePattern, rewrite_in_place},
+    };
+    let mask = || RewriteEntry {
+        replacement: vec![0; own.len()],
+        needle: own.clone(),
+        record_positions: true,
+    };
+    let names = RewritePattern::new(vec![mask()]);
+    let pattern = RewritePattern::new(
+        rewrites
+            .into_iter()
+            .map(|(needle, replacement)| RewriteEntry {
+                needle,
+                replacement: replacement.into_bytes(),
+                record_positions: false,
+            })
+            .chain([mask()])
+            .collect(),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::Hash(e.to_string()))?;
+    let mut nar = Vec::new();
+    let mut layout = Layout::default();
+    runtime.block_on(async {
+        let blobs = MemoryBlobService::default();
+        let dirs = MemoryDirectoryService::default();
+        let node = ingest_path::<_, _, _, String>(blobs.clone(), dirs.clone(), path, None)
+            .await
+            .map_err(|e| Error::Hash(e.to_string()))?;
+        snix_store::nar::write_nar_with_layout(&mut nar, &node, blobs, dirs, Some(&mut layout))
+            .await
+            .map_err(|e| Error::Hash(e.to_string()))
+    })?;
+    // Match the pinned Snix pass 1: rewrite each field once, preserving
+    // dependency hashes in filenames and recording absolute self positions.
+    let mut positions = Vec::new();
+    for field in layout.fields {
+        let (range, rules) = match field {
+            Field::Name(r) => (r, &names),
+            Field::Contents(r) | Field::Symlink(r) => (r, &pattern),
+        };
+        positions.extend(rewrite_in_place(
+            rules,
+            &mut nar[range.start as usize..range.end as usize],
+            range.start,
+        ));
+    }
+    let mut hash = Sha256::new_with_prefix(&nar);
+    for position in &positions {
+        hash.update(format!("|{position}"));
+    }
+    Ok((hash.finalize().into(), !positions.is_empty()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use laut_compat::content_hash::calculate_nar_hash;
+    use laut_compat::content_hash::{calculate_nar_hash, rewrite_to_ca_pass1};
     use nix_compat::{nixhash::CAHash, store_path::build_ca_path};
     use serde_json::json;
 
@@ -245,7 +322,7 @@ mod tests {
         assert!(walker.lookup(ROOT).is_none());
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), format!("{SOURCE} {FOD}")).unwrap();
-        let actual = walker.compute_pass1(ROOT, file.path()).unwrap();
+        let actual = walker.compute_pass1(ROOT, file.path()).unwrap().path();
         let (hash, _) = calculate_nar_hash(file.path(), None).unwrap();
         let expected: StorePath<String> = build_ca_path(
             "result",
@@ -305,14 +382,9 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"leaf").unwrap();
         let leaf = walker.compute_pass1(dep, file.path()).unwrap();
-        let leaf_hash = nixbase32::encode(leaf.digest());
+        let leaf_hash = nixbase32::encode(leaf.path().digest());
         assert_eq!(leaf_hash, "gaj0y7w1fjq8ijd41f0n0j9zcxhvar50");
-        walker.memo.insert(
-            dep.into(),
-            MemoEntry {
-                synthetic_ca_path: leaf,
-            },
-        );
+        walker.memo.insert(dep.into(), MemoEntry::Synthetic(leaf));
 
         let self_hash = "2".repeat(32);
         for (bytes, expected, size, digest) in [
@@ -342,7 +414,7 @@ mod tests {
             ),
         ] {
             std::fs::write(file.path(), bytes).unwrap();
-            let actual = walker.compute_pass1(ROOT, file.path()).unwrap();
+            let actual = walker.compute_pass1(ROOT, file.path()).unwrap().path();
             assert_eq!(nixbase32::encode(actual.digest()), expected);
             let rewrites = HashMap::from([
                 (self_hash.clone(), expected.to_string()),
@@ -428,13 +500,11 @@ mod tests {
         let mut walker = Walker::from_derivations(&drvs).unwrap();
         walker.memo.insert(
             dep.into(),
-            MemoEntry {
-                synthetic_ca_path: StorePath::from_absolute_path(synthetic.as_bytes()).unwrap(),
-            },
+            MemoEntry::Fixed(StorePath::from_absolute_path(synthetic.as_bytes()).unwrap()),
         );
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), format!("{dep} {SOURCE} {ROOT}")).unwrap();
-        let actual = walker.compute_pass1(ROOT, file.path()).unwrap();
+        let actual = walker.compute_pass1(ROOT, file.path()).unwrap().path();
         let rewrites = HashMap::from([("0".repeat(32), "z".repeat(32))]);
         let expected = rewrite_to_ca_pass1(
             file.path(),
@@ -503,5 +573,34 @@ mod tests {
             native.to_absolute_path(),
             "/nix/store/yfkmixcmvq3lnijhjn3sfdbyiwz6dsp1-bootstrap-stage0-stdenv-linux"
         );
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn full_identity_projects_to_snix_pass_one_with_self_and_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = "1".repeat(32);
+        let dep = "2".repeat(32);
+        let ca = "3".repeat(32);
+        std::fs::write(dir.path().join("file"), format!("{own}:{dep}:{own}")).unwrap();
+        let rewrites = HashMap::from([(dep, ca.clone())]);
+        let refs = [format!("/nix/store/{ca}-dep")];
+        let expected = laut_compat::content_hash::rewrite_to_ca_pass1(
+            dir.path(),
+            "test",
+            &rewrites,
+            &own,
+            &refs,
+        )
+        .unwrap();
+        let (digest, self_ref) = nar_modulo(dir.path(), rewrites, own).unwrap();
+        assert!(self_ref);
+        let id =
+            StoreIdentity::fingerprint("test", "source", digest, refs.into(), self_ref).unwrap();
+        assert_eq!(id.path(), expected);
     }
 }

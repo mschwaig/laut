@@ -195,15 +195,16 @@ mod tests {
             "hash": format!("sha256:{}", "0".repeat(52)),
         }});
         let statement = build_trace_statement(
-            &"0".repeat(32),
+            &crate::statement::Build::Ca {
+                input_hash: "0".repeat(32),
+                outputs: outputs,
+                castore: json!({"out": "CgA"}),
+            },
             None,
-            &outputs,
-            &json!({"out": "CgA"}),
             42,
             Some("nix"),
             Some("2.34"),
             &builder_id(&key.verifying_key()).unwrap(),
-            false,
         )
         .unwrap();
         let env = DsseEnvelope::sign(&statement, &key).unwrap();

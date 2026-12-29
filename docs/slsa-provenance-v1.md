@@ -1,5 +1,9 @@
 # SLSA Build Provenance for Nix
 
+The current experiment replaces `synthetic-ia/v1` with the [combined IA
+draft](ia-draft.md). The v1 descriptions below document the original two
+formats. The CA format remains in use.
+
 This document defines two SLSA build types for Nix. Both describe one
 build of one derivation in terms of its inputs, its outputs and its builder.
 

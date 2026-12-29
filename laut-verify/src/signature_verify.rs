@@ -1,6 +1,7 @@
 //! Fetch DSSE envelopes and admit authenticated build claims.
 use crate::trust_model::TrustedKey;
 use laut_sign::cache::{self, CacheTransport};
+use laut_sign::store_path::StoreIdentity;
 use laut_sign::{
     dsse::{self, DsseEnvelope},
     statement,
@@ -53,7 +54,20 @@ fn fetch_http_traces(base_url: &str, input_scheme: &str, input_hash: &str) -> Op
 
 /// Only the configured key that verified the signature identifies the signer.
 pub fn verify_resolved_trace_signature(
-    input_hash: &str,
+    expected_input: &StoreIdentity,
+    serialized: &str,
+    trusted_keys: &[TrustedKey],
+) -> Option<(serde_json::Value, String)> {
+    let (s, kid) = authenticate(serialized, trusted_keys)?;
+    let matches = if statement::from_ia(&s) {
+        statement::check_resolution(&s).as_ref() == Some(expected_input)
+    } else {
+        statement::nix_input_hash(&s) == Some(expected_input.lookup_hash().as_str())
+    };
+    matches.then_some((s, kid))
+}
+
+pub(crate) fn authenticate(
     serialized: &str,
     trusted_keys: &[TrustedKey],
 ) -> Option<(serde_json::Value, String)> {
@@ -66,15 +80,19 @@ pub fn verify_resolved_trace_signature(
         let Ok(statement) = envelope.verify(&trusted.key) else {
             continue;
         };
+        // The local fingerprint and path computations use this logical store.
+        if statement::from_ia(&statement)
+            && statement["predicate"]["buildDefinition"]["externalParameters"]["storeDir"]
+                != nix_compat::store_path::STORE_DIR
+        {
+            return None;
+        }
         // No critical features are supported yet. Signature authentication
         // alone must not turn an unfamiliar execution contract into a vote.
         if statement["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"]
             .as_array()
             .is_some_and(|features| !features.is_empty())
         {
-            return None;
-        }
-        if statement::nix_input_hash(&statement) != Some(input_hash) {
             return None;
         }
         return Some((statement, trusted.kid.clone()));
@@ -96,21 +114,48 @@ mod tests {
         }]
     }
 
-    fn claim(key: &SigningKey, hash: &str, from_ia: bool) -> serde_json::Value {
-        let outputs = json!({"out": {
-            "path": format!("/nix/store/{hash}-test"),
-            "hash": format!("sha256:{}", "0".repeat(52)),
-        }});
+    fn claim(key: &SigningKey, input: &StoreIdentity, from_ia: bool) -> serde_json::Value {
+        let evidence = statement::IaEvidence {
+            masked: "0".repeat(64),
+            drv_path: input.path().to_string(),
+            outputs: std::collections::BTreeMap::from([(
+                "out".into(),
+                (
+                    statement::Output {
+                        identity: StoreIdentity::from_hex("test", &"1".repeat(64)).unwrap(),
+                        nar_sha256: [2; 32],
+                        castore: "CgA".into(),
+                    },
+                    statement::NarInfo {
+                        hash: "2".repeat(64),
+                        size: 128,
+                        references: vec![],
+                    },
+                ),
+            )]),
+        };
+        let outputs = json!({"out":{"path":input.path().to_absolute_path(),"hash":format!("sha256:{}","0".repeat(52))}});
+        let hash = input.lookup_hash();
+        let castore = json!({"out":"CgA"});
+        let build = if from_ia {
+            statement::Build::Ia {
+                input: input.clone(),
+                evidence,
+            }
+        } else {
+            statement::Build::Ca {
+                input_hash: hash,
+                outputs,
+                castore,
+            }
+        };
         statement::build_trace_statement(
-            hash,
+            &build,
             None,
-            &outputs,
-            &json!({"out":"CgA"}),
             42,
             None,
             None,
             &keyfiles::builder_id(&key.verifying_key()).unwrap(),
-            from_ia,
         )
         .unwrap()
     }
@@ -120,7 +165,7 @@ mod tests {
         let key = SigningKey::from_seed(&[7; 32].into());
         let trusted = trusted_entry(&key);
         let other = trusted_entry(&SigningKey::from_seed(&[8; 32].into()));
-        let hash = "0".repeat(32);
+        let hash = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
         let stmt = claim(&key, &hash, false);
         let mut env = DsseEnvelope::sign(&stmt, &key).unwrap();
         env.signatures[0].keyid.clear();
@@ -138,7 +183,7 @@ mod tests {
     #[test]
     fn critical_features_gate_admission_not_authentication() {
         let key = SigningKey::from_seed(&[7; 32].into());
-        let hash = "0".repeat(32);
+        let hash = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
         let trusted = trusted_entry(&key);
         for from_ia in [false, true] {
             let mut statement = claim(&key, &hash, from_ia);
@@ -180,16 +225,59 @@ mod tests {
     }
 
     #[test]
-    fn nix_ca_rdrv_must_match_cache_key_even_if_another_scheme_matches() {
+    fn another_logical_store_is_not_admitted_even_with_matching_digests() {
         let key = SigningKey::from_seed(&[7; 32].into());
-        let hash = "0".repeat(32);
-        let mut statement = claim(&key, &"1".repeat(32), false);
-        statement["predicate"]["buildDefinition"]["externalParameters"]["resolvedInput"]["digest"]
-            ["future-input"] = json!(hash);
-        let signed = DsseEnvelope::sign(&statement, &key).unwrap();
-        let serialized = serde_json::to_string(&signed).unwrap();
-        assert!(
-            verify_resolved_trace_signature(&hash, &serialized, &trusted_entry(&key)).is_none()
-        );
+        let trusted = trusted_entry(&key);
+        let input = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
+        for from_ia in [false, true] {
+            let mut statement = claim(&key, &input, from_ia);
+            statement["predicate"]["buildDefinition"]["externalParameters"]["storeDir"] =
+                json!("/other/store");
+            if !from_ia {
+                assert!(DsseEnvelope::sign(&statement, &key).is_err());
+                continue;
+            }
+            let env = DsseEnvelope::sign(&statement, &key).unwrap();
+            let serialized = serde_json::to_string(&env).unwrap();
+            assert!(verify_resolved_trace_signature(&input, &serialized, &trusted).is_none());
+        }
+    }
+
+    #[test]
+    fn direct_evidence_survives_an_unknown_conversion_but_does_not_ground_a_build() {
+        let key = SigningKey::from_seed(&[7; 32].into());
+        let trusted = trusted_entry(&key);
+        let input = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
+        let mut s = claim(&key, &input, true);
+        let sign = |s: &serde_json::Value| {
+            serde_json::to_string(&DsseEnvelope::sign(s, &key).unwrap()).unwrap()
+        };
+        let original = sign(&s);
+        assert!(verify_resolved_trace_signature(&input, &original, &trusted).is_some());
+        s["predicate"]["buildDefinition"]["externalParameters"]["conversion"] = json!("future");
+        let future = sign(&s);
+        assert!(authenticate(&future, &trusted).is_some());
+        assert!(verify_resolved_trace_signature(&input, &future, &trusted).is_none());
+        s["predicate"]["buildDefinition"]["externalParameters"]["conversion"] =
+            json!(statement::CONVERSION);
+        s["subject"][0]["annotations"]["resolvedOutput"]["storePath"] = json!("wrong");
+        assert!(verify_resolved_trace_signature(&input, &sign(&s), &trusted).is_none());
+        s["subject"][0]["annotations"]["narinfo"]["references"] = json!(["invalid"]);
+        assert!(DsseEnvelope::sign(&s, &key).is_err());
+    }
+
+    #[test]
+    fn checks_the_entire_input_identity() {
+        let key = SigningKey::from_seed(&[7; 32].into());
+        let trusted = trusted_entry(&key);
+        let hash = StoreIdentity::from_hex("test.drv", &"0".repeat(64)).unwrap();
+        let env = DsseEnvelope::sign(&claim(&key, &hash, true), &key).unwrap();
+        let serialized = serde_json::to_string(&env).unwrap();
+        for wrong in [
+            StoreIdentity::from_hex("other.drv", &"0".repeat(64)).unwrap(),
+            StoreIdentity::from_hex("test.drv", &"1".repeat(64)).unwrap(),
+        ] {
+            assert!(verify_resolved_trace_signature(&wrong, &serialized, &trusted).is_none());
+        }
     }
 }

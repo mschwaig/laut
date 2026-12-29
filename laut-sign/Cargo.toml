@@ -6,6 +6,9 @@ edition.workspace = true
 [dependencies]
 nix-compat = { workspace = true }
 laut-compat = { workspace = true }
+snix-castore = { git = "https://github.com/mschwaig/snix", rev = "0c2bbdcd6da0c2756b326f3890d85655fba9212a" }
+snix-store = { git = "https://github.com/mschwaig/snix", rev = "0c2bbdcd6da0c2756b326f3890d85655fba9212a" }
+tokio = { version = "1", features = ["rt"] }
 sha2 = { workspace = true }
 data-encoding = { workspace = true }
 thiserror = { workspace = true }

@@ -81,21 +81,39 @@ testLib.runTest {
     assert len(ca_tokens) == 2
     ia = "--arg ca false"
     machine.succeed(f"nix-build {chain} -A greeting {ia} --no-out-link")
-    rows = sql("SELECT input_hash, signature FROM traces").splitlines()
+    rows = sql("SELECT input_hash, signature FROM traces WHERE length(input_hash) = 32").splitlines()
     assert len(rows) == 4, rows
     signatures = {}
+    def project(fingerprint):
+        buf = bytearray(20)
+        for i, b in enumerate(bytes.fromhex(fingerprint)):
+            buf[i % 20] ^= b
+        n = int.from_bytes(buf, 'little')
+        return "".join("0123456789abcdfghijklmnpqrsvwxyz"[(n >> i) & 31] for i in range(155, -1, -5))
+
     for row in rows:
         key, token = row.split("|")
         statement = verify_envelope(token)
         definition = statement["predicate"]["buildDefinition"]
         from_ia = token not in ca_tokens
-        mode = "synthetic-ia" if from_ia else "ca"
-        assert definition["buildType"] == f"https://github.com/mschwaig/laut/slsa/build-types/{mode}/v1"
-        assert definition["externalParameters"]["resolvedInput"]["digest"]["nix-ca-rdrv"] == key
+        mode = "ia/draft" if from_ia else "ca/v1"
+        assert definition["buildType"] == f"https://github.com/mschwaig/laut/slsa/build-types/{mode}"
+        params = definition["externalParameters"]
+        fp = "nix-store-fingerprint-sha256"
         subject, = statement["subject"]
         assert subject["name"] == "out"
+        if from_ia:
+            assert project(params["resolvedInput"]["digest"][fp]) == key
+            scheme = "nix-ia-drv-fully-masked"
+            masked = params["iaInput"]["digest"][scheme]
+            assert sql(f"SELECT signature FROM traces WHERE input_hash = '{scheme}/{masked}'") == token
+            subject = subject["annotations"]["resolvedOutput"]
+            path = params["storeDir"] + "/" + project(subject["digest"][fp]) + "-" + params["name"]
+        else:
+            assert params["resolvedInput"]["digest"]["nix-ca-rdrv"] == key
+            path = subject["digest"]["nix-ca-store-path"]
         digest = subject["digest"]
-        identity = (key, digest["nix-ca-store-path"], digest["nix-nar-sha256"])
+        identity = (key, path, digest["nix-nar-sha256"])
         assert identity in expected.values(), (identity, expected)
         signatures[key, from_ia] = token
 
@@ -112,6 +130,8 @@ testLib.runTest {
 
     verify(ca_greeting)
     verify(ia_greeting)
+    direct = f"laut verify-ia-direct --public-key-file /var/lib/laut/local.key.public {ia_greeting}"
+    machine.succeed(direct)
 
     def flip_signature(envelope_json):
         envelope = json.loads(envelope_json)
@@ -126,5 +146,13 @@ testLib.runTest {
     verify(ia_greeting)
     status, out = machine.execute(f"su - alice -c 'laut verify {ca_greeting}' 2>&1")
     assert status == 118, f"expected exit 118, got {status}:\n{out}"
+
+    # Direct authorization of greeting remains usable without recipient's
+    # history. Resolved verification must not downgrade to direct trust.
+    ia_recipient = signatures[expected["recipient"][0], True]
+    sql(f"DELETE FROM traces WHERE signature = '{ia_recipient}'")
+    machine.succeed(direct)
+    status, out = machine.execute(f"su - alice -c 'laut verify {ia_greeting}' 2>&1")
+    assert status == 118, out
   '';
 }

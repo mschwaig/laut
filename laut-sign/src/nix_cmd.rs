@@ -177,6 +177,55 @@ pub fn output_hash_from_disk(out_path: &str) -> Result<String, Error> {
     Ok(raw.trim().to_owned())
 }
 
+fn path_info(path: &str) -> Result<serde_json::Value, Error> {
+    let raw = run(
+        "nix",
+        &[NIX_FEATURES, "nix-command", "path-info", "--json", path],
+    )?;
+    let info: serde_json::Value = serde_json::from_slice(&raw)?;
+    // Lix and older Nix return an array; Nix also supports path-keyed objects.
+    let entry = match &info {
+        serde_json::Value::Array(entries) => entries.iter().find(|e| e["path"] == path),
+        _ => info.get(path),
+    }
+    .ok_or_else(|| Error::Derivation {
+        path: path.into(),
+        reason: "missing path info".into(),
+    })?;
+    Ok(entry.clone())
+}
+
+/// Registered edges, not the candidate scan used by synthetic conversion.
+pub fn nar_info(path: &str) -> Result<crate::statement::NarInfo, Error> {
+    let entry = path_info(path)?;
+    let invalid = || Error::Derivation {
+        path: path.into(),
+        reason: "invalid registered NAR metadata".into(),
+    };
+    let nix_compat::nixhash::NixHash::Sha256(hash) =
+        nix_compat::nixhash::from_str(entry["narHash"].as_str().ok_or_else(invalid)?, None)
+            .map_err(|_| invalid())?
+    else {
+        return Err(invalid());
+    };
+    let mut references = entry["references"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|r| {
+            StorePath::<String>::from_absolute_path(r.as_str().ok_or_else(invalid)?.as_bytes())
+                .map(|p| p.to_string())
+                .map_err(|_| invalid())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    references.sort();
+    Ok(crate::statement::NarInfo {
+        hash: data_encoding::HEXLOWER.encode(&hash),
+        size: entry["narSize"].as_u64().ok_or_else(invalid)?,
+        references,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
